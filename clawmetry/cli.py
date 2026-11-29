@@ -15,6 +15,17 @@ def _post_json(url, body, timeout=15):
     import urllib.error
     import json as _json
 
+    from clawmetry import url_guard as _url_guard
+
+    # Every caller builds this URL from `endpoints.ingest_url()`, so its
+    # scheme is configuration rather than a literal -- and `urlopen` also
+    # speaks file:// and ftp://, serving a file:// URL even when the Request
+    # carries a data= body. Screened before the request is built, and
+    # reported in the (payload, 0) shape this helper already uses for a
+    # transport failure. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        return ({"error": "configured endpoint is not an http(s) URL"}, 0)
+
     data = _json.dumps(body).encode()
     req = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
@@ -1655,9 +1666,20 @@ def _activate_signup_trial(deployment: str = "") -> bool:
 
         from clawmetry import license as _lic
         from clawmetry import onboarding_state as _obs
+        from clawmetry import url_guard as _url_guard
+
+        # `_cloud_base()` resolves CLAWMETRY_LICENSE_SERVER / CLAWMETRY_ENDPOINT
+        # / ~/.clawmetry/config.json, so its scheme is configuration rather
+        # than a literal, and `urlopen` also speaks file:// and ftp://.
+        # Screened before the request is built; this helper is best-effort by
+        # contract, so a refusal takes the same `return False` as any other
+        # failure and leaves the install untouched. See clawmetry/url_guard.py.
+        _trial_base = _lic._cloud_base()
+        if not _url_guard.is_http_url(_trial_base):
+            return False
 
         req = _ur.Request(
-            _lic._cloud_base() + "/api/license/trial/signup",
+            _trial_base + "/api/license/trial/signup",
             data=_jk.dumps(_obs.trial_signup_body(api_key, deployment)).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -2793,9 +2815,19 @@ def _cmd_uninstall(args=None) -> None:
                 def _purge_server():
                     try:
                         import urllib.request
+                        from clawmetry import url_guard as _url_guard
                         from clawmetry.endpoints import app_url as _resolve_app_url
+                        # Configured base, not a literal: screened before the
+                        # request is built, because `urlopen` also speaks
+                        # file:// and ftp://. This thread is best-effort, so a
+                        # refusal returns like any other failure and the local
+                        # uninstall below carries on unchanged.
+                        # See clawmetry/url_guard.py.
+                        _unreg_base = _resolve_app_url()
+                        if not _url_guard.is_http_url(_unreg_base):
+                            return
                         _req = urllib.request.Request(
-                            _resolve_app_url() + "/api/unregister",
+                            _unreg_base + "/api/unregister",
                             data=_json_u.dumps({
                                 "node_id": _node_id,
                                 "hostname": _hostname,
@@ -3227,8 +3259,16 @@ def _resolve_account_email(api_key: str):
         import os as _os
         import urllib.request as _ur
 
+        from clawmetry import url_guard as _url_guard
         from clawmetry.endpoints import app_url as _resolve_app_url
+
         base = _resolve_app_url()
+        # Configured base, not a literal: screened before the request is
+        # built, because `urlopen` also speaks file:// and ftp://. This lookup
+        # is best-effort and already answers (None, None) offline, so a
+        # refusal takes that same path. See clawmetry/url_guard.py.
+        if not _url_guard.is_http_url(base):
+            return None, None
         # Key in a header, never the query string: the server logs the
         # request line, and a cm_ key is a whole account credential.
         req = _ur.Request(base + "/api/cloud/account",
@@ -4252,9 +4292,19 @@ def _instant_register(BOLD, GREEN, DIM):
     import socket
     import platform
 
+    from clawmetry import url_guard as _url_guard
     from clawmetry.endpoints import ingest_url as _resolve_ingest_url
     INGEST_URL = _resolve_ingest_url()
     url = INGEST_URL.rstrip("/") + "/api/register"
+
+    # Configured base, not a literal: screened before the request is built,
+    # because `urlopen` also speaks file:// and ftp://. Reported as the same
+    # "could not reach cloud" the retry loop below prints for a bad host, so
+    # the caller falls back to local mode exactly as it already does.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        print(f"  {DIM('Could not reach cloud: configured endpoint is not an http(s) URL')}")
+        return None
 
     hostname = socket.gethostname()
     try:
@@ -8016,7 +8066,16 @@ def _purge_cloud_data(api_key: str, *, timeout: float = 15.0) -> tuple[bool, str
     import json as _json
     import urllib.error as _ue
     import urllib.request as _ur
+
+    from clawmetry import url_guard as _url_guard
+
     url = ingest_url().rstrip("/") + "/api/account/purge-data"
+    # Configured base, not a literal: screened before the request is built,
+    # because `urlopen` also speaks file:// and ftp://. Reported in the
+    # (ok, detail) shape this function already uses for a network error, so
+    # the caller's messaging is unchanged. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        return (False, "configured endpoint is not an http(s) URL")
     req = _ur.Request(
         url,
         data=_json.dumps({"confirm": "PURGE_DATA"}).encode("utf-8"),
@@ -8058,6 +8117,7 @@ def _purge_cloud_node_fallback(api_key: str, *, timeout: float = 15.0) -> tuple[
     import urllib.error as _ue
     import urllib.parse as _up
     import urllib.request as _ur
+    from clawmetry import url_guard as _url_guard
     from clawmetry.endpoints import ingest_url
     from clawmetry.sync import CONFIG_FILE
 
@@ -8071,6 +8131,11 @@ def _purge_cloud_node_fallback(api_key: str, *, timeout: float = 15.0) -> tuple[
         return (False, "no node_id in config; cloud already has no /api/account/purge-data")
     url = (ingest_url().rstrip("/") + "/api/cloud/nodes/"
            + _up.quote(node_id, safe=""))
+    # Configured base, not a literal: screened before the request is built,
+    # because `urlopen` also speaks file:// and ftp://. Reported in the
+    # (ok, detail) shape this fallback already uses. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        return (False, "per-node DELETE: configured endpoint is not an http(s) URL")
     req = _ur.Request(
         url,
         headers={"Authorization": f"Bearer {api_key}"},
@@ -8299,7 +8364,16 @@ def _cmd_export(args) -> None:
         print("❌  No API key. Set CLAWMETRY_API_KEY or run `clawmetry connect` first.")
         sys.exit(1)
 
+    from clawmetry import url_guard as _url_guard
+
     base = _resolve_ingest_url()
+    # Configured base, not a literal: screened before the request is built,
+    # because `urlopen` also speaks file:// and ftp://. Refused with the same
+    # "could not reach" exit this command already uses for an unreachable
+    # endpoint. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(base):
+        print(f"❌  Configured endpoint is not an http(s) URL: {base}")
+        sys.exit(1)
     query = []
     if getattr(args, "date_from", None):
         query.append("from=" + urllib.parse.quote(args.date_from))

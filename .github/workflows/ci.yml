@@ -1600,6 +1600,16 @@ jobs:
         run: >-
           python3 -m pytest tests/test_routes_config_url_scheme_guard.py
           -v --tb=short
+      # The same scheme rule again, on the eight `clawmetry/cli.py` urlopen
+      # sites whose base comes from `endpoints.ingest_url()` /
+      # `endpoints.app_url()` / `license._cloud_base()` rather than from a
+      # literal. Registered beside the other two legs so all three run in one
+      # job: CI runs explicit file lists, and a guard listed in no workflow
+      # runs in no job at all.
+      - name: Configured-URL scheme guard (cli)
+        run: >-
+          python3 -m pytest tests/test_cli_config_url_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
