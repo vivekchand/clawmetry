@@ -137,7 +137,9 @@ def anonymous_env() -> dict:
 def _get(url: str, headers=None, timeout: int = 20) -> tuple:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # bandit B310: both call sites pass an f-string literal rooted at
+        # https://ghcr.io/; only the repo/digest segments vary.
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - https literal
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -205,7 +207,9 @@ def _http(method: str, url: str, headers=None, body=None, timeout: int = 15) -> 
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # bandit B310: every call site builds the URL from `base`, which is
+        # "http://127.0.0.1:" plus the container's mapped port.
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - loopback literal
             return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace")

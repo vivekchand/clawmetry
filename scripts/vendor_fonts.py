@@ -112,7 +112,11 @@ def _fetch(url: str) -> bytes:
         ctx = ssl.create_default_context(cafile=certifi.where())
     except Exception:
         pass
-    with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+    # bandit B310: the two call sites pass either the in-file css2 literal or a
+    # `url` that `_parse` accepted, and that regex only matches
+    # r"url\((https://[^)]+\.woff2)\)" -- an https literal prefix -- so a
+    # tampered stylesheet cannot name a file:/ftp:/data: target.
+    with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:  # nosec B310 - _parse pins https
         return resp.read()
 
 

@@ -102,7 +102,9 @@ def _api(path: str, *, token: str) -> dict | list:
     }
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req) as resp:  # noqa: S310
+        # bandit B310: `url` above is f"https://api.github.com{path}" -- the
+        # scheme and host are literals here, only the path varies.
+        with urllib.request.urlopen(req) as resp:  # nosec B310 - https literal # noqa: S310
             return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         body = exc.read().decode(errors="replace")
@@ -159,7 +161,9 @@ def _download_zip(artifact_id: int, *, token: str) -> bytes:
             # S3 presigned URL -- no Authorization header needed or wanted.
             # Scheme pinned to https first; see _https_redirect_target.
             target = _https_redirect_target(location, artifact_id)
-            with urllib.request.urlopen(target) as s3_resp:  # noqa: S310
+            # bandit B310: `target` came from `_https_redirect_target`, which
+            # raises unless the Location header's scheme is exactly https.
+            with urllib.request.urlopen(target) as s3_resp:  # nosec B310 - _https_redirect_target # noqa: S310
                 return s3_resp.read()
         body = exc.read().decode(errors="replace")
         raise RuntimeError(

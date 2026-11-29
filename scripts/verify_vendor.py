@@ -63,7 +63,9 @@ def _fetch_from_registry(package: str, version: str, member: str) -> bytes | Non
     tail = package.split("/")[-1]
     url = f"{REGISTRY}/{package}/-/{tail}-{version}.tgz"
     try:
-        with urllib.request.urlopen(url, timeout=60, context=_ssl_context()) as resp:
+        # bandit B310: `url` is f"{REGISTRY}/..." and REGISTRY is the
+        # module-level literal https://registry.npmjs.org.
+        with urllib.request.urlopen(url, timeout=60, context=_ssl_context()) as resp:  # nosec B310 - https literal
             blob = resp.read()
     except Exception as exc:
         print(f"       registry fetch failed ({exc}) — skipping byte-comparison")

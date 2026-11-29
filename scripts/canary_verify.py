@@ -45,7 +45,8 @@ SUBCOMMANDS = ("status", "sync", "connect", "uninstall", "trace")
 
 
 def latest_version(timeout: int = 30) -> str:
-    with urllib.request.urlopen(PYPI_JSON, timeout=timeout) as resp:
+    # bandit B310: PYPI_JSON is a module-level https literal.
+    with urllib.request.urlopen(PYPI_JSON, timeout=timeout) as resp:  # nosec B310 - https literal
         return json.loads(resp.read())["info"]["version"]
 
 
@@ -58,7 +59,8 @@ def version_is_available(version: str, timeout: int = 30) -> bool:
     as a hint, never as proof -- the install below is the real check.
     """
     try:
-        with urllib.request.urlopen(PYPI_JSON, timeout=timeout) as resp:
+        # bandit B310: PYPI_JSON is a module-level https literal.
+        with urllib.request.urlopen(PYPI_JSON, timeout=timeout) as resp:  # nosec B310 - https literal
             data = json.loads(resp.read())
         return version in (data.get("releases") or {})
     except urllib.error.URLError:

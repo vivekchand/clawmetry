@@ -84,7 +84,9 @@ def _daemon_call(method: str, **kwargs):
         headers={"Content-Type": "application/json",
                  "Authorization": "Bearer " + cfg["token"]})
     try:
-        return json.load(urllib.request.urlopen(req, timeout=30))["result"]
+        # bandit B310: the request URL is built above with a literal
+        # "http://127.0.0.1:" prefix, so no non-HTTP handler is reachable.
+        return json.load(urllib.request.urlopen(req, timeout=30))["result"]  # nosec B310 - loopback literal
     except Exception:
         return None
 

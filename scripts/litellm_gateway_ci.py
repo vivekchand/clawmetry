@@ -59,7 +59,10 @@ def _http(method: str, url: str, *, headers=None, body=None, timeout=60, raw=Fal
         hdrs.setdefault("content-type", "application/json")
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # bandit B310: every call site passes args.proxy/args.dashboard, which
+        # `_local_url` builds as "http://127.0.0.1:" + str(port) -- the scheme
+        # and host are literals and only an integer port is caller-supplied.
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - _local_url
             payload = resp.read()
             return resp.status, (payload if raw else _json(payload))
     except urllib.error.HTTPError as e:
