@@ -1577,7 +1577,10 @@ def wait_for_dashboard_content(
     deadline = time.time() + deadline_secs
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2.0) as resp:
+            # bandit B310: `url` is the
+            # f"http://127.0.0.1:{port}/api/overview" literal built above --
+            # scheme and host are fixed here, only the local port varies.
+            with urllib.request.urlopen(url, timeout=2.0) as resp:  # nosec B310 - loopback literal
                 if 200 <= resp.status < 300:
                     body = resp.read().decode("utf-8", errors="replace")
                     try:
