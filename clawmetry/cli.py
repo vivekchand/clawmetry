@@ -31,7 +31,7 @@ def _post_json(url, body, timeout=15):
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - url_guard.is_http_url
             return _json.loads(resp.read()), 200
     except urllib.error.HTTPError as e:
         raw = e.read().decode()
@@ -1533,7 +1533,10 @@ def _ensure_local_dashboard(port: int = 8900, wait_secs: float = 12.0) -> bool:
 
     def _alive() -> bool:
         try:
-            _ur.urlopen(f"http://127.0.0.1:{port}/", timeout=2)
+            # bandit B310: the URL is f"http://127.0.0.1:{port}/" -- scheme and
+            # host are literals here, only the port varies, so there is no
+            # configured value that could redirect this at file:// or ftp://.
+            _ur.urlopen(f"http://127.0.0.1:{port}/", timeout=2)  # nosec B310 - loopback literal
             return True
         except _ue.HTTPError:
             return True  # the server answered; status code is irrelevant here
@@ -1684,7 +1687,7 @@ def _activate_signup_trial(deployment: str = "") -> bool:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with _ur.urlopen(req, timeout=15) as resp:
+        with _ur.urlopen(req, timeout=15) as resp:  # nosec B310 - url_guard.is_http_url
             body = _jk.loads(resp.read().decode())
         if not (isinstance(body, dict) and body.get("ok") and body.get("key")):
             return False
@@ -2838,7 +2841,7 @@ def _cmd_uninstall(args=None) -> None:
                             },
                             method="POST",
                         )
-                        with urllib.request.urlopen(_req, timeout=120) as _resp:
+                        with urllib.request.urlopen(_req, timeout=120) as _resp:  # nosec B310 - url_guard.is_http_url
                             pass
                     except Exception:
                         pass
@@ -3273,7 +3276,7 @@ def _resolve_account_email(api_key: str):
         # request line, and a cm_ key is a whole account credential.
         req = _ur.Request(base + "/api/cloud/account",
                           headers={"X-Api-Key": api_key}, method="GET")
-        with _ur.urlopen(req, timeout=2.5) as resp:
+        with _ur.urlopen(req, timeout=2.5) as resp:  # nosec B310 - url_guard.is_http_url
             data = _json.loads(resp.read() or b"{}")
         email = (data.get("email") or "").strip()
         plan = (data.get("plan") or "").strip()
@@ -4335,7 +4338,7 @@ def _instant_register(BOLD, GREEN, DIM):
     _last_err = None
     for _i in range(_attempts):
         try:
-            with urllib.request.urlopen(req, timeout=_per_attempt_timeout) as resp:
+            with urllib.request.urlopen(req, timeout=_per_attempt_timeout) as resp:  # nosec B310 - url_guard.is_http_url
                 result = _json.loads(resp.read())
                 break
         except urllib.error.HTTPError as e:
@@ -4977,7 +4980,10 @@ def _cmd_proxy(args) -> None:
 
                 config = ProxyConfig.load()
                 url = f"http://{config.host}:{config.port}/proxy/status"
-                with urllib.request.urlopen(url, timeout=3) as r:
+                # bandit B310: the scheme is the literal "http://" in the f-string
+                # above. `config.host`/`config.port` fill in the authority only, so a
+                # ProxyConfig value cannot steer this at file:// or ftp://.
+                with urllib.request.urlopen(url, timeout=3) as r:  # nosec B310 - http scheme literal
                     detail = json.loads(r.read())
                 print(f"  Uptime:    {_format_uptime(detail.get('uptime_seconds', 0))}")
                 print(
@@ -5844,7 +5850,9 @@ def _unattended_update_target(current: str):
             "https://pypi.org/pypi/clawmetry/json",
             headers={"User-Agent": f"clawmetry/{current}"},
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        # bandit B310: the URL is the string literal above -- no configured
+        # value reaches it, so the scheme is always https.
+        with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - https literal
             data = json.loads(resp.read().decode())
     except Exception as exc:
         return None, f"PyPI check failed ({exc}); skipping unattended update"
@@ -8086,7 +8094,7 @@ def _purge_cloud_data(api_key: str, *, timeout: float = 15.0) -> tuple[bool, str
         method="POST",
     )
     try:
-        with _ur.urlopen(req, timeout=timeout) as resp:
+        with _ur.urlopen(req, timeout=timeout) as resp:  # nosec B310 - url_guard.is_http_url
             body = _json.loads(resp.read().decode("utf-8", errors="replace"))
     except _ue.HTTPError as e:
         detail = ""
@@ -8142,7 +8150,7 @@ def _purge_cloud_node_fallback(api_key: str, *, timeout: float = 15.0) -> tuple[
         method="DELETE",
     )
     try:
-        with _ur.urlopen(req, timeout=timeout) as resp:
+        with _ur.urlopen(req, timeout=timeout) as resp:  # nosec B310 - url_guard.is_http_url
             body = _json.loads(resp.read().decode("utf-8", errors="replace"))
     except _ue.HTTPError as e:
         return (False, f"per-node DELETE HTTP {e.code}")
@@ -8300,7 +8308,9 @@ def _cmd_compliance(args) -> None:
            + urllib.parse.urlencode(query))
     req = urllib.request.Request(url, method="POST")
     try:
-        resp = urllib.request.urlopen(req, timeout=120)
+        # bandit B310: the URL is f"http://127.0.0.1:{port}/api/..." -- scheme
+        # and host are literals, only the port and the urlencoded query vary.
+        resp = urllib.request.urlopen(req, timeout=120)  # nosec B310 - loopback literal
     except urllib.error.HTTPError as e:
         if e.code == 402:
             print("❌  The Compliance Pack is a paid feature (Pro and up).")
@@ -8390,7 +8400,7 @@ def _cmd_export(args) -> None:
         url, headers={"X-Api-Key": api_key, "Accept": "application/x-ndjson"}
     )
     try:
-        resp = urllib.request.urlopen(req, timeout=120)
+        resp = urllib.request.urlopen(req, timeout=120)  # nosec B310 - url_guard.is_http_url
     except urllib.error.HTTPError as e:
         if e.code == 404:
             print(f"❌  {base} does not implement /api/export/events.")
