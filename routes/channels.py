@@ -21,6 +21,7 @@ from datetime import datetime
 
 from flask import Blueprint, jsonify, request
 
+from clawmetry import url_guard as _url_guard
 from clawmetry.config import is_local_store_read_enabled
 
 bp_channels = Blueprint('channels', __name__)
@@ -2369,6 +2370,16 @@ def api_channel_bluebubbles():
             bb_cfg = cfg.get("channels", {}).get("bluebubbles", {})
             bb_url = bb_cfg.get("serverUrl", "").rstrip("/")
             bb_pass = bb_cfg.get("password", "")
+            # `serverUrl` is whatever the operator wrote into openclaw.json --
+            # a file ClawMetry reads but never writes. urlopen also speaks
+            # file:// and ftp://, so the scheme is screened here, at the one
+            # place the value enters, rather than at the two requests below.
+            # See clawmetry/url_guard.py.
+            if bb_url and not _url_guard.is_http_url(bb_url):
+                _log.warning(
+                    "bluebubbles serverUrl is not an http(s) URL; skipping the REST probe"
+                )
+                bb_url = None
         except Exception:
             pass
 
@@ -2382,7 +2393,9 @@ def api_channel_bluebubbles():
                 api_url,
                 headers={"Authorization": f"Bearer {bb_pass}"} if bb_pass else {},
             )
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            # bandit B310: `bb_url` reached here only after the scheme
+            # screen above, so this is http(s) with a host.
+            with urllib.request.urlopen(req, timeout=3) as resp:  # nosec B310 - scheme screened
                 bb_data = json.loads(resp.read().decode())
                 chat_count = bb_data.get("data", {}).get(
                     "total", bb_data.get("total", 0)
@@ -2394,7 +2407,8 @@ def api_channel_bluebubbles():
                 msgs_url,
                 headers={"Authorization": f"Bearer {bb_pass}"} if bb_pass else {},
             )
-            with urllib.request.urlopen(req2, timeout=3) as resp2:
+            # bandit B310: same screened `bb_url` as the request above.
+            with urllib.request.urlopen(req2, timeout=3) as resp2:  # nosec B310 - scheme screened
                 pass  # just count endpoint
         except Exception:
             pass
