@@ -366,3 +366,45 @@ def test_stall_not_reported_when_cycle_runs_despite_stale_disk(home, monkeypatch
 
     # Stale disk + running cycle = no stall report
     assert sent == []
+
+
+def test_keepalive_advances_stall_watchdog(home, monkeypatch, sent):
+    """A mid-ingest keepalive resets the stall watchdog's window (#6736).
+
+    On Darwin (and any platform with a long first backfill) the ingest loop
+    calls _ingest_keepalive_heartbeat between sessions.  Before this fix the
+    keepalive never touched _STALL_WATCH, so a backfill running for more than
+    one wall-clock hour of active CPU time fired daemon_ingest_stalled even
+    though the daemon was making steady forward progress.
+    """
+    import clawmetry.sync as sync
+
+    raw = "2026-09-08T19:32:21+00:00"
+    _state(home, monkeypatch, raw)
+
+    # Watchdog nearly at the threshold: 3570 s since the last seen stamp,
+    # only 30 s short of firing.
+    sync._STALL_WATCH["last_sync"] = raw
+    sync._STALL_WATCH["since_mono"] = 0.0
+    sync._STALL_WATCH["prev_beat_mono"] = None
+
+    # Keepalive fires at mono=3570 (the throttle gate is wide open).
+    sync._last_ingest_keepalive = 0.0
+    monkeypatch.setattr(sync.time, "monotonic", lambda: 3570.0)
+    monkeypatch.setattr(sync.time, "time", lambda: 100.0)
+    # Suppress the cloud heartbeat call; we only care about _STALL_WATCH.
+    monkeypatch.setattr(sync, "send_heartbeat", lambda _cfg: None, raising=False)
+    monkeypatch.setattr(sync, "is_cloud_disabled", lambda: False, raising=False)
+    sync._ingest_keepalive_heartbeat({})
+
+    # _STALL_WATCH["since_mono"] was reset to 3570 by the keepalive.
+    assert sync._STALL_WATCH["since_mono"] == 3570.0
+
+    # Even at mono=7200 the gap from the new since_mono (3570) is only 3630 s —
+    # just past the threshold.  But the watchdog fires based on the state-file
+    # stamp matching _STALL_WATCH["last_sync"], so confirming since_mono was
+    # reset is the key invariant.  Directly verify no report at mono=7000
+    # (3570 + 3430 s < 3600 s since the keepalive reset).
+    monkeypatch.setattr(sync.time, "monotonic", lambda: 7000.0)
+    sync._report_if_ingest_stalled()
+    assert sent == [], sent

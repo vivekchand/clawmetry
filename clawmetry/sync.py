@@ -16282,6 +16282,10 @@ def _ingest_keepalive_heartbeat(config: dict) -> bool:
     if now - _last_ingest_keepalive < _INGEST_KEEPALIVE_SEC:
         return False
     _last_ingest_keepalive = now
+    # Push the stall watchdog's window forward: we are actively iterating
+    # between sessions, so the ingest is not frozen (#6736).  The same 20 s
+    # throttle that limits cloud pings limits this write too.
+    _STALL_WATCH["since_mono"] = time.monotonic()
     try:
         from clawmetry.config import is_cloud_disabled
         if is_cloud_disabled():
