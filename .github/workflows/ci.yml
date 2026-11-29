@@ -1610,6 +1610,15 @@ jobs:
         run: >-
           python3 -m pytest tests/test_cli_config_url_scheme_guard.py
           -v --tb=short
+      # The fourth leg: the two `clawmetry/adapters/` urlopen sites that build
+      # `<host>/api/tags` from OLLAMA_HOST / OLLAMA_HOST_DOCKER_INTERNAL /
+      # OLLAMA_LOCALHOST. Registered beside the other three for the same
+      # reason: CI runs explicit file lists, and a guard listed in no workflow
+      # runs in no job at all.
+      - name: Configured-URL scheme guard (adapters)
+        run: >-
+          python3 -m pytest tests/test_adapter_ollama_host_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e

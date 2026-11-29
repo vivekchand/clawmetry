@@ -504,6 +504,32 @@ def _list_ollama_models(host: str) -> list:
     """
     import urllib.request
     from urllib.parse import urlparse
+
+    from clawmetry import url_guard as _url_guard
+
+    # urlopen speaks file:// and ftp:// as well as HTTP, so a host that names
+    # another scheme is screened before the request is built. See
+    # clawmetry/url_guard.py; #6741 and #6743 applied the same rule to the
+    # `routes/` and `clawmetry/cli.py` sites.
+    #
+    # This one is defence in depth, and it is worth being precise about why.
+    # The shipped caller passes `_resolve_ollama_host()`, which prefixes
+    # `http://` to anything not already starting with `http`, so a `file://`
+    # OLLAMA_HOST_DOCKER_INTERNAL comes back wrapped as
+    # `http://file:///etc/passwd:11434` -- a nonsense HTTP request, but an
+    # HTTP one, which is why nothing reachable today changes. The guard sits
+    # here rather than in that resolver because the host arrives as an
+    # ARGUMENT: nothing in this signature says the caller has to be that
+    # resolver, and the invariant wanted is "no host reaches urlopen without
+    # its scheme checked", not "one caller happens to launder it".
+    # tests/test_adapter_ollama_host_scheme_guard.py pins both halves.
+    #
+    # Returning [] is what this helper already answers for a host it cannot
+    # list models from, and the loopback-only CLI fallback below would refuse
+    # a non-HTTP host anyway (its authority names no loopback hostname), so
+    # no error path is new.
+    if not _url_guard.is_http_url(host):
+        return []
     try:
         url = host.rstrip("/") + "/api/tags"
         with urllib.request.urlopen(url, timeout=2) as resp:  # noqa: S310
