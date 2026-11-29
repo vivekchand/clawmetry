@@ -765,8 +765,23 @@ def _read_nemoclaw_ollama_inference() -> dict:
     import json
     import urllib.request
 
+    from clawmetry import url_guard as _url_guard
+
     host, mode = _resolve_ollama_host()
     out: dict = {"ollama_host": host, "ollama_host_mode": mode}
+    # OLLAMA_HOST is configuration, not a literal: `_resolve_ollama_host`
+    # prefixes `http://` only when the value carries no `://` at all, so a
+    # value that already names a scheme is handed through as given. urlopen
+    # also speaks file:// and ftp://, so the scheme is screened before the
+    # request is built. A refused host takes the same shape an unreachable
+    # one already takes -- the host and its mode are still reported, and
+    # `ollama_local_models` is simply absent. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(host):
+        logger.debug(
+            "nemoclaw ollama model roster query skipped: host is not an "
+            "http(s) URL (%s)", mode,
+        )
+        return out
     try:
         url = host.rstrip("/") + "/api/tags"
         with urllib.request.urlopen(url, timeout=0.6) as resp:
