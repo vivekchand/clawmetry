@@ -1637,7 +1637,10 @@ class RuntimeSupervisor:
             if self.proc and self.proc.poll() is not None:
                 return False
             try:
-                with urllib.request.urlopen(url, timeout=1.5) as r:
+                # bandit B310: `url` is the f"http://127.0.0.1:{self.port}/"
+                # literal built at the top of this method -- scheme and host
+                # are fixed here, only the local port varies.
+                with urllib.request.urlopen(url, timeout=1.5) as r:  # nosec B310 - loopback literal
                     if 200 <= r.status < 400:
                         return True
             except Exception:
@@ -1675,7 +1678,9 @@ class RuntimeSupervisor:
         /api/version endpoint. Returns None if the daemon is down or
         unreachable — which is normal during restarts."""
         try:
-            with urllib.request.urlopen(
+            # bandit B310: the URL is a loopback literal built here; the
+            # scheme and host are fixed, only the local port varies.
+            with urllib.request.urlopen(  # nosec B310 - loopback literal
                 f"http://127.0.0.1:{self.port}/api/version", timeout=1.5
             ) as r:
                 return json.loads(r.read()).get("current")
@@ -1998,7 +2003,9 @@ def _find_free_port() -> int:
 
 def _dashboard_alive(port: int) -> bool:
     try:
-        with urllib.request.urlopen(
+        # bandit B310: the URL is a loopback literal built here; the scheme
+        # and host are fixed, only the local port varies.
+        with urllib.request.urlopen(  # nosec B310 - loopback literal
             f"http://127.0.0.1:{port}/api/version", timeout=1.5
         ) as r:
             return 200 <= r.status < 400

@@ -331,7 +331,10 @@ def list_check_runs(repo, sha, token):
     while url:
         req = urllib.request.Request(url, headers=_headers(token))
         try:
-            with urllib.request.urlopen(req) as resp:  # noqa: S310 - origin pinned
+            # bandit B310: the first `url` is an https literal, and every
+            # pagination step goes through `_next_page_url`, which drops a Link
+            # target whose scheme or netloc differs from the current page's.
+            with urllib.request.urlopen(req) as resp:  # nosec B310 - _next_page_url # noqa: S310
                 data = json.loads(resp.read())
                 runs.extend(data.get("check_runs", []))
                 url = _next_page_url(resp.headers.get("Link", ""), url)
@@ -378,7 +381,9 @@ def _get_json(url, token, what):
     """GET and parse JSON, or ``None`` if the call failed."""
     req = urllib.request.Request(url, headers=_headers(token))
     try:
-        with urllib.request.urlopen(req) as resp:
+        # bandit B310: both call sites pass an f-string literal rooted at
+        # https://api.github.com/repos/; only the path segments vary.
+        with urllib.request.urlopen(req) as resp:  # nosec B310 - https literal
             return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         print(f"  warn: {what} API {exc.code}: {exc.read()[:200]!r}")

@@ -119,7 +119,9 @@ def _api(
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req) as r:  # noqa: S310
+        # bandit B310: `url` above is f"https://api.github.com{path}" -- the
+        # scheme and host are literals here, only the path varies.
+        with urllib.request.urlopen(req) as r:  # nosec B310 - https literal # noqa: S310
             return json.loads(r.read())
     except urllib.error.HTTPError as exc:
         msg = exc.read().decode(errors="replace")

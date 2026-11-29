@@ -1889,8 +1889,19 @@ def cloud_proxy(cloud_path):
     if not token:
         return jsonify({"error": "cloud_not_connected"}), 401
 
+    from clawmetry import url_guard as _url_guard
     from clawmetry.endpoints import app_url as _resolve_app_url
-    url = _resolve_app_url() + "/" + cloud_path
+    base = _resolve_app_url()
+    # The base is resolved from CLAWMETRY_APP_BASE / CLAWMETRY_ENDPOINT /
+    # ~/.clawmetry/config.json, so its scheme is configuration rather than a
+    # literal, and urlopen also speaks file:// and ftp://. Screened before the
+    # request is built. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(base):
+        return jsonify({
+            "error": "endpoint_not_http",
+            "detail": "configured endpoint is not an http(s) URL",
+        }), 502
+    url = base + "/" + cloud_path
     if request.query_string:
         url += "?" + request.query_string.decode("utf-8", errors="replace")
 
@@ -1906,7 +1917,8 @@ def cloud_proxy(cloud_path):
 
     req = urllib.request.Request(url, data=body, headers=headers, method=request.method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        # bandit B310: `base` passed the scheme screen above.
+        with urllib.request.urlopen(req, timeout=15) as resp:  # nosec B310 - scheme screened
             payload = resp.read()
             ct = resp.headers.get("Content-Type", "application/json")
             return (payload, resp.status, {"Content-Type": ct})
@@ -1987,15 +1999,26 @@ def cloud_cta_send_otp():
     if not email or "@" not in email:
         return jsonify({"ok": False, "error": "Invalid email"}), 400
     try:
+        from clawmetry import url_guard as _url_guard
         from clawmetry.endpoints import app_url as _resolve_app_url
+        _base = _resolve_app_url()
+        # Configured base, not a literal: screened before the request is
+        # built, because urlopen also speaks file:// and ftp://.
+        # See clawmetry/url_guard.py.
+        if not _url_guard.is_http_url(_base):
+            return jsonify({
+                "ok": False,
+                "error": "Configured endpoint is not an http(s) URL",
+            }), 502
         _body = _jr.dumps({"email": email, "source": "dashboard"}).encode()
         _req = _ur.Request(
-            _resolve_app_url() + "/api/otp/send",
+            _base + "/api/otp/send",
             data=_body,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with _ur.urlopen(_req, timeout=10) as _resp:
+        # bandit B310: `_base` passed the scheme screen above.
+        with _ur.urlopen(_req, timeout=10) as _resp:  # nosec B310 - scheme screened
             result = _jr.loads(_resp.read())
             # A 200 carrying an "error" field is still a failure — the cloud
             # answers that way for rate limits and blocked addresses. Reporting
@@ -2073,15 +2096,26 @@ def cloud_cta_verify_otp():
     except Exception:
         _prev_key = ""
     try:
+        from clawmetry import url_guard as _url_guard
         from clawmetry.endpoints import app_url as _resolve_app_url
+        _base = _resolve_app_url()
+        # Configured base, not a literal: screened before the request is
+        # built, because urlopen also speaks file:// and ftp://.
+        # See clawmetry/url_guard.py.
+        if not _url_guard.is_http_url(_base):
+            return jsonify({
+                "ok": False,
+                "error": "Configured endpoint is not an http(s) URL",
+            }), 502
         _body = _jr.dumps({"email": email, "code": code}).encode()
         _req = _ur.Request(
-            _resolve_app_url() + "/api/otp/verify",
+            _base + "/api/otp/verify",
             data=_body,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with _ur.urlopen(_req, timeout=10) as _resp:
+        # bandit B310: `_base` passed the scheme screen above.
+        with _ur.urlopen(_req, timeout=10) as _resp:  # nosec B310 - scheme screened
             result = _jr.loads(_resp.read())
             # The cloud mints the key under "api_key" (routes/auth.py
             # api_otp_verify), which is also what the CLI and the desktop

@@ -97,7 +97,9 @@ _releases: dict[tuple[str, str], dict] = {}
 
 
 def _get(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=60) as fh:
+    # bandit B310: every call site passes an f-string literal rooted at
+    # https://pypi.org/pypi/; only the project name varies.
+    with urllib.request.urlopen(url, timeout=60) as fh:  # nosec B310 - https literal
         return json.load(fh)
 
 

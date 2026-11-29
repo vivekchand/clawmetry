@@ -144,7 +144,10 @@ def _api(url: str, token: str) -> int:
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(request, timeout=20) as resp:
+        # bandit B310: both call sites pass
+        # f"https://api.github.com/repos/{owner_repo}/..." -- the scheme and
+        # host are literals, only the path segments vary.
+        with urllib.request.urlopen(request, timeout=20) as resp:  # nosec B310 - https literal
             return resp.status
     except urllib.error.HTTPError as exc:
         return exc.code
