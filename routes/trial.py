@@ -40,6 +40,8 @@ import urllib.request
 
 from flask import Blueprint, jsonify, request
 
+from clawmetry import url_guard as _url_guard
+
 bp_trial = Blueprint("trial", __name__)
 
 
@@ -117,6 +119,15 @@ def api_trial_activate():
     from clawmetry import license as _lic
 
     base = _lic._cloud_base().rstrip("/")
+    # `_cloud_base()` resolves CLAWMETRY_LICENSE_SERVER / CLAWMETRY_ENDPOINT /
+    # ~/.clawmetry/config.json, so its scheme is configuration rather than a
+    # literal, and urlopen also speaks file:// and ftp://. Screened before the
+    # request is built. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(base):
+        return jsonify({
+            "ok": False,
+            "error": "The configured license server is not an http(s) URL.",
+        }), 502
     body = json.dumps({"email": email, "code": code}).encode("utf-8")
     req = urllib.request.Request(
         base + _TRIAL_PATH,
@@ -125,7 +136,8 @@ def api_trial_activate():
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        # bandit B310: `base` passed the scheme screen above.
+        with urllib.request.urlopen(req, timeout=15) as resp:  # nosec B310 - scheme screened
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         # The cloud replies with a JSON error body on 4xx (wrong code, trial
@@ -399,6 +411,11 @@ def api_trial_checkout():
         try:
             from clawmetry import license as _lic
             base = _lic._cloud_base().rstrip("/")
+            # Same configured base as the redeem path above; a non-http(s)
+            # value falls through to the cached / generic upgrade URL rather
+            # than reaching urlopen. See clawmetry/url_guard.py.
+            if not _url_guard.is_http_url(base):
+                raise ValueError("configured license server is not an http(s) URL")
             body = json.dumps({
                 "context": "trial_hard_block",
                 "tier": _tier,
@@ -411,7 +428,8 @@ def api_trial_checkout():
                          "X-Api-Key": api_key},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            # bandit B310: `base` passed the scheme screen above.
+            with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - scheme screened
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             url = (payload.get("url") or "").strip()
             if payload.get("ok") and url.startswith("https://"):

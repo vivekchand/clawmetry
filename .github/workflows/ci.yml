@@ -1592,6 +1592,14 @@ jobs:
         run: >-
           python3 -m pytest tests/test_webhook_scheme_guard.py
           tests/test_ssrf_guard.py -v --tb=short
+      # The same scheme rule, on the `routes/` urlopen sites whose URL comes
+      # from configuration (openclaw.json `serverUrl`, `endpoints.app_url()`,
+      # `license._cloud_base()`) rather than from a literal. Registered here
+      # beside the webhook guard so both halves of the rule run in one job.
+      - name: Configured-URL scheme guard (routes/)
+        run: >-
+          python3 -m pytest tests/test_routes_config_url_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
