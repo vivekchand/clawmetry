@@ -384,7 +384,7 @@ def api_version():
                 "https://pypi.org/pypi/clawmetry/json",
                 headers={"User-Agent": "clawmetry/" + current},
             )
-            with _ur.urlopen(req, timeout=10) as resp:
+            with _ur.urlopen(req, timeout=10) as resp:  # nosec B310 - pypi.org https literal
                 data = _json.loads(resp.read().decode())
                 latest = data.get("info", {}).get("version", current)
                 _d._pypi_cache["version"] = latest
@@ -1094,7 +1094,7 @@ def _anon_forward_cloud(payload: dict) -> None:
             method="POST",
         )
         # Short timeout — never block the OSS request thread on the cloud.
-        _ur.urlopen(req, timeout=2).close()
+        _ur.urlopen(req, timeout=2).close()  # nosec B310 - app.clawmetry.com https literal
     except Exception:
         pass
 

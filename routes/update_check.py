@@ -632,7 +632,7 @@ def _check_for_update():
             "https://pypi.org/pypi/clawmetry/json",
             headers={"User-Agent": f"clawmetry/{current}"},
         )
-        with _ur.urlopen(req, timeout=10) as resp:
+        with _ur.urlopen(req, timeout=10) as resp:  # nosec B310 - pypi.org https literal
             data = json.loads(resp.read().decode())
             latest = data.get("info", {}).get("version", current)
     except Exception as exc:
