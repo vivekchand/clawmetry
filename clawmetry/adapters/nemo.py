@@ -784,7 +784,7 @@ def _read_nemoclaw_ollama_inference() -> dict:
         return out
     try:
         url = host.rstrip("/") + "/api/tags"
-        with urllib.request.urlopen(url, timeout=0.6) as resp:
+        with urllib.request.urlopen(url, timeout=0.6) as resp:  # nosec B310 - url_guard.is_http_url
             payload = json.loads(resp.read().decode("utf-8"))
         models = payload.get("models") if isinstance(payload, dict) else None
         names: list = []
