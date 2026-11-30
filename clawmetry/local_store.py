@@ -5208,7 +5208,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
         try:
             placeholders = ",".join("?" for _ in ids)
             rows = self._fetch(
-                f"SELECT session_id, metadata FROM sessions WHERE session_id IN ({placeholders})",
+                f"SELECT session_id, metadata FROM sessions WHERE session_id IN ({placeholders})",  # nosec B608 - the only interpolation is {placeholders}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 ids,
             )
         except Exception as e:  # noqa: BLE001
@@ -5446,7 +5446,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             try:
                 marks = ",".join("?" for _ in sids)
                 for sid, cwd in self._fetch(
-                        f"SELECT session_id, cwd FROM sessions WHERE session_id IN ({marks})", sids):
+                        f"SELECT session_id, cwd FROM sessions WHERE session_id IN ({marks})", sids):  # nosec B608 - the only interpolation is {marks}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                     if cwd:
                         cwd_of[str(sid)] = str(cwd)
             except Exception as e:  # noqa: BLE001
@@ -5461,7 +5461,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                       AND event_type IN ('tool.call', 'toolCall', 'tool_use', 'tool_call',
                                          'assistant', 'message')
                     LIMIT 20000
-                """, sids + [since_iso])
+                """, sids + [since_iso])  # nosec B608 - the only interpolation is {marks}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 counts: dict = {}
                 for sid, et, blob in rows:
                     try:
@@ -5910,7 +5910,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 ph = ",".join("?" * len(chunk))
                 for r in self._conn.execute(
                     "SELECT agent_type, session_id, started_at, last_active_at"
-                    f" FROM sessions WHERE session_id IN ({ph})", chunk,
+                    f" FROM sessions WHERE session_id IN ({ph})", chunk,  # nosec B608 - the only interpolation is {ph}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 ).fetchall():
                     prev_map[(str(r[0]), str(r[1]))] = (r[2], r[3])
             upsert_params = []
@@ -8960,7 +8960,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 rows = self._fetch(
                     f"SELECT subagent_id, parent_session_id FROM subagents "
                     f"WHERE subagent_id IN ({marks}) AND parent_session_id IS NOT NULL "
-                    f"AND parent_session_id <> ''", ids)
+                    f"AND parent_session_id <> ''", ids)  # nosec B608 - the only interpolation is {marks}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 nxt: set = set()
                 for child, parent in rows:
                     if child and parent and child not in out:
@@ -9464,21 +9464,21 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 "FROM git_session_commits l "
                 "LEFT JOIN git_commits c "
                 "  ON c.repo_root = l.repo_root AND c.sha = l.sha "
-                f"WHERE l.repo_root IN ({placeholders})", rvals)
+                f"WHERE l.repo_root IN ({placeholders})", rvals)  # nosec B608 - the only interpolation is {placeholders}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
         except Exception:
             lrows = []
         try:
             prrows = self._fetch(
                 "SELECT repo_root, number, state, merged_at, head_branch, "
                 "       merge_commit "
-                f"FROM git_pull_requests WHERE repo_root IN ({placeholders})",
+                f"FROM git_pull_requests WHERE repo_root IN ({placeholders})",  # nosec B608 - the only interpolation is {placeholders}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 rvals)
         except Exception:
             prrows = []
         try:
             svrows = self._fetch(
                 "SELECT repo_root, sha, added_lines, surviving_lines "
-                f"FROM git_line_survival WHERE repo_root IN ({placeholders})",
+                f"FROM git_line_survival WHERE repo_root IN ({placeholders})",  # nosec B608 - the only interpolation is {placeholders}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 rvals)
         except Exception:
             svrows = []
@@ -11294,7 +11294,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 chunk = ids[off:off + 500]
                 ph = ",".join("?" * len(chunk))
                 self._conn.execute(
-                    f"DELETE FROM spans WHERE span_id IN ({ph})", chunk
+                    f"DELETE FROM spans WHERE span_id IN ({ph})", chunk  # nosec B608 - the only interpolation is {ph}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 )
             self._conn.executemany("""
                 INSERT INTO spans (
@@ -11557,7 +11557,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                     chunk = ids[off:off + 500]
                     marks = ", ".join(["?"] * len(chunk))
                     already_stored += len(self._fetch(
-                        f"SELECT record_id FROM otlp_records WHERE record_id IN ({marks})",
+                        f"SELECT record_id FROM otlp_records WHERE record_id IN ({marks})",  # nosec B608 - the only interpolation is {marks}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                         chunk,
                     ))
             except Exception:
@@ -11684,12 +11684,12 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 WHERE session_id IN ({ph})
                   AND agent_type IS NOT NULL AND agent_type <> 'openclaw'
                 GROUP BY session_id
-                """,
+                """,  # nosec B608 - the only interpolation is {ph}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 chunk,
             ))
             for row in self._fetch(
                 f"SELECT session_id, metadata FROM sessions"
-                f" WHERE session_id IN ({ph})",
+                f" WHERE session_id IN ({ph})",  # nosec B608 - the only interpolation is {ph}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 chunk,
             ):
                 src = None
@@ -12721,7 +12721,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 FROM events
                 WHERE session_id IN ({placeholders})
                 GROUP BY session_id
-            """
+            """  # nosec B608 - the only interpolation is {placeholders}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
             out: dict[str, dict[str, Any]] = {}
             for r in self._fetch(sql, ids):
                 out[r[0]] = {"tokens": int(r[1] or 0), "cost_usd": float(r[2] or 0.0)}
@@ -13319,7 +13319,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             chunk = ids[off:off + 500]
             ph = ",".join("?" * len(chunk))
             cur = self._conn.execute(
-                f"SELECT id, chain_hash FROM events WHERE id IN ({ph})", chunk
+                f"SELECT id, chain_hash FROM events WHERE id IN ({ph})", chunk  # nosec B608 - the only interpolation is {ph}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
             )
             for r in cur.fetchall():
                 existing[str(r[0])] = r[1]
@@ -16903,7 +16903,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                     try:
                         for (at, sid_, kind_, sha_, first_, last_, summ_) in self._conn.execute(
                             "SELECT agent_type, session_id, kind, sha256, first_ts, last_ts, summary "
-                            f"FROM session_context WHERE session_id IN ({ph_})", chunk,
+                            f"FROM session_context WHERE session_id IN ({ph_})", chunk,  # nosec B608 - the only interpolation is {ph_}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                         ).fetchall():
                             existing[(str(at), str(sid_), str(kind_), str(sha_))] = (str(first_ or ""), str(last_ or ""), summ_)
                     except Exception:
@@ -17979,7 +17979,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                        outcome, outcome_confidence
                   FROM sessions
                  WHERE session_id IN ({placeholders})
-                """,
+                """,  # nosec B608 - the only interpolation is {placeholders}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 list(ids),
             )
             for r in rows:
@@ -21375,7 +21375,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                         "SELECT table_name, table_type "
                         "FROM information_schema.tables "
                         "WHERE table_schema = 'main' "
-                        f"AND table_name IN ({placeholders})",
+                        f"AND table_name IN ({placeholders})",  # nosec B608 - the only interpolation is {placeholders}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                         sorted(names),
                     ).fetchall()
                     return {
