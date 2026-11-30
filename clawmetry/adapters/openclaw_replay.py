@@ -337,7 +337,7 @@ class _Sources:
             rows = conn.execute(
                 "SELECT %s FROM operator_approvals WHERE %s "
                 "ORDER BY created_at_ms ASC LIMIT %d"
-                % (", ".join(have), " OR ".join(clauses), _MAX_DB_ROWS),
+                % (", ".join(have), " OR ".join(clauses), _MAX_DB_ROWS),  # nosec B608 - columns filtered from a literal set against the live schema; clauses are literal ? predicates; LIMIT is a module constant
                 params,
             ).fetchall()
         except sqlite3.Error as exc:
@@ -371,7 +371,7 @@ class _Sources:
             rows = conn.execute(
                 "SELECT %s FROM subagent_runs WHERE %s "
                 "ORDER BY created_at ASC LIMIT %d"
-                % (", ".join(select), where, _MAX_DB_ROWS),
+                % (", ".join(select), where, _MAX_DB_ROWS),  # nosec B608 - columns filtered from a literal set against the live schema; clauses are literal ? predicates; LIMIT is a module constant
                 params,
             ).fetchall()
         except sqlite3.Error as exc:

@@ -460,7 +460,7 @@ def _select_rows(store, *, days, node_id, allowed, now):
                CASE WHEN s.running_bytes <= ? AND s.nbytes <= {MAX_EVENT_BYTES}
                     THEN e.data ELSE NULL END AS data
         FROM budgeted s JOIN events e ON e.id=s.id ORDER BY s.rn, s.runtime
-    """, params)
+    """, params)  # nosec B608 - rt is ? placeholders for module-constant prefixes; where is a literal ? predicate; caps are module constants
 
 
 def _build_bundle(store, *, days, node_id, allowed):

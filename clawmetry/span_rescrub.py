@@ -77,7 +77,7 @@ def rescrub_batch(store, *, apply: bool = False, after: str = "",
     except (TypeError, ValueError):
         limit = 200
     rows = store._fetch(
-        "SELECT " + ", ".join(_SELECT_COLS) + " FROM spans "
+        "SELECT " + ", ".join(_SELECT_COLS) + " FROM spans "  # nosec B608 - _SELECT_COLS is a module constant column list; values bound
         "WHERE span_id > ? ORDER BY span_id LIMIT ?",
         [str(after or ""), limit],
     )
@@ -105,7 +105,7 @@ def rescrub_batch(store, *, apply: bool = False, after: str = "",
         updates.append([after_row[i] for _, i in _CONTENT_COLUMNS] + [before[0]])
     out["done"] = len(rows) < limit
     if apply and updates:
-        sql = ("UPDATE spans SET " + ", ".join(c + " = ?" for c, _ in _CONTENT_COLUMNS)
+        sql = ("UPDATE spans SET " + ", ".join(c + " = ?" for c, _ in _CONTENT_COLUMNS)  # nosec B608 - _CONTENT_COLUMNS is a module constant column list; values bound
                + " WHERE span_id = ?")
         with store._write_lock:
             with _ls._txn(store._conn):
