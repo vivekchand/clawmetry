@@ -532,7 +532,7 @@ def _list_ollama_models(host: str) -> list:
         return []
     try:
         url = host.rstrip("/") + "/api/tags"
-        with urllib.request.urlopen(url, timeout=2) as resp:  # noqa: S310
+        with urllib.request.urlopen(url, timeout=2) as resp:  # nosec B310 - url_guard.is_http_url  # noqa: S310
             data = json.loads(resp.read())
             return [m["name"] for m in data.get("models", []) if m.get("name")]
     except Exception:
