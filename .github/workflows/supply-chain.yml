@@ -635,7 +635,7 @@ jobs:
       - name: Bandit findings ratchet (medium+ count, zero HIGH)
         if: always()
         env:
-          BANDIT_MEDIUM_BASELINE: "231"
+          BANDIT_MEDIUM_BASELINE: "211"
         run: |
           if [ -f audit/bandit.failed ] || [ ! -f audit/bandit.json ]; then
             echo "bandit produced no usable report; the outage gate above owns this. Skipping ratchet."
@@ -823,7 +823,7 @@ jobs:
       # 2. Scorecard grades repositories on whether they pin their own actions
       #    by digest, so a floating tag here would be this workflow failing the
       #    check it exists to run.
-      - uses: ossf/scorecard-action@2d1146689b8cda280b9bc96326124645441f03bc # v2.4.4
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:
           results_file: scorecard-results.sarif
           results_format: sarif
@@ -836,6 +836,6 @@ jobs:
           path: scorecard-results.sarif
           retention-days: 30
       # Surfaces findings in the GitHub Security tab rather than only in logs.
-      - uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+      - uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: scorecard-results.sarif

@@ -325,7 +325,7 @@ def _post_json(url: str, payload: dict) -> bool:
             url, data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json",
                      "User-Agent": "clawmetry"})
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:  # nosec B310 - url_guard.is_http_url
             status = getattr(resp, "status", None) or 200
             return 200 <= int(status) < 300
     except Exception as e:

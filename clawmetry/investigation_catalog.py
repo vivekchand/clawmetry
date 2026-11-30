@@ -17,7 +17,7 @@ class InvestigationCatalogMixin:
         lim = max(1, min(int(limit), 200))
         cols = ('session_id', 'node_id', 'agent_type', 'title', 'status', 'outcome',
                 'started_at', 'last_active_at', 'ended_at')
-        rows = self._fetch('SELECT ' + ','.join(cols) + ' FROM sessions WHERE ' + where +
+        rows = self._fetch('SELECT ' + ','.join(cols) + ' FROM sessions WHERE ' + where +  # nosec B608 - cols is a literal tuple; _where emits ? placeholders only; values bound
                            ' ORDER BY updated_at DESC,session_id LIMIT ?', [*params, lim + 1])
         result = []
         for values in rows[:lim]:
@@ -77,7 +77,7 @@ class InvestigationCatalogMixin:
         resolved = {}
         if ids:
             markers = self._fetch('SELECT event_id,resolved_at FROM resolved_errors WHERE event_id IN (' +
-                                  ','.join('?' for _ in ids) + ')', ids)
+                                  ','.join('?' for _ in ids) + ')', ids)  # nosec B608 - ? placeholders sized to ids; ids are bound
             resolved = {eid: {'resolved_at': at} for eid, at in markers}
         groups = extensions.call('investigations.error_groups', {'rows': rows, 'resolved': resolved})
         if not isinstance(groups, dict):

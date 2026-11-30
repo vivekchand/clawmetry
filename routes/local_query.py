@@ -106,7 +106,7 @@ def _urlopen_retry(req):
     n = len(_PROXY_TIMEOUTS)
     for i, t in enumerate(_PROXY_TIMEOUTS):
         try:
-            with urllib.request.urlopen(req, timeout=t) as resp:
+            with urllib.request.urlopen(req, timeout=t) as resp:  # nosec B310 - loopback literal
                 return _json.loads(resp.read().decode("utf-8"))
         except Exception as e:  # noqa: BLE001 — re-raised below
             last = e

@@ -132,7 +132,7 @@ class ProjectsMixin:
                    COUNT(CASE WHEN cost_usd IS NULL AND token_count > 0 THEN 1 END) AS unpriced_events
             FROM deduped
             GROUP BY 1, 2
-        """
+        """  # nosec B608 - only BUCKET_SECS (a module constant int) is interpolated; the three values are bound
         try:
             rows = self._fetch(sql, [raw_floor, since_b, until_i])
         except Exception as e:  # noqa: BLE001 - never raise into a read path
@@ -175,7 +175,7 @@ class ProjectsMixin:
             marks = ",".join("?" * len(chunk))
             for sid, cwd, started, last in self._fetch(
                     f"SELECT session_id, cwd, started_at, last_active_at FROM sessions "
-                    f"WHERE session_id IN ({marks})", chunk):
+                    f"WHERE session_id IN ({marks})", chunk):  # nosec B608 - marks is ? placeholders; ids are bound
                 cur = out.get(sid)
                 if cur is None or (not cur["cwd"] and cwd):
                     out[str(sid)] = {"cwd": cwd or "", "started_at": started or last}

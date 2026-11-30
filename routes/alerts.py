@@ -1174,7 +1174,7 @@ def api_budget_test_telegram():
         req = urllib.request.Request(
             url, data=payload, headers={"Content-Type": "application/json"}
         )
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=10)  # nosec B310 - api.telegram.org https literal
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -1674,7 +1674,7 @@ def api_alert_channels_test():
                     data=json.dumps({"chat_id": chat,
                                      "text": title + "\n" + message}).encode(),
                     headers={"Content-Type": "application/json"}, method="POST")
-                _ur.urlopen(_req, timeout=10)
+                _ur.urlopen(_req, timeout=10)  # nosec B310 - api.telegram.org https literal
                 sent.append("telegram")
             except Exception:
                 pass
@@ -1692,7 +1692,7 @@ def api_alert_channels_test():
                                     "severity": "warning" if severity == "warning" else "critical"},
                     }).encode(),
                     headers={"Content-Type": "application/json"}, method="POST")
-                _ur.urlopen(_req, timeout=10)
+                _ur.urlopen(_req, timeout=10)  # nosec B310 - events.pagerduty.com https literal
                 sent.append("pagerduty")
             except Exception:
                 pass

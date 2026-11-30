@@ -58,7 +58,12 @@ def is_data_error(exc: BaseException) -> bool:
     A DuckDB ``DataError`` (conversion or out-of-range), a ``ValueError`` /
     ``OverflowError``, or the driver's own cast error for a Python value it
     cannot convert. Everything else, including DuckDB's ``IOException`` and
-    ``ConnectionException``, is a store failure."""
+    ``ConnectionException``, is a store failure.
+
+    DuckDB 2.0 moved ``InvalidInputException`` from ``DataError`` to
+    ``ProgrammingError``. We still treat Python-value encoding failures
+    (surrogate characters, unencodable strings) as data errors so the ring
+    flush scrubs and retries rather than failing the whole batch."""
     if isinstance(exc, (ValueError, OverflowError)):
         return True
     try:
@@ -67,7 +72,12 @@ def is_data_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, duckdb.DataError):
         return True
-    return isinstance(exc, RuntimeError) and "Unable to cast Python instance" in str(exc)
+    msg = str(exc)
+    if isinstance(exc, duckdb.InvalidInputException) and (
+        "Python Conversion Failure" in msg or "cannot encode" in msg
+    ):
+        return True
+    return isinstance(exc, RuntimeError) and "Unable to cast Python instance" in msg
 
 
 def _storable_str(s: str) -> str:
