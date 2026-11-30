@@ -1619,6 +1619,17 @@ jobs:
         run: >-
           python3 -m pytest tests/test_adapter_ollama_host_scheme_guard.py
           -v --tb=short
+      # The fifth leg: the two `dashboard.py` urlopen sites whose base comes
+      # from `endpoints.app_url()` / `license._cloud_base()` rather than from
+      # a literal -- the account-email lookup and the trial signup, which are
+      # the in-process copies of two `clawmetry/cli.py` calls the fourth leg
+      # already covers. Registered beside the other four for the same reason:
+      # CI runs explicit file lists, and a guard listed in no workflow runs in
+      # no job at all.
+      - name: Configured-URL scheme guard (dashboard)
+        run: >-
+          python3 -m pytest tests/test_dashboard_config_url_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e

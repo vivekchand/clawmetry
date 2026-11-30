@@ -12572,12 +12572,26 @@ def _account_email_for_token(token):
     try:
         import urllib.parse as _up
         import urllib.request as _ur
+
+        from clawmetry import url_guard as _url_guard
         from clawmetry.endpoints import app_url as _app_url
 
-        url = _app_url() + "/api/cloud/account?token=" + _up.quote(token)
-        with _ur.urlopen(url, timeout=3) as resp:
-            body = json.loads(resp.read() or b"{}")
-        email = _real(body.get("email") if isinstance(body, dict) else "")
+        # `app_url()` resolves CLAWMETRY_APP_BASE / CLAWMETRY_ENDPOINT /
+        # CLAWMETRY_INGEST_URL / the `endpoint` key in
+        # ~/.clawmetry/config.json, so the scheme it returns is
+        # configuration rather than a literal -- and `urlopen` also speaks
+        # file:// and ftp://. Screened before the request is built. This
+        # lookup is best-effort and already answers "" when it cannot be
+        # made, so a refusal takes that same path and the cache below records
+        # it as a miss. The identical lookup in `clawmetry/cli.py`
+        # (_resolve_account_email) is screened the same way (#6743).
+        # See clawmetry/url_guard.py.
+        base = _app_url()
+        if _url_guard.is_http_url(base):
+            url = base + "/api/cloud/account?token=" + _up.quote(token)
+            with _ur.urlopen(url, timeout=3) as resp:  # nosec B310 - url_guard.is_http_url
+                body = json.loads(resp.read() or b"{}")
+            email = _real(body.get("email") if isinstance(body, dict) else "")
     except Exception:
         email = ""
 
@@ -12727,13 +12741,28 @@ def _activate_trial_for_key(api_key, deployment="") -> str:
         # it rides on the trial call so the cloud account records it.
         from clawmetry import onboarding_state as _obs
 
+        from clawmetry import url_guard as _url_guard
+
+        # `_cloud_base()` resolves CLAWMETRY_LICENSE_SERVER, else the
+        # configured ingest URL, so the scheme it returns is configuration
+        # rather than a literal -- and `urlopen` also speaks file:// and
+        # ftp://, serving a file:// URL even when the Request carries a
+        # data= body. Screened before the request is built; every failure
+        # path in this helper already returns "unavailable", so a refusal
+        # takes that same path and the sign-in is unaffected. The identical
+        # call in `clawmetry/cli.py` (_activate_signup_trial) is screened the
+        # same way (#6743). See clawmetry/url_guard.py.
+        _trial_base = _lic._cloud_base()
+        if not _url_guard.is_http_url(_trial_base):
+            return "unavailable"
+
         req = _ur.Request(
-            _lic._cloud_base() + "/api/license/trial/signup",
+            _trial_base + "/api/license/trial/signup",
             data=json.dumps(_obs.trial_signup_body(api_key, deployment)).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with _ur.urlopen(req, timeout=15) as resp:
+        with _ur.urlopen(req, timeout=15) as resp:  # nosec B310 - url_guard.is_http_url
             body = json.loads(resp.read().decode())
         if not (isinstance(body, dict) and body.get("ok")):
             return "unavailable"
