@@ -5581,7 +5581,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'ignored' THEN 1 ELSE 2 END,
                          opened_at DESC
                 LIMIT ?
-            """, params + [max(1, min(int(limit or 100), 500))])
+            """, params + [max(1, min(int(limit or 100), 500))])  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         except Exception as e:  # noqa: BLE001
             log.debug("signals: query_signal_issues failed: %s", e)
             return []
@@ -5640,7 +5640,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
         try:
             rows = self._fetch(
                 f"SELECT {', '.join(self._BRIEF_COLS)} FROM briefs{where} "
-                f"ORDER BY created_at ASC LIMIT ?", [max(1, min(int(limit or 200), 500))])
+                f"ORDER BY created_at ASC LIMIT ?", [max(1, min(int(limit or 200), 500))])  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         except Exception as e:  # noqa: BLE001
             log.debug("briefs: list failed: %s", e)
             return []
@@ -7629,7 +7629,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY last_seen DESC, session_id, signature
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(lim)
         cols = ["session_id", "signature", "repeat_count",
                 "first_seen", "last_seen", "severity", "agent_type", "details"]
@@ -7716,7 +7716,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY s.last_active_at DESC, s.session_id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(lim)
         cols = ["session_id", "agent_type", "cwd", "git_branch",
                 "last_active_at", "cost_usd", "signature", "repeat_count",
@@ -8466,7 +8466,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             lim = 200
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = (f"SELECT {', '.join(self._SELF_REPORT_COLS)} FROM agent_self_reports "
-               f"{where} ORDER BY ts DESC, id LIMIT ?")
+               f"{where} ORDER BY ts DESC, id LIMIT ?")  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(lim)
         try:
             rows = self._fetch(sql, params)
@@ -10418,7 +10418,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY captured_at DESC, agent_id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["node_id", "agent_id", "captured_at", "file_mtime", "content",
                 "content_sha256", "first_session_id", "size_bytes",
@@ -10811,7 +10811,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY COALESCE(sampled_at, '') DESC, session_id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["session_id", "sampled_at", "agent_id", "agent_type",
                 "status", "reviewer_notes", "reviewed_at"]
@@ -11020,7 +11020,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY updated_at DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         return self._decode_asset_rows(self._fetch(sql, params))
 
@@ -11903,7 +11903,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 params.append(agent_type)
             w = ("WHERE " + " AND ".join(where)) if where else ""
             rows = self._fetch(
-                f"SELECT MAX(ts), MAX(received_at), COUNT(*) FROM otlp_records {w}",
+                f"SELECT MAX(ts), MAX(received_at), COUNT(*) FROM otlp_records {w}",  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
                 params,
             )
             if not rows or not rows[0] or not rows[0][2]:
@@ -11998,7 +11998,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY start_ts DESC, span_id DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = [
             "span_id", "trace_id", "parent_span_id", "agent_type", "agent_id",
@@ -12085,7 +12085,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             GROUP BY trace_id
             ORDER BY MIN(start_ts) DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = [
             "trace_id", "session_id", "agent_type",
@@ -12797,7 +12797,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(lim)
 
         out: list[dict[str, Any]] = []
@@ -12977,7 +12977,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             clauses.append("session_id = ?"); params.append(session_id)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = (f"SELECT session_id, ts, event_type, data, token_count "
-               f"FROM events {where} ORDER BY session_id ASC, ts ASC")
+               f"FROM events {where} ORDER BY session_id ASC, ts ASC")  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         rows = self._fetch(sql, params)
 
         per_session: dict[str, dict[str, Any]] = {}
@@ -13768,7 +13768,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM rollup_model_daily {where}
             ORDER BY day DESC, runtime, model
             LIMIT ?
-            """,
+            """,  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
             params,
         )
         cols = ["day", "model", "runtime", "tokens_in", "tokens_out",
@@ -13938,7 +13938,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM rollup_runtime_daily {where}
             ORDER BY day DESC, runtime
             LIMIT ?
-            """,
+            """,  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
             params,
         )
         cols = ["day", "runtime", "tokens", "cost_usd", "sessions",
@@ -13968,7 +13968,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM rollup_session {where}
             ORDER BY COALESCE(last_activity, started_at) DESC NULLS LAST
             LIMIT ?
-            """,
+            """,  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
             params,
         )
         cols = ["session_id", "runtime", "title", "status", "started_at",
@@ -14555,7 +14555,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM events
             {where}
             ORDER BY node_id, created_at ASC, id ASC
-            """,
+            """,  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
             params,
         )
 
@@ -15195,7 +15195,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             GROUP BY r.session_id, ds.cost_usd_d, ds.token_count_d
             ORDER BY updated_at DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         return [_row_to_dict(r, ["session_id","agent_id","started_at","updated_at",
                                   "event_count","message_count","cost_usd","token_count"])
@@ -15247,7 +15247,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["agent_type", "node_id", "ts", "version", "e2e", "size_mb",
                 "events_total", "data"]
@@ -15344,7 +15344,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM openclaw_channels
             {where}
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["session_id", "channel", "chat_type", "subject", "origin_label"]
         return [_row_to_dict(r, cols) for r in self._fetch(sql, params)]
@@ -15409,7 +15409,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             GROUP BY e.session_id
             ORDER BY updated_at DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = [
             "session_id", "agent_id", "started_at", "updated_at",
@@ -15478,7 +15478,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC, id DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "agent_id", "provider", "channel_id", "sender_id",
                 "sender_name", "body", "ts", "direction", "session_key",
@@ -15592,7 +15592,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             GROUP BY provider
             ORDER BY last_ts DESC NULLS LAST
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         cols = ["provider", "total", "msg_in", "msg_out",
                 "distinct_channels", "last_ts"]
         out: list[dict[str, Any]] = []
@@ -15630,7 +15630,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY updated_at DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["agent_type", "cron_id", "agent_id", "name", "schedule",
                 "enabled", "last_run_at", "last_status", "next_run_at",
@@ -15665,7 +15665,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["backup_id", "node_id", "ts", "backup_type", "agent_id",
                 "scope", "file_path", "file_size_bytes", "verify_status",
@@ -15773,7 +15773,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY cr.started_at DESC, cr.id DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(lim)
         cols = ["id", "node_id", "agent_type", "agent_id", "job_id",
                 "started_at", "ended_at", "duration_ms", "status",
@@ -16120,7 +16120,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY s.spawned_at DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["agent_type", "subagent_id", "parent_session_id", "spawned_at",
                 "ended_at", "task", "status", "cost_usd", "token_count",
@@ -16259,7 +16259,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY provider ASC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["provider", "enabled", "config_json_encrypted",
                 "last_test_at", "last_test_ok", "last_test_error", "updated_at"]
@@ -16285,7 +16285,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM channel_config
             {where}
             ORDER BY provider ASC
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         cols = ["provider", "enabled", "last_test_at", "last_test_ok",
                 "last_test_error", "updated_at"]
         return [_row_to_dict(r, cols) for r in self._fetch(sql, params)]
@@ -16535,7 +16535,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY COALESCE(updated_at, created_at) DESC NULLS LAST, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "owner_hash", "name", "condition_json", "enabled",
                 "created_at", "updated_at", "last_fired_at", "fire_count"]
@@ -16575,7 +16575,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY created_at DESC NULLS LAST, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "enabled", "name", "trigger_type", "threshold",
                 "window_seconds", "action_type", "cooldown_seconds", "created_at"]
@@ -16604,7 +16604,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY triggered_at DESC NULLS LAST, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "rule_id", "session_id", "triggered_at", "action_type", "detail_json"]
         out: list[dict] = []
@@ -16816,7 +16816,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY COALESCE(created_at, '') DESC, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "owner_hash", "requestor_session_id", "action", "args",
                 "status", "created_at", "resolved_at", "resolver",
@@ -17041,7 +17041,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "owner_hash", "ts", "rule_name", "verdict",
                 "session_id", "action", "latency_ms"]
@@ -17099,7 +17099,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "session_id", "ts", "tool", "violation_type",
                 "declared_tools", "allowed_tools"]
@@ -17199,7 +17199,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "ts", "type", "severity", "session_id", "rule_id", "description", "snippet"]
         return [dict(zip(cols, r)) for r in self._fetch(sql, params)]
@@ -17229,7 +17229,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self._fetch(
             f"SELECT lower(COALESCE(severity, '')), COUNT(*) "
-            f"FROM security_events {where} GROUP BY 1",
+            f"FROM security_events {where} GROUP BY 1",  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
             params,
         )
         out = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "total": 0}
@@ -17299,7 +17299,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "ts", "actor", "action", "target", "session_id", "result"]
         return [dict(zip(cols, r)) for r in self._fetch(sql, params)]
@@ -17361,7 +17361,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC, id
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["id", "ts", "device_id", "label", "approval_method", "scope_cap", "identity", "node_id"]
         return [dict(zip(cols, r)) for r in self._fetch(sql, params)]
@@ -17541,7 +17541,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY updated_at DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["agent_type", "agent_id", "path", "ts", "blob", "sha256",
                 "size_bytes", "updated_at", "category", "root"]
@@ -17590,7 +17590,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = ["agent_type", "node_id", "ts", "kind", "data"]
         return _decode_data_blob_rows(self._fetch(sql, params), cols)
@@ -18394,7 +18394,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY s.last_active_at DESC NULLS LAST
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         cols = [
             "session_id", "agent_type", "title",
@@ -18541,7 +18541,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY COALESCE(s.last_active_at, s.started_at) DESC NULLS LAST
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         rows = self._fetch(sql, params)
         cols = ["agent_type", "session_id", "agent_id", "title", "started_at",
@@ -18605,7 +18605,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts DESC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         out: list[dict[str, Any]] = []
         for r in self._fetch(sql, params):
@@ -18656,7 +18656,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM events
             {where}
             ORDER BY ts ASC
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         # Aggregate in Python — DuckDB's JSON extraction would work but we
         # want consistent decoding with query_events (which Python already
         # does), and the row counts here are bounded by limit*~200 turns.
@@ -20076,7 +20076,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             {where}
             ORDER BY ts ASC, id ASC
             LIMIT ?
-        """
+        """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(max(1, limit_events)))
         rows = self._fetch(sql, params)
 
@@ -21541,7 +21541,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                        cost_usd, input_tokens, output_tokens, model
                 FROM external_api_calls {where}
                 ORDER BY ts DESC LIMIT ?
-            """
+            """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
             params.append(int(limit))
             rows = self._fetch(sql, params)
         return [dict(zip(cols, r)) for r in rows]
