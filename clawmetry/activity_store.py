@@ -69,7 +69,7 @@ class ActivityStoreMixin:
             self._conn.execute(
                 'INSERT INTO event_changes(event_id,node_id,session_id,agent_type) '
                 'SELECT id,node_id,session_id,agent_type FROM events '
-                f'WHERE id IN ({marks}) ORDER BY id', chunk)
+                f'WHERE id IN ({marks}) ORDER BY id', chunk)  # nosec B608 - marks is ? placeholders; ids are bound
         self._conn.execute('UPDATE event_change_head SET head=GREATEST(head, '
                            '(SELECT COALESCE(MAX(position),0) FROM event_changes)) WHERE singleton=1')
         head, floor = self._conn.execute('SELECT head,floor FROM event_change_head WHERE singleton=1').fetchone()
@@ -111,7 +111,7 @@ class ActivityStoreMixin:
             where, params = _where(scope)
             changes = self._fetch('SELECT position,event_id FROM event_changes '
                                   f'WHERE position>? AND position<=? AND {where} '
-                                  'ORDER BY position LIMIT ?', [position, head, *params, lim + 1])
+                                  'ORDER BY position LIMIT ?', [position, head, *params, lim + 1])  # nosec B608 - _where emits ? placeholders only; values bound
             body['has_more'] = len(changes) > lim
             changes = changes[:lim]
             position = changes[-1][0] if body['has_more'] else head
@@ -142,7 +142,7 @@ class ActivityStoreMixin:
             )
             where, params = scope_sql(session_id, runtime, node_id)
             sessions = self._fetch('SELECT status,ended_at,last_active_at,outcome FROM sessions '
-                                   f'WHERE {where} ORDER BY updated_at DESC LIMIT 1', params)
+                                   f'WHERE {where} ORDER BY updated_at DESC LIMIT 1', params)  # nosec B608 - scope_sql emits ? placeholders only; values bound
             body['execution'] = execution_state(sessions)
             body['incidents'] = [current_incident(row) for row in self.query_incidents(**scope, limit=20)]
         body['cursor'] = encode_cursor(scope, [epoch, position], 'activity')

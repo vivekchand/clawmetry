@@ -162,7 +162,7 @@ class IncidentStoreMixin:
     def _episode_row_locked(self, incident_id):
         """Read the fixed episode columns with a bound identity, under its transaction."""
         return self._conn.execute(
-            f"SELECT {_SELECT} FROM incident_episodes WHERE incident_id=?",
+            f"SELECT {_SELECT} FROM incident_episodes WHERE incident_id=?",  # nosec B608 - _SELECT is a module constant column list
             [incident_id]).fetchone()
 
     def record_incident_observation(self, *, incident, node_id, observed_at=None):
@@ -329,7 +329,7 @@ class IncidentStoreMixin:
         with self._write_lock, _txn(self._conn):
             rows = self._conn.execute(
                 f"SELECT {_SELECT} FROM incident_episodes WHERE state='active' "
-                "AND (last_evidence_at IS NULL OR last_evidence_at <= ?)",
+                "AND (last_evidence_at IS NULL OR last_evidence_at <= ?)",  # nosec B608 - _SELECT is a module constant column list
                 [now - STALE_AFTER_MS]).fetchall()
             for row in rows:
                 incident = _row(row)
@@ -384,7 +384,7 @@ class IncidentStoreMixin:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return [_row(r) for r in self._fetch(
             f"SELECT {_SELECT} FROM incident_episodes{where} "
-            "ORDER BY updated_at DESC, incident_id DESC LIMIT ?", args + [lim])]
+            "ORDER BY updated_at DESC, incident_id DESC LIMIT ?", args + [lim])]  # nosec B608 - _SELECT constant; clause keys literal, values bound
 
     def query_incident_heads(self, *, session_id=None, runtime=None, node_id=None, limit=600):
         """Only open episodes, including stale ones, for bounded reconciliation."""
@@ -395,7 +395,7 @@ class IncidentStoreMixin:
                 clauses.append("i." + key + " = ?")
                 args.append(str(val))
         return [_row(r) for r in self._fetch(
-            "SELECT " + ", ".join("i." + k for k in _COLS) +
+            "SELECT " + ", ".join("i." + k for k in _COLS) +  # nosec B608 - _COLS is a module constant column list
             " FROM incident_heads h JOIN incident_episodes i USING (incident_id) WHERE " +
             " AND ".join(clauses) + " ORDER BY i.updated_at DESC LIMIT ?",
             args + [max(1, min(int(limit), 1000))])]

@@ -226,7 +226,7 @@ def _latency_block(store: Any, ctx: dict) -> dict:
                 WHERE parent_session_id IS NOT NULL AND parent_session_id <> '')
            {('AND ' + scoped) if scoped else ''}
          LIMIT {ROW_LIMIT}
-    """, [ctx["cutoff_ms"], *ctx["params"]])
+    """, [ctx["cutoff_ms"], *ctx["params"]])  # nosec B608 - runtime clause is ? placeholders; values bound
     durs = []
     for started, ended in rows:
         a, b = parse_ts(started), parse_ts(ended)
@@ -298,7 +298,7 @@ def _handoff_block(store: Any, ctx: dict) -> dict:
            {('AND ' + scoped) if scoped else ''}
          ORDER BY a.spawned_at DESC
          LIMIT {ROW_LIMIT}
-    """, [ctx["cutoff_iso"], *ctx["params"]])
+    """, [ctx["cutoff_iso"], *ctx["params"]])  # nosec B608 - runtime clause is ? placeholders; values bound
     total = finished = failed = 0
     durs = []
     for spawned, ended, status, outcome in rows:
@@ -334,7 +334,7 @@ def _guardrail_block(store: Any, ctx: dict) -> dict:
         SELECT COUNT(*) FROM sessions
          WHERE COALESCE(last_active_at, started_at, '') >= ?
            {('AND ' + scoped) if scoped else ''}
-    """, [ctx["cutoff_iso"], *ctx["params"]])
+    """, [ctx["cutoff_iso"], *ctx["params"]])  # nosec B608 - runtime clause is ? placeholders; values bound
     active = int(row[0][0] or 0) if row else 0
 
     hits: dict = {}
@@ -346,12 +346,12 @@ def _guardrail_block(store: Any, ctx: dict) -> dict:
          "SELECT requestor_session_id FROM approvals "
          "WHERE COALESCE(resolved_at, created_at, '') >= ? "
          "AND lower(COALESCE(decision, status, '')) IN ("
-         + ",".join("?" * len(APPROVAL_DENIED)) + ")",
+         + ",".join("?" * len(APPROVAL_DENIED)) + ")",  # nosec B608 - ? placeholders for a module constant set
          [ctx["cutoff_iso"], *sorted(APPROVAL_DENIED)]),
         ("guardrail_block",
          "SELECT session_id FROM guardrail_events WHERE ts >= ? "
          "AND lower(COALESCE(verdict, '')) IN ("
-         + ",".join("?" * len(GUARDRAIL_BLOCK_VERDICTS)) + ")",
+         + ",".join("?" * len(GUARDRAIL_BLOCK_VERDICTS)) + ")",  # nosec B608 - ? placeholders for a module constant set
          [ctx["cutoff_iso"], *sorted(GUARDRAIL_BLOCK_VERDICTS)]),
     )
     for source, sql, params in probes:
@@ -381,7 +381,7 @@ def _review_block(store: Any, ctx: dict) -> dict:
          WHERE reviewed_at IS NOT NULL AND reviewed_at >= ?
            {('AND ' + scoped) if scoped else ''}
          GROUP BY status
-    """, [ctx["cutoff_iso"], *ctx["params"]])
+    """, [ctx["cutoff_iso"], *ctx["params"]])  # nosec B608 - runtime clause is ? placeholders; values bound
     counts = {str(s or ""): int(n or 0) for s, n in rows}
     correct = counts.get("reviewed_correct", 0)
     wrong = counts.get("reviewed_wrong", 0)
@@ -406,7 +406,7 @@ def _ground_truth_block(store: Any, ctx: dict) -> dict:
          WHERE reported_at >= ?
            {('AND ' + scoped) if scoped else ''}
          LIMIT {ROW_LIMIT}
-    """, [ctx["cutoff_ms"], *ctx["params"]])
+    """, [ctx["cutoff_ms"], *ctx["params"]])  # nosec B608 - runtime clause is ? placeholders; values bound
     verdicts = [bool(c) for c, _ in rows if c is not None]
     firsts = [bool(f) for _, f in rows if f is not None]
     return {

@@ -133,7 +133,7 @@ class InvestigationStoreMixin:
         cols = ",".join(_EVENT_COLS)
         rows = [_row_to_event(r, _EVENT_COLS) for r in self._fetch(
             f"SELECT {cols} FROM events WHERE {history_where} "
-            "ORDER BY ts DESC, id DESC LIMIT ?", history_params + [lim + 1])]
+            "ORDER BY ts DESC, id DESC LIMIT ?", history_params + [lim + 1])]  # nosec B608 - _EVENT_COLS constant; scope_sql clause is ? only
         more = len(rows) > lim
         body["rows"] = rows[:lim]
         coverage.update(returned=len(body["rows"]), has_more=more)
@@ -144,7 +144,7 @@ class InvestigationStoreMixin:
             coverage.update(from_ts=body["rows"][-1]["ts"], to_ts=body["rows"][0]["ts"])
         session = self._fetch(
             "SELECT status, ended_at, last_active_at, outcome FROM sessions WHERE " +
-            where + " ORDER BY updated_at DESC LIMIT 1", params)
+            where + " ORDER BY updated_at DESC LIMIT 1", params)  # nosec B608 - scope_sql emits ? placeholders only; values bound
         if session:
             body["execution"] = execution_state(session)
         if incident_id:
@@ -161,7 +161,7 @@ class InvestigationStoreMixin:
                     marks = ",".join("?" for _ in ids)
                     body["evidence_rows"] = [_row_to_event(r, _EVENT_COLS) for r in self._fetch(
                         f"SELECT {cols} FROM events WHERE {where} AND created_at >= ? "
-                        f"AND id IN ({marks}) ORDER BY ts, id", params + [cutoff, *ids])]
+                        f"AND id IN ({marks}) ORDER BY ts, id", params + [cutoff, *ids])]  # nosec B608 - _EVENT_COLS constant; marks is ? placeholders
                 available = {r["id"] for r in body["evidence_rows"]}
                 missing = [eid for eid in ids if eid not in available]
                 coverage.update(missing_event_ids=missing, evidence_complete=not missing)
@@ -170,7 +170,7 @@ class InvestigationStoreMixin:
                 body["native_spans"] = self._investigation_native_spans(refs, scope, cutoff)
         if event_id:
             selected = [_row_to_event(r, _EVENT_COLS) for r in self._fetch(
-                f"SELECT {cols} FROM events WHERE {where} AND created_at>=? AND id=?",
+                f"SELECT {cols} FROM events WHERE {where} AND created_at>=? AND id=?",  # nosec B608 - _EVENT_COLS constant; scope_sql clause is ? only
                 params + [cutoff, event_id])]
             known = {r['id'] for r in body['evidence_rows']}
             body['evidence_rows'].extend(r for r in selected if r['id'] not in known)
@@ -192,7 +192,7 @@ class InvestigationStoreMixin:
             args.extend([span, trace] if trace else [span])
         cols = ("span_id", "trace_id", "parent_span_id", "name", "kind", "status_code",
                 "start_ts", "end_ts", "duration_ms", "tool_name")
-        rows = self._fetch("SELECT " + ",".join(cols) + " FROM spans WHERE session_id=? "
+        rows = self._fetch("SELECT " + ",".join(cols) + " FROM spans WHERE session_id=? "  # nosec B608 - column tuple is a local literal; values bound
                            "AND node_id=? AND agent_type=? AND start_ts>=? AND (" +
                            " OR ".join(clauses) + ") LIMIT 65",
                            [scope["session_id"], scope["node_id"], scope["runtime"],
