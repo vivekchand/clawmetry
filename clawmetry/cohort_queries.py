@@ -91,7 +91,7 @@ def _signals_by_session(store: Any, session_ids: list[str]) -> dict[str, set]:
             ph = ",".join("?" * len(chunk))
             rows = store._fetch(
                 f"SELECT session_id, {name_col} FROM signal_matches "
-                f"WHERE session_id IN ({ph})", chunk)
+                f"WHERE session_id IN ({ph})", chunk)  # nosec B608 - column from a closed literal set; ids bound
             for sid, name in rows:
                 if sid and name:
                     out.setdefault(str(sid), set()).add(str(name))
@@ -115,7 +115,7 @@ def _context_hash_by_session(store: Any, session_ids: list[str]) -> dict[str, st
             ph = ",".join("?" * len(chunk))
             rows = store._fetch(
                 f"SELECT session_id, {hash_col} FROM session_context "
-                f"WHERE session_id IN ({ph})", chunk)
+                f"WHERE session_id IN ({ph})", chunk)  # nosec B608 - column from a closed literal set; ids bound
             for sid, h in rows:
                 if sid and h:
                     out[str(sid)] = str(h)
@@ -160,7 +160,7 @@ def cohort_sessions(store: Any, *, since: str | None = None,
         {where}
         ORDER BY COALESCE(s.started_at, s.last_active_at, '') DESC
         LIMIT ?
-    """
+    """  # nosec B608 - clauses are literals; values bound
     params.append(int(max(1, min(int(limit), SESSION_SCAN_LIMIT))))
     cols = ["session_id", "node_id", "title", "started_at", "last_active_at",
             "ended_at", "status", "cost_usd", "total_tokens", "metadata",
@@ -208,7 +208,7 @@ def _tool_sequences(store: Any, session_ids: list[str],
             WHERE session_id IN ({ph}) AND event_type IN ({tph})
         ) WHERE rn <= ?
         ORDER BY session_id, ts
-    """
+    """  # nosec B608 - ph/tph are ? placeholders; values bound
     params: list[Any] = list(session_ids) + list(_TOOL_BEARING_EVENT_TYPES) + [int(per_session)]
     seqs: dict[str, list[str]] = {sid: [] for sid in session_ids}
     for sid, et, data in store._fetch(sql, params):

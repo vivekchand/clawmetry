@@ -124,7 +124,7 @@ def _probe(store, sessions: list, keyed_ids: list) -> tuple:
         try:
             rows = store._fetch(
                 "SELECT DISTINCT session_id FROM events "
-                f"WHERE session_id IN ({marks}) AND id NOT LIKE 'otlp:%'",
+                f"WHERE session_id IN ({marks}) AND id NOT LIKE 'otlp:%'",  # nosec B608 - marks is ? placeholders; ids are bound
                 list(chunk),
             )
             owned.update(str(r[0]) for r in rows if r and r[0])
@@ -134,7 +134,7 @@ def _probe(store, sessions: list, keyed_ids: list) -> tuple:
             rows = store._fetch(
                 "SELECT session_id, id, data FROM events WHERE id LIKE 'otlp:%' "
                 "AND event_type IN ('tool_call', 'tool_result') "
-                f"AND session_id IN ({marks})",
+                f"AND session_id IN ({marks})",  # nosec B608 - marks is ? placeholders; ids are bound
                 list(chunk),
             )
         except Exception:
@@ -152,7 +152,7 @@ def _probe(store, sessions: list, keyed_ids: list) -> tuple:
         marks = ", ".join(["?"] * len(chunk))
         try:
             for eid, data in store._fetch(
-                f"SELECT id, data FROM events WHERE id IN ({marks})", list(chunk),
+                f"SELECT id, data FROM events WHERE id IN ({marks})", list(chunk),  # nosec B608 - marks is ? placeholders; ids are bound
             ):
                 by_id[str(eid)] = signal_of({"id": eid, "data": _decode_blob(data)})
         except Exception:
