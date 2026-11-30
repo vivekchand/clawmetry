@@ -3319,7 +3319,7 @@ def _send_webhook_alert(url, alert_data, payload_type="generic"):
             headers=headers,
             method="POST",
         )
-        _ur.urlopen(req, timeout=10)
+        _ur.urlopen(req, timeout=10)  # nosec B310 - url_guard.is_http_url
     except Exception:
         pass
 

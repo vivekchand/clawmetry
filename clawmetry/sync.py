@@ -29146,7 +29146,7 @@ def _post_local_alert_webhook(url: str, payload: dict) -> bool:
                 "User-Agent": "clawmetry-daemon",
             },
         )
-        with urllib.request.urlopen(
+        with urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
             req, timeout=_LOCAL_ALERTS_WEBHOOK_TIMEOUT_SEC
         ) as resp:
             status = getattr(resp, "status", None) or 200
