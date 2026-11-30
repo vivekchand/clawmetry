@@ -477,6 +477,11 @@ def test_one_unstorable_span_keeps_the_rest_of_the_batch(store, ls):
     assert stored == {"otlp:oia-ring-ok": 120, "otlp:oia-ring-beyond": None}
 
     assert ls._is_data_error(duckdb.ConversionException("out of range"))
+    # DuckDB 2.0 reclassified InvalidInputException from DataError to ProgrammingError;
+    # Python-value encoding failures are still data errors, not store failures.
+    assert ls._is_data_error(duckdb.InvalidInputException(
+        "Python Conversion Failure: cannot encode str as UTF-8"))
+    assert not ls._is_data_error(duckdb.InvalidInputException("some other invalid input"))
     assert not ls._is_data_error(duckdb.IOException("disk I/O error"))
     assert not ls._is_data_error(duckdb.ConnectionException("Connection already closed"))
     assert not ls._is_data_error(RuntimeError("disk full"))
