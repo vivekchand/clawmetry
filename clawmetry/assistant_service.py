@@ -262,7 +262,7 @@ SQL compiler contract (the query endpoint enforces this after generation):
 - Use only these allowlisted arithmetic operators: {operators}. Use ordinary SQL predicates such as =, >, <, IN and IS NULL only when needed by the question; do not invent functions or operators outside this contract.
 - The derived `runtime` value is an exact lower-case literal from this list: {runtimes}. On sessions/events, use `runtime` for attribution and compare it to one of these exact literals. Do not compare runtimes with display labels and do not group by legacy `agent_type`.
 - If a function or operator is not listed, use a simpler SELECT instead of guessing.
-"""
+"""  # nosec B608 - prompt contract text, not SQL; this string is never executed as a query
 
 def _egress_suppressed() -> bool:
     """Fail closed when the deployment forbids discretionary network calls."""

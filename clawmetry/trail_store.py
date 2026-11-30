@@ -291,7 +291,7 @@ class TrailStoreMixin:
                 prrows = self._fetch(
                     "SELECT repo_root, number, state, title, url, merged_at, "
                     "       head_branch, base_branch, merge_commit, basis "
-                    f"FROM git_pull_requests WHERE repo_root IN ({ph})", roots)
+                    f"FROM git_pull_requests WHERE repo_root IN ({ph})", roots)  # nosec B608 - ph is ? placeholders sized to roots; roots are bound
             except Exception:
                 prrows = []
         pr_by_commit: dict[tuple, dict] = {}

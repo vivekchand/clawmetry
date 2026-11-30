@@ -307,7 +307,7 @@ class _Read:
             params.append(anchor)
         direction = 'DESC' if pairs or self.mode == 'recent' else 'ASC'
         table = 'main.events' if source == 'events' else 'main.replay_events'
-        sql = f"SELECT {eid}, CAST({ts} AS VARCHAR), {cols} FROM {table} WHERE "+' AND '.join(clauses)+f' ORDER BY {ts} {direction}, {eid} {direction} LIMIT ?'
+        sql = f"SELECT {eid}, CAST({ts} AS VARCHAR), {cols} FROM {table} WHERE "+' AND '.join(clauses)+f' ORDER BY {ts} {direction}, {eid} {direction} LIMIT ?'  # nosec B608 - eid/ts/cols/table/direction are literals chosen by source; clauses emit ? only; values bound
         params.append(cap)
         return [(source, row[0], _date(row[1]), *row[2:]) for row in self.fetch(sql, params)]
 
@@ -336,7 +336,7 @@ class _Read:
             clauses, params, _ts = self.predicate(source)
             clauses.extend([idcol+' = ?', f'octet_length({column}) <= ?'])
             params.extend([eid, available])
-            rows = self.fetch(f'SELECT {column} FROM {table} WHERE '+' AND '.join(clauses)+' LIMIT 1', params)
+            rows = self.fetch(f'SELECT {column} FROM {table} WHERE '+' AND '.join(clauses)+' LIMIT 1', params)  # nosec B608 - column/table/idcol come from a literal conditional; clauses emit ? only; values bound
             if not rows or rows[0][0] is None:
                 reason = 'payload_unavailable'
             else:

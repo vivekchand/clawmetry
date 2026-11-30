@@ -47,7 +47,7 @@ class SecurityIngestStoreMixin:
             raise ValueError("Security journal position is unavailable")
         cols = _EVENT_COLS + ["created_at"]
         rows = self._fetch(
-            "SELECT c.position," + ",".join("e." + c for c in cols) +
+            "SELECT c.position," + ",".join("e." + c for c in cols) +  # nosec B608 - cols is the module constant _EVENT_COLS; values bound
             " FROM event_changes c LEFT JOIN events e ON e.id=c.event_id "
             "WHERE c.position>? AND c.position<=? ORDER BY c.position LIMIT ?",
             [position, head, max(1, min(128, int(limit)))])
@@ -73,7 +73,7 @@ class SecurityIngestStoreMixin:
         ids = self._fetch(
             "SELECT event_id,MAX(position) AS last_position FROM event_changes "
             f"WHERE {where} AND position<=? GROUP BY event_id "
-            "ORDER BY last_position DESC LIMIT ?",
+            "ORDER BY last_position DESC LIMIT ?",  # nosec B608 - _security_runtime_clause emits ? placeholders only; values bound
             [session_id, node_id, *prefixes, runtime, position, max(1, min(200, int(limit)))])
         if not ids:
             return []
