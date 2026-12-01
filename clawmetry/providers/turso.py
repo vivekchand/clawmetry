@@ -8,6 +8,7 @@ import os
 import urllib.request
 import urllib.error
 from clawmetry.providers.base import ClawMetryDataProvider, Event, Session
+from clawmetry.url_guard import is_http_url
 
 logger = logging.getLogger("clawmetry.providers.turso")
 
@@ -33,6 +34,19 @@ class TursoDataProvider(ClawMetryDataProvider):
 
     def _query(self, sql, params=None):
         if not self.turso_url or not self.turso_token:
+            return []
+        # TURSO_URL is configuration (constructor argument, else the
+        # environment), so its scheme is operator-supplied rather than a
+        # literal. `urlopen` serves a `file://` URL even when the Request
+        # carries a `data=` body, so a mistyped or hostile value would read a
+        # local file -- with the Turso bearer token on the request -- and this
+        # method would then parse the file as the query result. Screened here,
+        # alongside the credential precondition above, so a refusal takes the
+        # same documented "no rows" path every other failure here takes.
+        if not is_http_url(self.turso_url):
+            logger.warning(
+                "Turso query skipped: TURSO_URL is not an http(s) URL"
+            )
             return []
         args = []
         for p in params or []:
@@ -62,7 +76,9 @@ class TursoDataProvider(ClawMetryDataProvider):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(  # nosec B310 - is_http_url
+                req, timeout=8
+            ) as resp:
                 data = json.loads(resp.read())
             result = data["results"][0]
             if result.get("type") == "error":

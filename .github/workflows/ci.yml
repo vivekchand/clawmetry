@@ -1659,6 +1659,20 @@ jobs:
         run: >-
           python3 -m pytest tests/test_license_config_url_scheme_guard.py
           -v --tb=short
+      # The eighth leg: the two remaining config-sourced `urlopen` sites that
+      # POST a request BODY -- `insights._synthesize_via_relay`
+      # (RELAY_SYNTHESIZE_URL, from CLAWMETRY_ENDPOINT / CLAWMETRY_INGEST_URL
+      # / config "endpoint") and `providers.turso._query` (TURSO_URL). A body
+      # is what makes these worth their own leg: `urlopen` serves a `file://`
+      # URL even when the Request carries `data=`, so an unguarded site reads
+      # a local file -- while the request carried a credential -- and the
+      # caller parses that file as the upstream response. Registered beside
+      # the other seven for the same reason: CI runs explicit file lists, and
+      # a guard listed in no workflow runs in no job at all.
+      - name: Configured-URL scheme guard (relay + turso)
+        run: >-
+          python3 -m pytest tests/test_relay_turso_config_url_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
