@@ -1797,6 +1797,7 @@ jobs:
             tests/test_application_accounting.py \
             tests/test_application_costs.py \
             tests/test_application_costs_intake.py \
+            tests/test_application_costs_live.py \
             tests/test_application_history.py \
             tests/test_application_history_dates.py \
             tests/test_history_protocol.py \
