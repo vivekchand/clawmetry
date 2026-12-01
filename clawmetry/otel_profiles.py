@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from collections.abc import Mapping
+from typing import Any, Callable, Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,13 @@ class OtelRuntimeProfile:
     (see ``clawmetry.instrument``). ``None`` = no ``clawmetry instrument``
     support for this runtime."""
 
+    span_matcher: Optional[Callable[[Mapping[str, Any]], bool]] = None
+    """Pure structural compatibility check; service names alone are insufficient.
+    This does not authenticate an emitter or grant process-control authority."""
+
+    span_matcher_version: str = ""
+    """Version of the supported source contract, independent of app identity."""
+
     def matches_service(self, service_name: str) -> bool:
         s = (service_name or "").strip().lower()
         return bool(s) and s in tuple(x.lower() for x in self.service_names)
@@ -93,6 +101,69 @@ class OtelRuntimeProfile:
         if not self.session_key_prefix or sid.startswith(self.session_key_prefix):
             return sid
         return self.session_key_prefix + sid
+
+
+@dataclass(frozen=True)
+class SpanClassification:
+    source_kind: str
+    state: str
+    profile: Optional[OtelRuntimeProfile] = None
+    reason: Optional[str] = None
+
+    @property
+    def custom_accounting_supported(self):
+        return self.source_kind == "custom" and self.state == "supported"
+
+
+def classify_span(evidence: Mapping[str, Any]) -> SpanClassification:
+    """Classify once; all row/session/tool/wait consumers share this result.
+
+    Routing headers and agent.type cannot establish native compatibility. Match
+    candidates against original typed resource evidence, before header routing.
+    Errors are represented by fixed reasons, never by source exception strings.
+    """
+    if not isinstance(evidence, Mapping):
+        return SpanClassification("custom", "unsupported", reason="invalid_evidence")
+    original = evidence.get("original_resource")
+    if not isinstance(original, Mapping) or evidence.get("invalid_identity_keys"):
+        return SpanClassification("custom", "unsupported", reason="invalid_identity")
+    effective = evidence.get("effective_resource", original)
+    if not isinstance(effective, Mapping) or not isinstance(effective.get("service.name"), str) or not effective["service.name"].strip():
+        return SpanClassification("custom", "unsupported", reason="missing_identity")
+    service = original.get("service.name")
+    if not isinstance(service, str) or not service.strip():
+        # A deliberate routing name can identify a custom app. It still cannot
+        # establish a native source when original exporter evidence is absent.
+        return SpanClassification("custom", "supported")
+    matches, legacy = [], False
+    for profile in all_profiles():
+        try:
+            candidate = (profile.span_matcher is not None and not profile.service_names
+                         or profile.matches_service(service))
+        except Exception:
+            return SpanClassification("custom", "unsupported", reason="profile_match_failed")
+        if not candidate:
+            continue
+        if profile.span_matcher is None:
+            legacy = True
+            continue
+        if not isinstance(profile.span_matcher_version, str) or not profile.span_matcher_version.strip() or len(profile.span_matcher_version) > 128:
+            return SpanClassification("custom", "unsupported", reason="unversioned_profile")
+        try:
+            matched = profile.span_matcher(evidence)
+        except Exception:
+            return SpanClassification("custom", "unsupported", reason="profile_match_failed")
+        if not isinstance(matched, bool):
+            return SpanClassification("custom", "unsupported", reason="invalid_profile_result")
+        if matched:
+            matches.append(profile)
+    if len(matches) > 1:
+        return SpanClassification("custom", "unsupported", reason="ambiguous_profile")
+    if matches:
+        return SpanClassification("native_profile", "supported", matches[0])
+    if legacy:
+        return SpanClassification("custom", "unsupported", reason="profile_upgrade_required")
+    return SpanClassification("custom", "supported")
 
 
 _lock = threading.Lock()

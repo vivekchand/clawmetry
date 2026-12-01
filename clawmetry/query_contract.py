@@ -294,6 +294,8 @@ QUERY_CONTRACT: dict = {
             "trace_id": _arg(),
             "span_id": _arg(),
             "conversation_id": _arg(),
+            "model": _arg(),
+            "provider": _arg(),
             "cursor": _arg(),
             "limit": _arg(default=50, lo=1, hi=100),
         },

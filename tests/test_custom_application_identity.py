@@ -59,3 +59,10 @@ def test_explicit_conversation_cannot_collide_with_trace_fallback_or_other_app()
 def test_invalid_wire_ids_do_not_get_synthetic_valid_storage_identity(trace, span):
     with pytest.raises(ValueError):
         storage_span_key(application_key("app"), trace, span)
+
+
+def test_conversation_preserves_existing_history_unicode_identity_boundary():
+    app = application_key("app")
+    assert compatibility_session_key(app, TRACE, "😀" * 1024)
+    with pytest.raises(ValueError):
+        compatibility_session_key(app, TRACE, "😀" * 1025)

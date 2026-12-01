@@ -9865,7 +9865,7 @@ def _local_dispatch_fallback(shape: str, args: dict) -> dict:
 # but defined here so the daemon-only fallback path doesn't need the
 # routes package on sys.path.
 _SHAPE_ALLOWED_KWARGS = {
-    "application_history": {"agent_type", "since_ms", "until_ms", "view", "conversation_id", "trace_id", "span_id", "cursor", "limit"},
+    "application_history": {"agent_type", "since_ms", "until_ms", "view", "conversation_id", "trace_id", "span_id", "cursor", "limit", "model", "provider"},
     "physical_ai_runs": {"limit", "robot_id", "before_ns", "before_run_id"},
     "physical_ai_events": {"run_id", "after", "limit"},
     "robotics_runs": {"limit", "before_ns", "before_run_id"},
@@ -17456,7 +17456,7 @@ def _build_runtime_summary(limit: int = 20000):
 _OTLP_APP_CAP = int(os.environ.get("CLAWMETRY_OTLP_APP_CAP", "50") or "50")
 
 
-def _humanize_service_name(service_name: str, agent_type: str) -> str:
+def _humanize_service_name(service_name: str, agent_type: str, namespace: str = "") -> str:
     """Friendly display label for a foreign OTLP app row.
 
     ``agent_type`` is the slugified service.name (#2822: lowercased, non-alnum
@@ -17473,7 +17473,7 @@ def _humanize_service_name(service_name: str, agent_type: str) -> str:
     if not base:
         base = (agent_type or "").replace("_", " ").replace("-", " ").strip()
         base = " ".join(w.capitalize() for w in base.split()) or (agent_type or "app")
-    return f"{base} (OTel)"
+    return f"{base}{' / ' + namespace if namespace else ''} (OTel)"
 
 
 def _merge_otlp_apps_into_summary(out: dict, store) -> None:
@@ -17529,7 +17529,7 @@ def _merge_otlp_apps_into_summary(out: dict, store) -> None:
                 existing["cost_recorded"] = bool(r.get("cost_fields")) or bool(r.get("cost_usd"))
                 if not existing.get("display_name"):
                     existing["display_name"] = _humanize_service_name(
-                        r.get("service_name") or "", at)
+                        r.get("service_name") or "", at, r.get("namespace") or "")
                 existing["traces"] = int(r.get("traces") or 0)
                 existing["spans"] = int(r.get("spans") or 0)
                 for key in ("sessions", "turns", "tokens"):
@@ -17571,7 +17571,7 @@ def _merge_otlp_apps_into_summary(out: dict, store) -> None:
             "otlp": True,
             "tokens_recorded": bool(r.get("token_fields")) or bool(r.get("tokens")),
             "cost_recorded": bool(r.get("cost_fields")) or bool(r.get("cost_usd")),
-            "display_name": _humanize_service_name(r.get("service_name") or "", at),
+            "display_name": _humanize_service_name(r.get("service_name") or "", at, r.get("namespace") or ""),
             "traces": int(r.get("traces") or 0),
             "spans": int(r.get("spans") or 0),
         }

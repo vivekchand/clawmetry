@@ -24,6 +24,51 @@ MAX_FIELD_OCCURRENCES = 16
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 _ABSENT = object()
 
+# Only structural identity, model and measurement evidence is captured. Content
+# and arbitrary attributes never enter the accounting companion.
+TOKEN_ALIASES = {
+    "input": ("gen_ai.usage.input_tokens", "llm.token_count.prompt",
+              "llm.usage.prompt_tokens", "input_tokens", "prompt_tokens", "tokens.input"),
+    "output": ("gen_ai.usage.output_tokens", "llm.token_count.completion",
+               "llm.usage.completion_tokens", "output_tokens", "completion_tokens", "tokens.output"),
+    "total": ("gen_ai.usage.total_tokens", "llm.token_count.total",
+              "llm.usage.total_tokens", "total_tokens"),
+    "cache_read": ("gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens",
+                   "llm.token_count.prompt_details.cache_read", "cache_read_input_tokens"),
+    "cache_write": ("gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens",
+                    "llm.token_count.prompt_details.cache_write", "cache_creation_input_tokens"),
+    "cache_input": ("llm.token_count.prompt_details.cache_input",),
+    "reasoning": ("gen_ai.usage.reasoning.output_tokens", "llm.token_count.completion_details.reasoning"),
+}
+MONEY_ALIASES = ("gen_ai.usage.cost_usd", "llm.cost.total", "llm.usage.cost", "cost_usd", "cost.usd")
+TEXT_ALIASES = {
+    "operation": ("gen_ai.operation.name",),
+    "openinference_kind": ("openinference.span.kind",),
+    "requested_model": ("gen_ai.request.model", "llm.request.model_name"),
+    "response_model": ("gen_ai.response.model", "llm.response.model_name"),
+    "model": ("llm.model_name", "llm.model", "model"),
+    "provider": ("gen_ai.provider.name", "llm.provider", "provider"),
+    "api_flavor": ("gen_ai.system", "llm.system"),
+    "service_name": ("service.name",),
+    "namespace": ("service.namespace",),
+    "service_version": ("service.version",),
+    "source_span_type": ("span.type",),
+    "conversation": ("gen_ai.conversation.id", "traceloop.association.properties.thread_id",
+                     "session.id", "conversation.id", "openclaw.session_id", "session_id"),
+}
+CAPTURE_KEYS = frozenset(
+    key for aliases in (*TOKEN_ALIASES.values(), *TEXT_ALIASES.values(), MONEY_ALIASES)
+    for key in aliases)
+_TEXT_KEYS = frozenset(key for aliases in TEXT_ALIASES.values() for key in aliases)
+MAX_SCANNED_ATTRIBUTES = 4096
+MAX_CAPTURED_ATTRIBUTES = 256
+_VALUE_FIELDS = (
+    ("string_value", "stringValue", "string"), ("int_value", "intValue", "int"),
+    ("double_value", "doubleValue", "double"), ("bool_value", "boolValue", "bool"),
+    ("bytes_value", "bytesValue", "bytes"), ("array_value", "arrayValue", "array"),
+    ("kvlist_value", "kvlistValue", "kvlist"),
+)
+
 
 @dataclass(frozen=True)
 class Attribute:
@@ -33,6 +78,61 @@ class Attribute:
     kind: str
     value: Any
     issue: str = ""
+
+
+@dataclass(frozen=True)
+class Capture:
+    attributes: tuple[Attribute, ...]
+    complete: bool = True
+    reason: str | None = None
+
+
+def _wire_attribute(key, value):
+    raw = getattr(value, "_raw", _ABSENT)
+    if raw is not _ABSENT:
+        if not isinstance(raw, dict):
+            return Attribute(key, "unset", None, "malformed_anyvalue")
+        if any(name in getattr(raw, "_duplicate_keys", ())
+               for proto, camel, _ in _VALUE_FIELDS for name in (proto, camel)):
+            return Attribute(key, "unset", None, "duplicate_anyvalue_field")
+        fields = [(proto, kind, raw[name]) for proto, camel, kind in _VALUE_FIELDS
+                  for name in (proto, camel) if name in raw]
+        if len(fields) != 1:
+            return Attribute(key, "unset", None, "malformed_oneof")
+        _, kind, data = fields[0]
+        if data is None:
+            return Attribute(key, "unset", None, "value_unset")
+        if (kind == "string" and not isinstance(data, str)) or (
+                kind == "bool" and not isinstance(data, bool)):
+            return Attribute(key, kind, None, "invalid_value_type")
+        return Attribute(key, kind, data if kind not in ("array", "kvlist", "bytes") else None)
+    for proto, _, kind in _VALUE_FIELDS:
+        try:
+            if value.HasField(proto):
+                return Attribute(key, kind, getattr(value, proto) if kind not in (
+                    "array", "kvlist", "bytes") else None)
+        except (ValueError, AttributeError):
+            continue
+    return Attribute(key, "unset", None, "value_unset")
+
+
+def capture_attributes(attributes, *, keys=CAPTURE_KEYS):
+    """Preserve typed occurrences before the permissive legacy value flattener."""
+    selected = []
+    for index, attribute in enumerate(attributes):
+        if getattr(attribute, "_key_ambiguous", False):
+            return Capture(tuple(selected), False, "ambiguous_attribute_key")
+        if index >= MAX_SCANNED_ATTRIBUTES:
+            return Capture(tuple(selected), False, "attribute_scan_budget")
+        key = getattr(attribute, "key", None)
+        if not isinstance(key, str) or key not in keys:
+            continue
+        if len(selected) >= MAX_CAPTURED_ATTRIBUTES:
+            return Capture(tuple(selected), False, "attribute_capture_budget")
+        issue = getattr(attribute, "_issue", "")
+        selected.append(Attribute(key, "unset", None, issue) if issue else
+                        _wire_attribute(key, getattr(attribute, "value", None)))
+    return Capture(tuple(selected))
 
 
 @dataclass(frozen=True)
@@ -125,6 +225,10 @@ def money_cell(value, *, kind="double"):
 def numeric_evidence(attributes: Iterable[Attribute], aliases, *, money=False):
     """Resolve all aliases; malformed or duplicate evidence cannot hide behind one."""
     aliases = tuple(aliases)
+    if isinstance(attributes, Capture):
+        if not attributes.complete:
+            return Cell("invalid", reason=attributes.reason)
+        attributes = attributes.attributes
     selected = []
     for attribute in attributes:
         if attribute.key in aliases:
@@ -147,6 +251,71 @@ def numeric_evidence(attributes: Iterable[Attribute], aliases, *, money=False):
     if len(values) != 1:
         return Cell("conflict", sources=sources, reason="alias_disagreement")
     return Cell("known", parsed[0].value, sources)
+
+
+def text_evidence(attributes, aliases, *, resource=None, maximum=TEXT_BYTES,
+                  allow_empty=False):
+    """Span metadata wins as a level; malformed presence cannot expose a fallback."""
+    aliases = tuple(aliases)
+    selected = []
+    for level, values in (("span", attributes), ("resource", resource)):
+        if values is None:
+            continue
+        if isinstance(values, Capture):
+            if not values.complete:
+                return Cell("invalid", reason=values.reason)
+            values = values.attributes
+        selected = [(level, value) for value in values if value.key in aliases]
+        if selected:
+            break
+    if not selected:
+        return Cell("missing")
+    if len(selected) > MAX_FIELD_OCCURRENCES:
+        return Cell("invalid", reason="attribute_budget")
+    sources = tuple(level + ":" + value.key for level, value in selected)
+    if len({value.key for _, value in selected}) != len(selected):
+        return Cell("conflict", sources=sources, reason="duplicate_attribute")
+    for _, value in selected:
+        if value.issue or value.kind != "string" or not isinstance(value.value, str):
+            return Cell("invalid", sources=sources, reason=value.issue or "text_type")
+        try:
+            if len(value.value.encode("utf-8")) > maximum:
+                return Cell("invalid", sources=sources, reason="text_length")
+        except UnicodeError:
+            return Cell("invalid", sources=sources, reason="text_encoding")
+        if not allow_empty and not value.value.strip():
+            return Cell("invalid", sources=sources, reason="empty_text")
+    if len({value.value for _, value in selected}) != 1:
+        return Cell("conflict", sources=sources, reason="alias_disagreement")
+    return Cell("known", selected[0][1].value, sources)
+
+
+def structural_text_map(capture):
+    """Bounded source-compatibility evidence, not an authentication statement."""
+    if not isinstance(capture, Capture) or not capture.complete:
+        return {}, {"capture"}
+    values, invalid, seen = {}, set(), set()
+    for attribute in capture.attributes:
+        key = attribute.key
+        if key not in _TEXT_KEYS:
+            continue
+        if key in seen:
+            invalid.add(key)
+            values.pop(key, None)
+            continue
+        seen.add(key)
+        if attribute.issue or attribute.kind != "string" or not isinstance(attribute.value, str):
+            invalid.add(key)
+            continue
+        try:
+            if len(attribute.value.encode("utf-8")) > IDENTITY_BYTES:
+                invalid.add(key)
+                continue
+        except UnicodeError:
+            invalid.add(key)
+            continue
+        values[key] = attribute.value
+    return values, invalid
 
 
 def _identity_text(value, *, empty=False):
@@ -209,7 +378,7 @@ def compatibility_session_key(app, trace_id, conversation_id=None):
         encoded = conversation_id.encode("utf-8")
     except UnicodeError:
         raise ValueError("A conversation needs valid UTF-8.") from None
-    if len(encoded) > TEXT_BYTES:
+    if len(conversation_id) > 1024 or len(encoded) > IDENTITY_BYTES:
         raise ValueError("The conversation identity exceeds the supported size.")
     return app + ":conversation:" + _digest(
         "clawmetry/" + PRODUCER_DOMAIN + "/conversation", (app, encoded))

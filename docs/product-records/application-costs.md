@@ -12,6 +12,23 @@ This feature implements the accounting and Costs portion of
 [application observability](application-observability.md). Evaluation, model
 experiments, alert delivery and product subscription metering follow separately.
 
+### Alternatives and risks
+
+Existing span/session cost sums were considered. They mix reported amounts and
+estimates and cannot reliably account for wrappers, corrections or missing fields.
+A separate trace viewer was rejected because operators need one investigation.
+The selected approach preserves the existing request view and adds typed facts.
+
+New exact identities can place earlier and new recordings in separate groups.
+Legacy namespace evidence cannot safely be reconstructed. Labels and compatibility
+states must explain this. Pair profile and receiver releases to reduce mixed
+version gaps. Existing native filesystem ingestion remains unchanged.
+
+Rollback disables the new Costs capability and retains raw spans and legacy
+records. It must not delete earlier groups or claim that old recordings satisfy
+the new accounting contract. New tables are additive. Rescrub and deletion tests
+must cover the new descriptive evidence before release.
+
 ## Terminology
 
 - Application: exact effective resource service name and namespace, scoped to the

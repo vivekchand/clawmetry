@@ -59,7 +59,7 @@ def validate_args(raw):
     if not isinstance(app, str) or not app.strip() or len(app) > 256:
         raise ValueError("Choose an application to view its history.")
     view = raw.get("view") or "traces"
-    if view not in ("traces", "sessions", "trace_detail", "span_detail"):
+    if view not in ("traces", "sessions", "trace_detail", "span_detail", "costs"):
         raise ValueError("Choose Sessions or Traces.")
     bounds = []
     for key in ("since_ms", "until_ms"):
@@ -93,8 +93,15 @@ def validate_args(raw):
         limit = int(raw.get("limit") or 50)
     except (ValueError, TypeError):
         limit = 50
-    return dict(agent_type=app, view=view, since_ms=bounds[0], until_ms=bounds[1],
+    result = dict(agent_type=app, view=view, since_ms=bounds[0], until_ms=bounds[1],
                 conversation_id=cid or None, trace_id=trace_id, span_id=span_id, cursor=cursor or None, limit=max(1, min(100, limit)))
+    if view == "costs":
+        for key in ("model", "provider"):
+            value = raw.get(key)
+            if value is not None and (not isinstance(value, str) or len(value.encode("utf-8")) > 4096):
+                raise ValueError("Choose a recorded model or provider.")
+            result[key] = value or None
+    return result
 
 
 class _Snapshots:
@@ -193,6 +200,9 @@ def _sessions(traces):
 
 def query_history(store, **raw):
     args = validate_args(raw)
+    if args["view"] == "costs":
+        from clawmetry.application_costs import query_costs
+        return query_costs(store, args)
     if args["view"] in ("trace_detail", "span_detail"):
         return _detail(store, args)
     stable = {k: v for k, v in args.items() if k != "cursor"}

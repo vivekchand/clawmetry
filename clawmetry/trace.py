@@ -58,6 +58,7 @@ _HTTP_TIMEOUT_S = 2.0       # connect + read timeout per flush
 # ─────────────────────────────────────────────────────────────────────────────
 
 _service_name: str = "clawmetry-app"
+_application_version: Optional[str] = None
 _endpoint: str = _DEFAULT_ENDPOINT
 _span_queue: "queue.Queue[tuple]" = queue.Queue(maxsize=_QUEUE_MAXSIZE)
 _worker: Optional[threading.Thread] = None
@@ -100,7 +101,9 @@ def _post_batch(spans: list) -> bool:
         "resourceSpans": [
             {
                 "resource": {
-                    "attributes": [_otlp_attr("service.name", _service_name)]
+                    "attributes": [_otlp_attr("service.name", _service_name)] + (
+                        [_otlp_attr("clawmetry.application.version", _application_version)]
+                        if _application_version is not None else [])
                 },
                 "scopeSpans": [
                     {
@@ -230,6 +233,7 @@ def init(
     app: str,
     *,
     endpoint: str = _DEFAULT_ENDPOINT,
+    application_version: Optional[str] = None,
 ) -> None:
     """Configure the tracer and start the background flush thread.
 
@@ -238,9 +242,14 @@ def init(
     Args:
         app:      Service name shown in the ClawMetry runtime switcher.
         endpoint: OTLP/JSON traces endpoint (default ``http://localhost:4318/v1/traces``).
+        application_version: Set to the string ``"1"`` for validated Costs and
+            exact application identities. Omit to keep existing trace identity.
     """
-    global _service_name, _endpoint
+    global _service_name, _endpoint, _application_version
+    if application_version not in (None, "1"):
+        raise ValueError("application_version must be the string 1 or None")
     _service_name = app
+    _application_version = application_version
     _endpoint = endpoint
     _ensure_worker()
 

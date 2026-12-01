@@ -55,3 +55,34 @@ and revised integration plan. Reviewer independently ran68pure tests with plugin
 autoload disabled and no conftest; all pass. Root's same68tests pass. No receiver,
 profile, redaction, store, pricing, query, cloud or UI integration has changed.
 This approval is a foundation checkpoint, not full Work Order acceptance.
+
+
+## Round 4: First usable Costs increment and compatibility boundary
+
+The user requested incremental shipping. Reviewer approved the narrowed
+reported-USD/token view, one companion in the existing span transaction,
+bounded metadata-only queries and the existing sealed connected transport.
+
+Independent review found and root fixed: dropped fallback model/provider
+filters, complete-zero claims before activation, long decimal sum rounding,
+resource capture budget loss, ambiguous JSON keys hiding namespace/version,
+and pending custom loads after native selection. Each has a regression.
+The reviewer independently ran 117 focused tests with no network or user
+configuration access: all passed, no skips. Final component verdict APPROVED.
+
+Compatibility adjustment was reviewed before integration: resource string
+`clawmetry.application.version=1` opts new instrumentation into validated
+accounting and exact identities. Absent retains the existing legacy/native
+log, trace and session path. Malformed/unknown explicit versions are refused.
+No private runtime adapter or paid billing implementation changes in this release.
+
+Actual local proof: one real provider model call, 70699 input and269 output
+tokens, reported USD0.0142741, two trace operations, desktop/mobile inspection
+and zero browser errors. Source receipt: application-costs-local-proof.json.
+The public operator-run live acceptance also passed with an explicit owned
+receiver and real work receipt; default CI explicitly skips that operator test.
+
+Isolated volume evidence:500000 retained spans plus2500 model operations,
+6490000 metadata bytes, cold query median0.361s, five runs; batch write2.644s.
+Fixture only, never live usage proof. Receipt: application-costs-volume-profile.json.
+Exact candidate/CI/published wheel/cloud acceptance remains pending.

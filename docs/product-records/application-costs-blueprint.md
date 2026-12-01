@@ -67,8 +67,7 @@ responsibilities:
 ```
 
 `#CustomOperationParser` passes a strict `_cm_custom_operation_v1` companion to
-`#ApplicationAccountingStore` through the existing `ingest_spans_batch` daemon
-proxy. `#CustomCostEstimator` supplies a separately versioned estimate; it does not
+`#ApplicationAccountingStore` through the existing batch proxy in `clawmetry/local_store.py`. `#CustomCostEstimator` supplies a separately versioned estimate; it does not
 replace producer USD. The companion contains no prompt, output, authorization
 header or arbitrary resource payload.
 
@@ -90,6 +89,13 @@ cloud continues to queue opaque requests and cannot compute model usage.
   `span_matcher_version` fields; one classification result drives all span,
   session, tool, wait and accounting decisions. Matcher ambiguity or exception
   is unsupported compatibility, never a guess at native authority.
+  A profile may omit its service-name filter when an original instrumentation
+  scope plus structural attributes establish a supported configurable exporter.
+  Routing metadata never supplies that scope or structural evidence.
+  The free OpenClaw profile lives in `clawmetry/otel_openclaw.py`. Its official
+  exporter uses original scope `openclaw`, configurable service names and no
+  mandatory scope/service version. Session attributes are optional. Match the
+  pinned recorder names and required typed shape rather than invent these fields.
 - Pro constructs new optional fields only when the installed dataclass supports
   them. A credible Claude source matcher preserves the existing no-scope fixture:
   original service/version, native operation name, matching span.type and

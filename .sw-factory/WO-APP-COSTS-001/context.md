@@ -49,3 +49,18 @@ Blueprints reached through `@…` mentions and links while reading linked bluepr
   commercial sections stay private and are not copied into these public records.
 - Plan still requires paired Pro/source/cloud release and actual newly instrumented
   model-call/browser proof, not only fixture or pure parser success.
+
+## Active Work Order
+
+Private backlog: https://github.com/vivekchand/clawmetry-cloud/issues/2844.
+The technical Work Order mirror is in the private cloud product-record directory.
+The retired hosted Factory service is not a prerequisite. The local execution
+records use the portable skill, as allowed by docs/PRODUCT_RECORDS.md.
+
+## User-directed incremental delivery
+
+The user requested focused incremental shipping. Current acceptance is
+docs/product-records/application-costs-first-view.md. The broader Costs FRD and
+blueprint remain target context, not all claimed for this increment. The first
+view retains typed metadata on the existing span row and uses explicit row/byte
+limits. Reported USD only; estimates and large-volume rollups follow separately.

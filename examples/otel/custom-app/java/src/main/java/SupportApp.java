@@ -12,6 +12,7 @@ public class SupportApp {
         OpenTelemetrySdk sdk = AutoConfiguredOpenTelemetrySdk.builder()
             .addPropertiesSupplier(() -> Map.of(
                 "otel.service.name", "support-classifier-java",
+                "otel.resource.attributes", "clawmetry.application.version=1",
                 "otel.exporter.otlp.protocol", "http/protobuf",
                 "otel.exporter.otlp.endpoint", "http://127.0.0.1:8900",
                 "otel.metrics.exporter", "none", "otel.logs.exporter", "none"))

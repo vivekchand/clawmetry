@@ -13,6 +13,7 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 def main():
     provider = TracerProvider(resource=Resource.create({
         "service.name": os.environ.get("OTEL_SERVICE_NAME", "support-classifier-python"),
+        "clawmetry.application.version": "1",
     }))
     # The HTTP exporter honors OTEL_EXPORTER_OTLP_* endpoints and headers.
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
