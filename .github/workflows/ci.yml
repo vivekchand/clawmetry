@@ -1630,6 +1630,21 @@ jobs:
         run: >-
           python3 -m pytest tests/test_dashboard_config_url_scheme_guard.py
           -v --tb=short
+      # The sixth leg: the four `desktop/` urlopen sites whose base comes from
+      # `onboarding.resolve_app_base()` (CLAWMETRY_APP_URL / _ENDPOINT /
+      # _INGEST_URL) or `app._app_base()` (CLAWMETRY_DESKTOP_PING_URL) rather
+      # than from a literal -- the boot gate's credential re-validation, the
+      # fallback trial signup, the email-OTP post and the open ping. The shell
+      # cannot import `clawmetry.url_guard` (that crosses the shell/runtime
+      # boundary and is absent exactly when the runtime install is broken), so
+      # it carries its own copy of the predicate and this file asserts the two
+      # agree. Registered beside the other five for the same reason: CI runs
+      # explicit file lists, and a guard listed in no workflow runs in no job
+      # at all.
+      - name: Configured-URL scheme guard (desktop)
+        run: >-
+          python3 -m pytest tests/test_desktop_config_url_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e

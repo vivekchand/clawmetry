@@ -124,6 +124,47 @@ def resolve_app_base() -> str:
             return v
     return DEFAULT_APP_BASE
 
+
+# ─── Scheme guard for the configured base ───────────────────────────────
+# ``resolve_app_base`` above returns whatever CLAWMETRY_APP_URL /
+# CLAWMETRY_ENDPOINT / CLAWMETRY_INGEST_URL holds, so the SCHEME of every
+# base built from it is configuration rather than a literal. That matters
+# because ``urllib.request.urlopen`` also opens ``file://`` and ``ftp://``,
+# and it serves a ``file://`` URL even when the ``Request`` carries a
+# ``data=`` body -- so a POST to ``file:///etc/passwd`` reads the file and
+# reports success. Every base-derived fetch in this module screens the base
+# through here before the request is built.
+#
+# This repeats ``clawmetry/url_guard.py::is_http_url`` rather than importing
+# it, deliberately. The desktop shell does not import clawmetry (see the
+# note above ``detect_runtimes_via_venv``): the package lives in the runtime
+# venv, across the shell/runtime boundary, and ``_fallback_mint_trial``
+# below exists precisely for the case where that install is broken. A guard
+# that imported it would be absent exactly when the shell is most degraded.
+# Keep the two in step; ``tests/test_desktop_config_url_scheme_guard.py``
+# asserts they agree verdict-for-verdict.
+_ALLOWED_URL_SCHEMES = ("http", "https")
+
+
+def _is_http_url(url) -> bool:
+    """Return True only for an ``http://`` / ``https://`` URL with a host.
+
+    Never raises: anything unparseable, empty, non-string, or carrying
+    another scheme is False. A missing host is rejected too, since
+    ``http:///x`` parses but names no receiver.
+    """
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme not in _ALLOWED_URL_SCHEMES:
+        return False
+    try:
+        return bool(parsed.hostname)
+    except Exception:
+        # A malformed authority (e.g. a bad IPv6 literal) raises on .hostname.
+        return False
+
 # ─── Brand tokens (must match desktop/app.py) ───────────────────────────
 BRAND_RED = "#E0462F"
 BRAND_BG_DARK = "#0b0e14"
@@ -319,9 +360,19 @@ def stored_credentials_state(app_base: Optional[str] = None, *, timeout: float =
         pass
 
     base = (app_base or resolve_app_base()).rstrip("/")
+    # The base is configuration (see `_is_http_url`), and a `file://` one
+    # would make this gate read a local file and classify whatever it found
+    # as a signed-in account: `urlopen` returns no `.status` for file://, so
+    # the 401/403 test below cannot fire and the call falls through to
+    # "valid". Screened before the request is built. A refusal takes the
+    # documented network-trouble path -- "unknown", which the boot gate
+    # fails OPEN on -- so an offline or oddly configured laptop is never
+    # locked out of its own dashboard.
+    if not _is_http_url(base):
+        return "unknown"
     url = f"{base}/api/cloud/account?token={urllib.parse.quote(token)}"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # nosec B310 - onboarding._is_http_url
             if resp.status in (401, 403):
                 return "invalid"
             return "valid"
@@ -478,6 +529,16 @@ def _fallback_mint_trial(cm_key: str, mode: str = "") -> None:
     raises."""
     try:
         base = resolve_app_base()
+        # Configured base (see `_is_http_url`); `urlopen` serves a `file://`
+        # URL even with a `data=` body, so the trial payload would be
+        # "POSTed" at a local file and the read-back parsed as the server's
+        # answer. Screened before the request is built. A refusal takes this
+        # function's own give-up path: no trial is activated, nothing
+        # raises. The identical call in `clawmetry/cli.py`
+        # (_activate_signup_trial) is screened the same way (#6743), as is
+        # the dashboard's (#6747).
+        if not _is_http_url(base):
+            return
         payload = {"api_key": cm_key, "client": "desktop"}
         if mode in _MODE_TO_DEPLOYMENT:
             payload["deployment"] = _MODE_TO_DEPLOYMENT[mode]
@@ -493,7 +554,9 @@ def _fallback_mint_trial(cm_key: str, mode: str = "") -> None:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15, context=_ssl_context()) as resp:
+        with urllib.request.urlopen(  # nosec B310 - onboarding._is_http_url
+            req, timeout=15, context=_ssl_context()
+        ) as resp:
             body = json.loads(resp.read().decode())
         if not (isinstance(body, dict) and body.get("ok") and body.get("key")):
             return
@@ -1466,6 +1529,15 @@ def _post_email_otp(
 ) -> tuple[bool, str, dict]:
     """POST to /api/auth/email-otp. Returns (ok, message, raw)."""
     base = (app_base or resolve_app_base()).rstrip("/")
+    # Configured base (see `_is_http_url`). This call carries the user's
+    # email address and, on verify, their OTP in a `data=` body, and
+    # `urlopen` serves a `file://` URL even then -- so a non-HTTP base would
+    # write nothing, read a local file, and have it parsed as the identity
+    # provider's answer. Screened before the request is built; the refusal
+    # uses this function's existing (ok, message, raw) failure shape, so the
+    # pane shows a message instead of a traceback.
+    if not _is_http_url(base):
+        return False, "the configured ClawMetry URL is not an http(s) address", {}
     body = json.dumps({"action": action, **payload}).encode("utf-8")
     req = urllib.request.Request(
         f"{base}/api/auth/email-otp",
@@ -1479,7 +1551,9 @@ def _post_email_otp(
     # CERTIFICATE_VERIFY_FAILED (fix rationale at _ssl_context()).
     _ctx = _ssl_context() if req.full_url.startswith("https://") else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ctx) as resp:
+        with urllib.request.urlopen(  # nosec B310 - onboarding._is_http_url
+            req, timeout=timeout, context=_ctx
+        ) as resp:
             raw = json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
         # 503 = rate limited (matches CLI's backoff path)
