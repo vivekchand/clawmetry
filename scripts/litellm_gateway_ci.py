@@ -226,10 +226,7 @@ def drive(args):
            and _correlated + _uncorrelated == EXPECTED_REQUESTS,
            f"at least one request shares a trace with the agent span "
            f"({_correlated} of {EXPECTED_REQUESTS} correlated)")
-    _bad_teams = [r for r in (d.get("teams") or []) if "litellm" in " ".join(r.get("runtimes") or [])]
-    if _bad_teams:
-        print(f"  debug agent teams with 'litellm' in runtimes: {json.dumps(_bad_teams)[:500]}")
-    _check(not _bad_teams,
+    _check(all("litellm" not in " ".join(r.get("runtimes") or []) for r in d.get("teams") or []),
            "the gateway does not appear as an agent runtime in the agent totals")
 
     with open(args.snapshot, "w") as f:
