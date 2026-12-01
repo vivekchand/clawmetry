@@ -1645,6 +1645,20 @@ jobs:
         run: >-
           python3 -m pytest tests/test_desktop_config_url_scheme_guard.py
           -v --tb=short
+      # The seventh leg: the three `clawmetry/license.py` urlopen sites, all of
+      # which build their URL from `license._cloud_base()`
+      # (CLAWMETRY_LICENSE_SERVER, else CLAWMETRY_INGEST_URL, else a literal) --
+      # the signed-license activate POST, which carries the raw license token
+      # in its body, and the cloud entitlement probe, which carries the `cm_`
+      # key in a header. The third, the wheel fetch, keeps its own STRICTER
+      # rule (HTTPS only, since its reply is installed as code) and this file
+      # holds it to that. Registered beside the other six for the same reason:
+      # CI runs explicit file lists, and a guard listed in no workflow runs in
+      # no job at all.
+      - name: Configured-URL scheme guard (license)
+        run: >-
+          python3 -m pytest tests/test_license_config_url_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
