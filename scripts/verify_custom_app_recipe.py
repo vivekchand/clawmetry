@@ -13,6 +13,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from clawmetry.custom_operations import application_key
 
 
 def verify(url, token, python, java=False):
@@ -28,11 +30,11 @@ def verify(url, token, python, java=False):
         env.pop(key, None)
     examples = ROOT / "examples/otel/custom-app"
     commands = [
-        ("http", "support_classifier_http", [sys.executable, str(examples / "http_app.py")]),
-        ("python", "support_classifier_python", [python, str(examples / "python_app.py")]),
+        ("http", "support-classifier-http", [sys.executable, str(examples / "http_app.py")]),
+        ("python", "support-classifier-python", [python, str(examples / "python_app.py")]),
     ]
     if java:
-        commands.append(("java", "support_classifier_java", ["mvn", "-q", "-f", str(examples / "java/pom.xml"), "compile", "exec:java"]))
+        commands.append(("java", "support-classifier-java", ["mvn", "-q", "-f", str(examples / "java/pom.xml"), "compile", "exec:java"]))
 
     def get(path):
         headers = {"Authorization": "Bearer " + token} if token else {}
@@ -41,7 +43,8 @@ def verify(url, token, python, java=False):
             return json.load(response)
 
     evidence = []
-    for language, runtime, command in commands:
+    for language, service, command in commands:
+        runtime = application_key(service)
         result = subprocess.run(command, env=env, cwd=ROOT, capture_output=True,
                                 text=True, timeout=180, check=True)
         output = next(json.loads(line) for line in result.stdout.splitlines()
