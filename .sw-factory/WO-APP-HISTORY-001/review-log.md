@@ -287,3 +287,27 @@ contract. Both Python/Node protocol and actual Chromium tests now cover that cas
 Latest integrated public component independently APPROVED. Root70protocol/reader/
 transport/publisher checks passed on Node24.22.2, plus one actual Chromium check
 covering six compression cases. No assertion was weakened or remote work removed.
+
+
+## Archive implementation merged; release acceptance remains open
+
+Public PR6795merged atbf791ec15940e21afb810263d7d0315e8468d191 on
+2026-12-01T15:59:41Z after every feature check passed, including the receiver,
+actual Chromium, Java/Python recipe, real gateway, all API platforms and security
+analysis. Final feature candidatef89a2b536e was rebased onto the current main,
+preserving the independent URL hardening, version/Compose updates and repository
+auto-fixes. Required CI46682135844and E2E gate46682135991passed before merge.
+
+Private admission/migration source is independently APPROVED after NULL-only
+bootstrap, preflight-before-claim locks, identity/scope-locked repair and whole-
+workspace fail-closed attribution. Root256real-PG changed-boundary checks passed;
+the child reviewer could not access local TCP and its failed connection attempt
+is not independent PG evidence. The clean dependency probe separately passed all
+67privacy-deletion cases with exactly the corrected CI dependencies and wheel952.
+Private draft PR2833includes the retained source-offline acceptance gate and
+scheduled cleanup but cannot promote before the matching wheel publishes.
+
+This is implementation-component approval, not full-WO completion. Separate
+release, actual wheel inspection, cloud pin/candidate acceptance/traffic promotion,
+scheduled removal and installed/deployed archive evidence remain required.
+Costs, evaluations, alerts and usage billing remain subsequent work orders.
