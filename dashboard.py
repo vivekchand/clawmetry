@@ -373,6 +373,13 @@ def _otlp_service_name_to_agent_type(service_name):
     if low in ("openclaw", "clawmetry", "clawmetry-sync", "clawmetry_sync",
                "openclaw-gateway", "openclaw_gateway", "unknown_service"):
         return "openclaw"
+    # LiteLLM proxy auto-instruments its HTTP libraries (httpx, requests) with
+    # service.name="litellm-gateway" but scope != "litellm", so
+    # is_litellm_telemetry() misses those spans.  Map them to GATEWAY_SOURCE so
+    # query_usage_by_team's NOT LIKE 'gateway:%' guard excludes them from the
+    # agent runtime rollup (gateway:litellm is the canonical gateway runtime).
+    if low in ("litellm-gateway", "litellm_gateway"):
+        return "gateway:litellm"
     import re as _re
     slug = _re.sub(r"[^a-z0-9_]+", "_", low).strip("_")
     return slug or "custom"
