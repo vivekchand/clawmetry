@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Fixed: keep encrypted history publishing after daemon restarts (#6801)
+
+- Claim the daemon writer before store warm-up so a stale discovery marker cannot leave background history publishing connected to a proxy.
+- Share the same writer with the local query server and archive worker. Existing process and DuckDB locks still apply.
+- Verified the stale-discovery failure and correction with a temporary store, archive and historical-query checks, independent review, required integration CI and the real installed collector. The matching cloud archive passed source-offline browser and scheduled expiry checks.
+
 ### Added: retained encrypted application history (#6795)
 
 - Publish bounded, encrypted history pages explicitly from the collector and browse acknowledged sessions, requests and operations when the source is offline through the matching hosted workspace.
