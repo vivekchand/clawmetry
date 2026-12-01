@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Fixed: restore the mascot on PyPI (#6813)
+
+- Fetch Little Clawbot from its public HTTPS image URL so PyPI can display it without repository-relative paths.
+- Check HTML and Markdown README images in CI to prevent relative image sources from reaching another release.
+- Verified four brand checks, the original relative-path failure, package metadata, the README sanitizer and the public image in Chrome.
+
 ### Fixed: keep request history responsive as retained data grows (#6806)
 
 - Refresh ordinary request summaries through selective reads instead of scanning all retained operations on every update.
