@@ -177,7 +177,7 @@ function item(tab,display='') { let attributes={'data-tab':tab};return {style:{d
  setAttribute:(key,value)=>{attributes[key]=value},removeAttribute:key=>{delete attributes[key]}}; }
 let nodes=['tracing','inventory','overview','setup','memory','guard','future-native-tab'].map(name=>item(name));
 let gated=item('plan-feature','none');nodes.push(gated);
-const document={querySelectorAll:query=>query.includes('[data-tab]')?nodes:nodes.filter(node=>query.includes('data-tab="'+node.getAttribute('data-tab')+'"'))};
+const document={getElementById:()=>null,querySelectorAll:query=>query.includes('[data-tab]')?nodes:nodes.filter(node=>query.includes('data-tab="'+node.getAttribute('data-tab')+'"'))};
 var _CM_RT_CAPS =BLOCK
 _cmApplyRuntimeTabVisibility();
 const custom=nodes.filter(n=>n.style.display!=='none').map(n=>n.getAttribute('data-tab'));
@@ -247,3 +247,43 @@ def test_generic_app_inventory_has_unknown_usage_and_observed_status(tmp_path, m
     state=json.loads(result.stdout)
     assert state['key']=='observed' and state['sessions']==0
     assert 'not whether' in state['tip']
+
+
+@pytest.mark.parametrize('known,total,expected',[(False,0,'Not reported'),(True,0,'0.0K'),(True,1500,'1.5K')])
+def test_trace_list_distinguishes_missing_usage_from_explicit_zero(known,total,expected):
+    source=(Path(__file__).parents[1]/'clawmetry/static/js/app.js').read_text()
+    function='function _renderTraceRows()'+source.split('function _renderTraceRows()',1)[1].split('\nfunction tracingShowList',1)[0]
+    row={'trace_id':'a','tokens_recorded':known,'total_tokens':total,'cost_recorded':False}
+    script='''
+const window=global,box={innerHTML:''};window._allTraces=[ROW];
+const document={getElementById:()=>box},escHtml=value=>value,_traceFmtDur=()=>'';
+FUNCTION
+_renderTraceRows();console.log(JSON.stringify(box.innerHTML));
+'''.replace('ROW',json.dumps(row)).replace('FUNCTION',function)
+    result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
+    html=json.loads(result.stdout)
+    assert expected in html
+    if not known:assert '0.0K' not in html
+
+
+def test_local_trace_detail_validates_app_scope_and_alias_collisions(receiver):
+    _,client,store=receiver
+    for trace_id,runtime in [('a'*32,'custom_a'),('b'*32,'claude_code'),('c'*32,'dsh'),('d'*32,'deepseek_harness')]:
+        store.put_span(span={'span_id':trace_id[:16],'trace_id':trace_id,'agent_type':runtime,
+                             'service_name':runtime,'name':'request','start_ts':1,'end_ts':2})
+    assert client.get('/api/trace/'+'a'*32+'?runtime=custom_b').status_code==404
+    assert client.get('/api/trace/'+'a'*32+'?runtime=custom_a').status_code==200
+    assert client.get('/api/trace/'+'a'*32+'?runtime=all').status_code==200
+    assert client.get('/api/trace/'+'b'*32+'?runtime=claude-code').status_code==200
+    assert client.get('/api/trace/'+'d'*32+'?runtime=dsh').status_code==404
+    assert client.get('/api/trace/'+'c'*32+'?runtime=dsh').status_code==200
+    listing=client.get('/api/traces?runtime=dsh').get_json()
+    assert {row['agent_type'] for row in listing['traces']}=={'dsh'}
+
+
+def test_local_event_trace_detail_validates_scope(receiver,monkeypatch):
+    _,client,_=receiver
+    import routes.tracing as tracing
+    monkeypatch.setattr(tracing,'_events_for',lambda **kw:[{'event_type':'model.completed','ts':1,'data':{}}])
+    assert client.get('/api/trace/claude_code:request?runtime=custom_a').status_code==404
+    assert client.get('/api/trace/claude_code:request?runtime=claude-code').status_code==200

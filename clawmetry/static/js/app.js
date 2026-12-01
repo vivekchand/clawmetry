@@ -12859,6 +12859,26 @@ function _cmApplyRuntimeTabVisibility() {
       item.removeAttribute('data-cm-app-display');
     }
   });
+  var scaffold = document.querySelectorAll('.left-nav-section-label, .left-nav-item-group, #left-nav-advanced-toggle');
+  Array.prototype.forEach.call(scaffold, function(item) {
+    if (customApp) {
+      if (!item.hasAttribute('data-cm-app-display')) item.setAttribute('data-cm-app-display', item.style.display || '');
+      item.style.display = 'none';
+    } else if (item.hasAttribute('data-cm-app-display')) {
+      item.style.display = item.getAttribute('data-cm-app-display');
+      item.removeAttribute('data-cm-app-display');
+    }
+  });
+  var traceGroup = document.getElementById('left-nav-live-list');
+  if (traceGroup) {
+    if (customApp) {
+      if (!traceGroup.hasAttribute('data-cm-app-hidden')) traceGroup.setAttribute('data-cm-app-hidden', String(traceGroup.hidden));
+      traceGroup.hidden = false;
+    } else if (traceGroup.hasAttribute('data-cm-app-hidden')) {
+      traceGroup.hidden = traceGroup.getAttribute('data-cm-app-hidden') === 'true';
+      traceGroup.removeAttribute('data-cm-app-hidden');
+    }
+  }
   if (customApp) {
     if (!_CM_APP_TABS[_cmCurrentTab] && typeof switchTab === 'function') switchTab('tracing');
     return;
@@ -16629,7 +16649,7 @@ async function loadTracing() {
     // has no session-id prefix, so client-side filtering would empty the
     // list; the server filters spans by agent_type and events by prefix.
     data = await fetch('/api/traces?limit=200&runtime='
-      + encodeURIComponent(requestRuntime)).then(function(r){ return r.json(); });
+      + encodeURIComponent(requestRuntime) + '&source=' + ((typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(requestRuntime)) ? 'application' : 'runtime')).then(function(r){ return r.json(); });
   } catch (e) {
     if (staleTraceRequest()) return;
     el.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.could_not_load_traces", null, "Could not load traces.") + '</div>';
@@ -16731,7 +16751,7 @@ function _renderTraceRows() {
       + '</span>'
       + '<span style="width:64px;text-align:right;color:var(--text-secondary);font-size:12px;">' + (t.span_count || 0) + '</span>'
       + '<span style="width:74px;text-align:right;color:var(--text-secondary);font-size:12px;">' + _traceFmtDur(t.duration_ms) + '</span>'
-      + '<span style="width:64px;text-align:right;color:var(--text-secondary);font-size:12px;">' + ((t.total_tokens || 0) / 1000).toFixed(1) + 'K</span>'
+      + '<span style="width:64px;text-align:right;color:var(--text-secondary);font-size:12px;">' + (t.tokens_recorded === false ? 'Not reported' : ((t.total_tokens || 0) / 1000).toFixed(1) + 'K') + '</span>'
       + '<span style="width:70px;text-align:right;color:var(--text-secondary);font-size:12px;">' + costStr + '</span>'
       + '<span style="width:130px;color:var(--text-muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escHtml(t.model || '') + '</span>'
       + '</div>';
@@ -16771,7 +16791,7 @@ async function viewTrace(traceId) {
   window._traceCollapsed = {};
   var data;
   try {
-    data = await fetch('/api/trace/' + encodeURIComponent(traceId) + '?runtime=' + encodeURIComponent(requestRuntime)).then(function(r){ return r.json(); });
+    data = await fetch('/api/trace/' + encodeURIComponent(traceId) + '?runtime=' + encodeURIComponent(requestRuntime) + '&source=' + ((typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(requestRuntime)) ? 'application' : 'runtime')).then(function(r){ return r.json(); });
   } catch (e) {
     if (staleTraceDetail()) return;
     if (tg) tg.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.could_not_load_trace", null, "Could not load trace.") + '</div>';
@@ -23455,7 +23475,7 @@ var _cmHarnessData = null;
 function _cmRefreshHarnessNav() {
   var nav = document.getElementById('left-nav-harness');
   if (!nav) return;
-  nav.style.display = '';
+  nav.style.display = _cmIsOtlpRuntime(_cmRuntimeFilter()) ? 'none' : '';
 }
 
 // Eagerly fetch templates at page-init so the nav can appear without waiting
