@@ -249,7 +249,7 @@ def test_generic_app_inventory_has_unknown_usage_and_observed_status(tmp_path, m
     assert 'not whether' in state['tip']
 
 
-@pytest.mark.parametrize('known,total,expected',[(False,0,'Not reported'),(True,0,'0.0K'),(True,1500,'1.5K')])
+@pytest.mark.parametrize('known,total,expected',[(False,0,'Not reported'),(True,0,'>0</span>'),(True,46,'>46</span>'),(True,1500,'1.5K')])
 def test_trace_list_distinguishes_missing_usage_from_explicit_zero(known,total,expected):
     source=(Path(__file__).parents[1]/'clawmetry/static/js/app.js').read_text()
     function='function _renderTraceRows()'+source.split('function _renderTraceRows()',1)[1].split('\nfunction tracingShowList',1)[0]
@@ -264,6 +264,7 @@ _renderTraceRows();console.log(JSON.stringify(box.innerHTML));
     html=json.loads(result.stdout)
     assert expected in html
     if not known:assert '0.0K' not in html
+    if known:assert html.count('Not reported')==1
 
 
 def test_local_trace_detail_validates_app_scope_and_alias_collisions(receiver):
@@ -287,3 +288,17 @@ def test_local_event_trace_detail_validates_scope(receiver,monkeypatch):
     monkeypatch.setattr(tracing,'_events_for',lambda **kw:[{'event_type':'model.completed','ts':1,'data':{}}])
     assert client.get('/api/trace/claude_code:request?runtime=custom_a').status_code==404
     assert client.get('/api/trace/claude_code:request?runtime=claude-code').status_code==200
+
+
+def test_async_harness_navigation_cannot_reappear_for_a_custom_app():
+    source=(Path(__file__).parents[1]/'clawmetry/static/js/app.js').read_text()
+    function='function _cmRefreshHarnessNav()'+source.split('function _cmRefreshHarnessNav()',1)[1].split('// Eagerly fetch templates',1)[0]
+    script='''
+let selected='app_a',nav={style:{display:''}};
+const document={getElementById:()=>nav},_cmRuntimeFilter=()=>selected,_cmIsOtlpRuntime=rt=>rt==='app_a';
+FUNCTION
+_cmRefreshHarnessNav();let custom=nav.style.display;selected='openclaw';_cmRefreshHarnessNav();
+console.log(JSON.stringify({custom,native:nav.style.display}));
+'''.replace('FUNCTION',function)
+    result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
+    assert json.loads(result.stdout)=={'custom':'none','native':''}

@@ -16751,7 +16751,7 @@ function _renderTraceRows() {
       + '</span>'
       + '<span style="width:64px;text-align:right;color:var(--text-secondary);font-size:12px;">' + (t.span_count || 0) + '</span>'
       + '<span style="width:74px;text-align:right;color:var(--text-secondary);font-size:12px;">' + _traceFmtDur(t.duration_ms) + '</span>'
-      + '<span style="width:64px;text-align:right;color:var(--text-secondary);font-size:12px;">' + (t.tokens_recorded === false ? 'Not reported' : ((t.total_tokens || 0) / 1000).toFixed(1) + 'K') + '</span>'
+      + '<span style="width:64px;text-align:right;color:var(--text-secondary);font-size:12px;">' + (t.tokens_recorded === false ? 'Not reported' : Number(t.total_tokens || 0) < 1000 ? String(t.total_tokens || 0) : (t.total_tokens / 1000).toFixed(1) + 'K') + '</span>'
       + '<span style="width:70px;text-align:right;color:var(--text-secondary);font-size:12px;">' + costStr + '</span>'
       + '<span style="width:130px;color:var(--text-muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escHtml(t.model || '') + '</span>'
       + '</div>';
@@ -16820,7 +16820,7 @@ async function viewTrace(traceId) {
     var stats = [];
     stats.push(stat('Latency', _traceFmtDur(s.duration_ms)));
     stats.push(stat('Spans', String(s.span_count || (data.spans || []).length)));
-    if (s.total_tokens) stats.push(stat('Tokens', ((s.total_tokens / 1000).toFixed(1) + 'K')));
+    if (s.total_tokens) stats.push(stat('Tokens', s.total_tokens < 1000 ? String(s.total_tokens) : (s.total_tokens / 1000).toFixed(1) + 'K'));
     if (s.total_cost_usd) stats.push(stat('Cost', '$' + (s.total_cost_usd < 0.01 ? s.total_cost_usd.toFixed(4) : s.total_cost_usd.toFixed(3))));
     if (s.model) stats.push(stat('Model', escHtml(s.model)));
     if (s.has_subagents) stats.push('<span style="background:rgba(245,158,11,0.15);color:#f59e0b;border-radius:6px;padding:1px 8px;font-size:11px;font-weight:600;">sub-agents</span>');
