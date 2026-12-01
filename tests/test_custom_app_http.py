@@ -302,3 +302,20 @@ console.log(JSON.stringify({custom,native:nav.style.display}));
 '''.replace('FUNCTION',function)
     result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
     assert json.loads(result.stdout)=={'custom':'none','native':''}
+
+
+def test_trace_span_renders_small_positive_usage_without_rounding_to_zero():
+    source = (Path(__file__).parents[1] / 'clawmetry/static/js/app.js').read_text()
+    function = source.split('function _traceRenderTreeGantt(spans, roots)', 1)[1].split('\nfunction _traceRenderWaterfall', 1)[0]
+    script = """
+const window={_traceCollapsed:{}},el={innerHTML:''};
+const document={getElementById:()=>el};
+const _traceColor=()=>'',_traceCost=s=>s.cost||0,_traceTokens=s=>s.tokens||0;
+const _traceIcon=()=>'',_traceFmtDur=()=>'',escHtml=s=>s;
+function _traceRenderTreeGantt(spans, roots)FUNCTION
+_traceRenderTreeGantt([{span_id:'a',name:'generate answer',start_ms:0,duration_ms:2,tokens:46}],['a']);
+console.log(el.innerHTML);
+""".replace('FUNCTION',function)
+    result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
+    assert '>46</span>' in result.stdout
+    assert '0.0K' not in result.stdout

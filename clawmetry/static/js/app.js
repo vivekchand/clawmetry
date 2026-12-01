@@ -16937,7 +16937,7 @@ function _traceRenderTreeGantt(spans, roots) {
     var cost = _traceCost(s);
     var costStr = cost ? '$' + (cost < 0.01 ? cost.toFixed(4) : cost.toFixed(3)) : '';
     var tok = _traceTokens(s);
-    var tokStr = tok ? (tok / 1000).toFixed(1) + 'K' : '';
+    var tokStr = tok ? (tok < 1000 ? String(tok) : (tok / 1000).toFixed(1) + 'K') : '';
     var bg = active ? 'rgba(99,102,241,0.12)' : (isErr ? 'rgba(239,68,68,0.06)' : '');
     var hasKids = !!(children[s.span_id] || []).length;
     var collapsed = !!window._traceCollapsed[s.span_id];
