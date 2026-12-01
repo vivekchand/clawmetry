@@ -449,6 +449,158 @@ jobs:
             fi
           done <<< "$locks"
 
+      # Responsibility 2b (the half `npm audit` cannot see). Same six
+      # lockfiles, queried against OSV instead of the registry's advisory
+      # feed, because those two feeds are not the same set and this
+      # repository has now been bitten by the difference twice.
+      #
+      # WHY THIS EXISTS. `npm audit` reads the advisory feed the registry
+      # serves. OSV aggregates GHSA, CVE and the per-ecosystem databases,
+      # and an advisory reaches it first -- sometimes by days. Twice now an
+      # advisory against a pinned version of a package in
+      # .github/actions/setup-openclaw was live in OSV while
+      # `npm audit --package-lock-only` over that exact lockfile reported 0:
+      #
+      #   2026-12-01  three minimatch advisories against the pinned 11.0.5
+      #               (GHSA-cf2h-pxjq-68xw HIGH, GHSA-c859-jr93-m5j4,
+      #               GHSA-hqmv-qgp3-jx75). npm audit: 0.
+      #   2026-12-01  GHSA-25mm-r35j-6hgm HIGH against the pinned tar
+      #               7.5.23. npm audit: 0, measured the same day.
+      #
+      # Both were found by reading the published OSSF Scorecard report by
+      # hand, which queries OSV. That is a person remembering to look, and
+      # the directory's own package.json says so in as many words ("Read the
+      # Scorecard report alongside it"). The npm ratchet below cannot cover
+      # this: a ratchet holds a lockfile to what its scanner can see, and
+      # this is the part its scanner cannot see.
+      #
+      # So this step asks OSV directly, on every push, over every committed
+      # lockfile. It is the same mechanism argument the npm ratchet makes --
+      # turn the staleness a comment warns about into a red build instead of
+      # a paragraph nobody re-reads -- applied to the feed that comment had
+      # to be read manually to cover.
+      #
+      # An outage writes audit/osv.failed and is RED via red condition 1,
+      # never laundered into "no advisories": an unreachable OSV looks
+      # exactly like a clean tree, which is the failure mode this job exists
+      # to avoid. Queries are batched and retried with backoff so a single
+      # slow response is not an outage.
+      - name: Scan npm dependencies against OSV (committed lockfiles)
+        run: |
+          python3 - <<'PY' || echo 1 > audit/osv.failed
+          import json, pathlib, sys, time, urllib.request
+
+          BATCH = "https://api.osv.dev/v1/querybatch"
+          VULN = "https://api.osv.dev/v1/vulns/"
+          CHUNK = 200
+          UA = "clawmetry-supply-chain-osv-check"
+
+
+          def post(payload, tries=4):
+              body = json.dumps(payload).encode()
+              last = None
+              for i in range(tries):
+                  req = urllib.request.Request(
+                      BATCH, data=body,
+                      headers={"Content-Type": "application/json", "User-Agent": UA},
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          return json.loads(r.read().decode())
+                  except Exception as exc:  # noqa: BLE001
+                      last = exc
+                      time.sleep(2 ** i)
+              raise RuntimeError(f"OSV querybatch failed after {tries} tries: {last}")
+
+
+          def severity(vid, cache):
+              # Best-effort decoration only. A missing severity still counts as
+              # a finding; it must never make one disappear.
+              if vid in cache:
+                  return cache[vid]
+              sev = "UNKNOWN"
+              for i in range(3):
+                  req = urllib.request.Request(VULN + vid, headers={"User-Agent": UA})
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          rec = json.loads(r.read().decode())
+                      sev = (rec.get("database_specific") or {}).get("severity") or "UNKNOWN"
+                      break
+                  except Exception:  # noqa: BLE001
+                      time.sleep(2 ** i)
+              cache[vid] = sev
+              return sev
+
+
+          def packages(lock):
+              d = json.loads(lock.read_text())
+              out = set()
+              for key, meta in (d.get("packages") or {}).items():
+                  # The root entry ("") is this pin set itself, and a `link`
+                  # entry is a pointer to another entry already in the map.
+                  if not key or not isinstance(meta, dict) or meta.get("link"):
+                      continue
+                  name = meta.get("name") or key.split("node_modules/")[-1]
+                  ver = meta.get("version")
+                  if name and ver:
+                      out.add((name, ver))
+              return sorted(out)
+
+
+          locks = sorted(
+              p for p in pathlib.Path(".").rglob("package-lock.json")
+              if "node_modules" not in p.parts and ".git" not in p.parts
+          )
+          if not locks:
+              print("no package-lock.json -- nothing to query")
+              sys.exit(0)
+
+          cache = {}
+          grand = 0
+          for lock in locks:
+              # Same slug the npm audit step above uses, so the two reports for
+              # one lockfile sit side by side in the artifact.
+              slug = str(lock.parent).lstrip("./").replace("/", "-").replace(".", "") or "root"
+              pkgs = packages(lock)
+              findings = []
+              for i in range(0, len(pkgs), CHUNK):
+                  part = pkgs[i:i + CHUNK]
+                  rows = post({
+                      "queries": [
+                          {"package": {"name": n, "ecosystem": "npm"}, "version": v}
+                          for n, v in part
+                      ]
+                  }).get("results") or []
+                  # A short result array would silently drop the packages it
+                  # does not cover, which reads as clean. Refuse it instead.
+                  if len(rows) != len(part):
+                      raise RuntimeError(
+                          f"OSV returned {len(rows)} results for {len(part)} queries ({lock})"
+                      )
+                  for (n, v), r in zip(part, rows):
+                      for vuln in (r.get("vulns") or []):
+                          vid = vuln.get("id")
+                          findings.append({
+                              "package": n, "version": v, "id": vid,
+                              "severity": severity(vid, cache),
+                          })
+              findings.sort(key=lambda f: (f["package"], f["version"], f["id"]))
+              pathlib.Path(f"audit/osv-{slug}.json").write_text(
+                  json.dumps(
+                      {"lockfile": str(lock), "packages": len(pkgs), "findings": findings},
+                      indent=2,
+                  ) + "\n"
+              )
+              grand += len(findings)
+              print(f"  {len(findings):5d}  {slug}  ({len(pkgs)} packages)")
+              for f in findings:
+                  print(f"           {f['package']} {f['version']}  {f['id']}  {f['severity']}")
+          print(f"OSV: {grand} finding(s) across {len(locks)} lockfile(s)")
+          PY
+          if [ -f audit/osv.failed ]; then
+            echo "::error::the OSV query did not complete; this is a scanner outage, not a clean scan"
+          fi
+
       # zizmor findings are reported, not gated. Today's tree has findings
       # that are load-bearing by design -- the release, quarantine and
       # cloud-pin jobs persist their checkout credential BECAUSE they push
@@ -489,6 +641,16 @@ jobs:
                       t = "**SCAN FAILED**"
                   yield "npm audit", f"`{f.stem[len('npm-audit-'):]}`", str(t)
 
+          def osv_rows():
+              if pathlib.Path("audit/osv.failed").exists():
+                  yield "OSV", "package-lock", "**SCAN FAILED**"
+              for f in sorted(pathlib.Path("audit").glob("osv-*.json")):
+                  try:
+                      t = len(json.loads(f.read_text())["findings"])
+                  except Exception:
+                      t = "**SCAN FAILED**"
+                  yield "OSV", f"`{f.stem[len('osv-'):]}`", str(t)
+
           p = pathlib.Path("audit/zizmor.json")
           n = pathlib.Path("audit/zizmor-input-count.txt")
           covered = n.read_text().strip() if n.exists() else "?"
@@ -505,6 +667,8 @@ jobs:
               + " |"
           )
           for name, scope, count in npm_rows():
+              print(f"| {name} | {scope} | {count} |")
+          for name, scope, count in osv_rows():
               print(f"| {name} | {scope} | {count} |")
           print(f"| bandit | Python source (medium+) | {bandit_row()} |")
 
@@ -584,16 +748,17 @@ jobs:
           path: audit/
           retention-days: 30
 
-      # Red condition 1 of 3: the scanner did not run, or ran blindfolded.
+      # Red condition 1 of 4: the scanner did not run, or ran blindfolded.
       # A silent outage is the failure mode this whole job exists to avoid,
       # because it looks exactly like a clean result -- and a blanket nosec
       # is the same failure scoped to one line. (Condition 2 is the bandit
-      # ratchet below; condition 3 is the npm advisory ratchet after it.)
+      # ratchet below; condition 3 is the npm advisory ratchet after it,
+      # and condition 4 is the OSV ratchet after that.)
       - name: Fail if a scanner did not run, or was not allowed to look
         if: always()
         run: |
           rc=0
-          for s in zizmor bandit npm-audit blanket-nosec; do
+          for s in zizmor bandit npm-audit osv blanket-nosec; do
             if [ -f "audit/$s.failed" ]; then
               echo "$s did not produce a usable report; treating as a failed scan."
               rc=1
@@ -606,7 +771,7 @@ jobs:
           if [ "$rc" -eq 0 ]; then echo "every scanner completed, and none was silenced."; fi
           exit "$rc"
 
-      # Red condition 2 of 3: bandit's medium+ count grew, or a HIGH-severity
+      # Red condition 2 of 4: bandit's medium+ count grew, or a HIGH-severity
       # finding appeared.
       #
       # Until now a completed bandit run could report any number of findings
@@ -686,7 +851,8 @@ jobs:
           sys.exit(rc)
           PY
 
-      # Red condition 3 of 3: a committed npm lockfile reports an advisory.
+      # Red condition 3 of 4: a committed npm lockfile reports an advisory
+      # in the registry feed.
       #
       # WHY THIS EXISTS. The step that runs `npm audit` above audits every
       # committed package-lock.json and, until now, printed the totals into
@@ -794,6 +960,126 @@ jobs:
               print(
                   f"::notice::npm advisories fell from {baseline} to {total}. "
                   "Lower NPM_ADVISORY_BASELINE to lock the improvement in."
+              )
+
+          sys.exit(rc)
+          PY
+
+      # Red condition 4 of 4: a committed npm lockfile reports an advisory in
+      # OSV. Same one-way ratchet as condition 3, over the feed condition 3
+      # cannot see.
+      #
+      # OSV_ADVISORY_BASELINE is 1, and the 1 is named rather than tolerated
+      # silently:
+      #
+      #   GHSA-25mm-r35j-6hgm  HIGH  tar 7.5.23
+      #   .github/actions/setup-openclaw/package-lock.json
+      #   CVE-2026-140252, affects tar >= 7.5.22 < 8.0.0, fixed in 8.0.0.
+      #
+      # It is baselined because there is no fix THIS TREE CAN TAKE today, and
+      # the reason is the useful part. Measured 2026-12-01:
+      #
+      #   1. Every fixed release is a major rewrite. tar 8.0.0 is "a new
+      #      API": Node streams and callbacks are gone, `Unpack` and
+      #      `ReadEntry` are no longer streams, the `sync` option is removed,
+      #      and buffers are `Uint8Array`. There is no fix inside 7.x --
+      #      7.5.24, the newest, is still inside the affected range.
+      #
+      #   2. Both consumers in this tree are written against the 7.x API.
+      #      `@openclaw/fs-safe/dist/archive.js` calls `tar.x({ onReadEntry })`
+      #      and relies on `Unpack` being an EventEmitter to reach `abort()`
+      #      ("EventEmitter binds `this` to tar.Unpack, exposing abort()", its
+      #      own comment); `archive-read.js` pipes an entry with `.pipe()`.
+      #      None of that survives 8.x. So the override form that fixed
+      #      minimatch -- a bare key across the major -- would hand these
+      #      packages an API they cannot call, and `npm ci` plus
+      #      `openclaw --version` plus the gateway boot gate would all stay
+      #      green while archive extraction broke at run time. That is the
+      #      exact silent-breakage shape setup-openclaw's package.json warns
+      #      about under THE SECOND LESSON.
+      #
+      #   3. An override would not fully clear it in any case. A `tar` key
+      #      rewrites the hoisted `node_modules/tar`; it does not reach a
+      #      copy a dependency has bundled into its own dist output, and this
+      #      tree has one. Moving the pin is therefore not sufficient even
+      #      where it is safe. Details of that, and of which call paths are
+      #      reachable, are deliberately not recorded in this public file --
+      #      they are an upstream matter, not a baseline rationale.
+      #
+      # The real fix is upstream: an openclaw release built against tar 8.
+      # Taking one today also moves `engines.node` past this action's bare
+      # `22` default, which moves the whole E2E fleet -- the decision
+      # setup-openclaw/package.json already records as open, under WHY THE
+      # OPENCLAW PIN DOES NOT MOVE HERE. This baseline does not settle that;
+      # it stops the finding being invisible while it waits, and holds every
+      # other lockfile at zero.
+      #
+      # Lower it the moment that changes. Raising it needs the same thing
+      # this entry is: the advisory named, and why no fix fits.
+      #
+      # Skipped when the query did not complete -- red condition 1 already
+      # owns that case, and a missing report must not read here as "no
+      # advisories".
+      - name: OSV advisory ratchet (committed lockfiles)
+        if: always()
+        env:
+          OSV_ADVISORY_BASELINE: "1"
+        run: |
+          if [ -f audit/osv.failed ]; then
+            echo "the OSV query produced no usable report; the outage gate above owns this. Skipping ratchet."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+
+          baseline = int(os.environ["OSV_ADVISORY_BASELINE"])
+          reports = sorted(pathlib.Path("audit").glob("osv-*.json"))
+
+          # No reports at all is not a clean result: the scan step writes one
+          # file per committed lockfile, and this repository has six.
+          if not reports:
+              print(
+                  "::error::no OSV report files were produced, so the OSV advisory "
+                  "total is unknown rather than zero"
+              )
+              sys.exit(1)
+
+          total = 0
+          rc = 0
+          rows = []
+          for f in reports:
+              name = f.stem[len("osv-"):]
+              try:
+                  findings = json.loads(f.read_text())["findings"]
+                  n = len(findings)
+              except Exception as exc:  # noqa: BLE001
+                  # One unreadable report is the same class as a whole-scan
+                  # outage: unknown, not clean.
+                  print(f"::error::OSV report for {name} is unreadable ({exc}); treating as a failed scan")
+                  rc = 1
+                  continue
+              total += n
+              rows.append((name, n, findings))
+
+          for name, n, findings in rows:
+              print(f"  {n:5d}  {name}")
+              for d in findings:
+                  print(f"           {d['package']} {d['version']}  {d['id']}  {d.get('severity', '?')}")
+          print(f"OSV: {total} advisory(ies) across {len(rows)} lockfile(s), baseline {baseline}")
+
+          if total > baseline:
+              rc = 1
+              print(
+                  f"::error::OSV advisories rose from {baseline} to {total}. Fix the "
+                  "advisory (an override pin in the affected lockfile's package.json "
+                  "is usually enough), or raise OSV_ADVISORY_BASELINE in "
+                  ".github/workflows/supply-chain.yml, naming the advisory and why no "
+                  "fix fits, in the PR body."
+              )
+          elif total < baseline:
+              print(
+                  f"::notice::OSV advisories fell from {baseline} to {total}. "
+                  "Lower OSV_ADVISORY_BASELINE to lock the improvement in."
               )
 
           sys.exit(rc)
