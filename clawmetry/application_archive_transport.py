@@ -85,11 +85,13 @@ class ArchiveClient:
         except urllib.error.HTTPError as error:
             code=error.code;reason=None;days=None
             try:
-                if code==409:
+                if code in (409,429):
                     raw=error.read(4097)
                     value=json.loads(raw) if len(raw)<=4096 else {}
+                    if code==429 and isinstance(value,dict) and value.get('reason')=='archive_capacity':
+                        reason='archive_capacity'
                     candidate=value.get('current_retention_days') if isinstance(value,dict) else None
-                    if isinstance(value,dict) and value.get('reason')=='retention_reprepare' and type(candidate) is int and 1<=candidate<=3650:
+                    if code==409 and isinstance(value,dict) and value.get('reason')=='retention_reprepare' and type(candidate) is int and 1<=candidate<=3650:
                         reason='retention_reprepare';days=candidate
             except Exception:
                 pass

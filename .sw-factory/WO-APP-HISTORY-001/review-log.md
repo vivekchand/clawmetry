@@ -252,3 +252,28 @@ Narrow CI/browser follow-up independently APPROVED:58protocol/reader/service
 checks passed on the official checksum-verified isolated Node24.22.2binary;
 one actual Chromium regression passed with all five cases. Root matched the
 same results. No production decoder change or assertion weakening occurred.
+
+
+## Account admission bounds and capacity waiting
+
+The provider audit found no aggregate archive allowance. ADR-012adds shared
+retained and UTC-day bytes/objects, indexed authoritative opaque metadata and a
+canonical-account transaction mutex. Pending and unconfirmed removals count;
+identical retries do not charge again. Verified claims transfer opaque charge
+attribution so erased linked credentials cannot reset their surviving workspace.
+The private deployment caps are operational ceilings, not new commercial terms.
+
+Four independent limit dimensions fail when admission checking is removed in an
+isolated one-process mutation probe; the claimed-source erasure guard fails when
+charge transfer is disabled. Normal execution passes. The50k-object PostgreSQL
+fixture measured both indexed aggregate checks at9.9–13.0ms. Initial212changed
+private checks passed, followed by73focused checks after retention-before-quota
+precedence correction. Schema-readiness follow-up remains under review.
+
+Public transport/publisher capacity waiting independently APPROVED. Only429can
+carry archive_capacity and only409can carry retention_reprepare; arbitrary error
+text stays hidden. Backoff preserves the exact outbox, baseline and consent.
+Root197focused public checks passed before the additional wrong-status pair;
+root28transport/publisher checks now pass, and the reviewer independently passed
+27non-socket checks plus both wrong-status cases. The source-offline candidate,
+release and full WO acceptance remain pending.

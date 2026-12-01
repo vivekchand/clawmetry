@@ -136,3 +136,31 @@ def test_only_bounded_known_retention_conflict_metadata_is_exposed(transport):
     with pytest.raises(ArchiveTransportError) as error:client.scope()
     assert error.value.reason=='retention_reprepare' and error.value.retention_days==7
     assert 'upstream' not in str(error.value)
+
+
+def test_only_known_capacity_reason_crosses_the_transport_boundary(transport):
+    import urllib.error
+    client,current,opener=transport
+    for payload,expected in [(b'{"reason":"archive_capacity","message":"arbitrary sensitive provider text"}','archive_capacity'),
+                             (b'{"reason":"anything_else","message":"arbitrary sensitive provider text"}',None)]:
+        def limited(request,timeout):
+            raise urllib.error.HTTPError(request.full_url,429,'limited',{},io.BytesIO(payload))
+        opener.open=limited
+        with pytest.raises(ArchiveTransportError) as error:client.scope()
+        assert error.value.reason==expected and error.value.status==429
+        assert 'sensitive' not in str(error.value)
+
+
+
+@pytest.mark.parametrize('status,payload',[
+    (429,b'{"reason":"retention_reprepare","current_retention_days":7}'),
+    (409,b'{"reason":"archive_capacity"}'),
+])
+def test_known_reasons_do_not_cross_their_http_status_binding(transport,status,payload):
+    import urllib.error
+    client,current,opener=transport
+    def wrong_status(request,timeout):
+        raise urllib.error.HTTPError(request.full_url,status,'wrong reason status',{},io.BytesIO(payload))
+    opener.open=wrong_status
+    with pytest.raises(ArchiveTransportError) as error:client.scope()
+    assert error.value.reason is None and error.value.retention_days is None

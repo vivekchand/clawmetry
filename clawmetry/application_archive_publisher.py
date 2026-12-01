@@ -73,8 +73,8 @@ def advance(store,namespace,secret,client,*,retention_days,now=None,batch_size=4
                 try:
                     receipt=client.upload(obj)
                     store.archive_record_ready(namespace,pending['publication_id'],obj['object_id'],receipt)
-                except ArchiveTransportError:
-                    store.archive_record_retry(namespace,obj['object_id'],delay=30)
+                except ArchiveTransportError as error:
+                    store.archive_record_retry(namespace,obj['object_id'],delay=60 if error.reason=='archive_capacity' else 30)
                     raise
                 uploaded+=1
             if time.monotonic()>=deadline:
@@ -90,6 +90,8 @@ def advance(store,namespace,secret,client,*,retention_days,now=None,batch_size=4
     except ArchiveTransportError as error:
         if error.reason=='local_pause':
             return {'state':'paused','message':'Encrypted history publishing was paused or replaced by a newer choice.','delay':60}
+        if error.reason=='archive_capacity':
+            return {'state':'waiting','message':'History uploads reached the workspace upload or storage allowance. Prepared pages remain on this machine; existing history is still readable. Try later or contact support to increase the allowance.','delay':60}
         if error.reason=='retention_reprepare':
             if store.archive_abandon_expired(namespace,remote,now=now,retention_limit_days=error.retention_days):
                 return {'state':'preparing','message':'The upload retention limit changed. Unpublished history is being rebuilt locally.','delay':5}

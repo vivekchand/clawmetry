@@ -303,3 +303,27 @@ changes. This prevents a resumed baseline from overlooking updates or deletions
 during the upload gap. Never-configured installations do no journal maintenance.
 This local bookkeeping neither grants upload consent nor creates network traffic;
 every send still checks current intent, account, node, key and destination.
+
+
+### ADR-012: Shared archive admission safety limits
+
+Before activating provider writes, bound both retained ciphertext bytes/objects
+and newly admitted UTC-day bytes/objects across the canonical publishing account,
+its linked credentials, nodes and epochs. Serialize first admissions under a
+canonical-account advisory lock. Use indexed authoritative opaque target metadata, with
+explicit object ceilings and a measured query cost, rather than a second mutable
+accounting ledger. Pending/reserved/retiring and expired-but-unremoved targets
+still occupy capacity. Exact ciphertext retries charge nothing again. Retained
+capacity releases only when generation-fenced deletion has committed; daily
+admissions remain charged after deletion. The deployment sets technical safety
+limits independently of billing. A capacity response pauses new uploads without
+revoking consent, replacing an epoch, deleting the baseline or blocking reads and
+cleanup. The durable local outbox remains available for a later retry.
+
+
+A scope carries opaque charge attribution independent of its live credential row.
+Verified claims transfer that attribution in the existing claim transaction, so
+erasing a linked source credential cannot reset the surviving account allowance
+while provider removal is pending. This UUID grants no access and preserves no
+erased credential hash. Initial owned legacy scopes are migrated before admission;
+missing or stale attribution cannot be used to bypass a shared allowance.

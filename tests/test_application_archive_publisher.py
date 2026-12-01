@@ -202,3 +202,23 @@ def test_conversation_preparation_completion_publishes_without_a_trace_change_or
     assert metadata['conversation_backfill_complete'] is True
     assert store.archive_record(NS,'app','request-0')==original
     assert advance(store,NS,SECRET,cloud,retention_days=None,now=now)['state']=='idle'
+
+
+def test_capacity_wait_preserves_exact_outbox_consent_and_acknowledged_baseline(store):
+    now=seeded(store,1);cloud=Cloud()
+    assert advance(store,NS,SECRET,cloud,retention_days=7,now=now)['state']=='published'
+    old=store.archive_changes(NS)
+    store.ingest_span(span('a','new-request',now))
+    original=cloud.upload
+    def full(obj):raise ArchiveTransportError(429,reason='archive_capacity')
+    cloud.upload=full
+    result=advance(store,NS,SECRET,cloud,retention_days=7,now=now)
+    assert result['state']=='waiting' and result['delay']==60 and 'allowance' in result['message']
+    pending=store.archive_pending(NS)
+    assert pending and any(obj['next_try']>=now for obj in pending['objects'])
+    assert store.archive_changes(NS)['root_id']==old['root_id']
+    assert store.archive_changes(NS)['remote_revision']==old['remote_revision']
+    cloud.upload=original
+    retry_at=max(obj['next_try'] for obj in pending['objects'])+1
+    assert advance(store,NS,SECRET,cloud,retention_days=7,now=retry_at)['state']=='published'
+    assert not store.archive_pending(NS)

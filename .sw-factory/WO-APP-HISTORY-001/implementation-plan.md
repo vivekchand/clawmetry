@@ -195,3 +195,14 @@ continue local coalesced identity journaling during revoked upload intervals so
 updates and deletions cannot be skipped on resume. Never-configured installs
 remain free of archive journaling. Regression checks cover warm and reinitialized
 process caches, changed payloads, deleted traces, and conflicting remote receipts.
+
+
+ADR-012 adds plan-neutral account-wide archive admission safety limits before
+writes are activated. Reuse authoritative opaque target size/stage/admitted_at
+metadata rather than introduce a second counter ledger. Serialize new admissions
+under a canonical-account advisory lock across nodes and linked credentials. Indexed,
+bounded retained and UTC-day sums/counts include pending and unconfirmed removals;
+exact retries bypass new-admission checks. Confirmed removal automatically releases
+retained capacity; daily intake is not refunded. Measure the bounded query at the
+configured object ceiling before accepting the source cost. Capacity429preserves
+local outbox, baseline, consent, reads and cleanup. No commercial-tier changes.
