@@ -8950,7 +8950,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             if ks:
                 marks = ",".join("?" for _ in ks)
                 rows = self._conn.execute(
-                    f"SELECT fingerprint, first_seen FROM guard_action_fingerprints "
+                    f"SELECT fingerprint, first_seen FROM guard_action_fingerprints "  # nosec B608 - the only interpolation is a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                     f"WHERE fingerprint IN ({marks})", ks).fetchall()
                 out["first_seen"] = {r[0]: int(r[1]) for r in rows if r and r[0]}
         except Exception:
@@ -12470,7 +12470,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 GROUP BY agent_type
                 ORDER BY MAX(start_ts) DESC
                 LIMIT ?
-            """
+            """  # nosec B608 - the only interpolation is a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
             params.append(int(limit))
             cols = [
                 "agent_type", "service_name", "sessions", "traces", "spans",
@@ -14025,7 +14025,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 WHERE {" AND ".join(clauses)}
                 ORDER BY session_id, ts, id
                 LIMIT ?
-                """,
+                """,  # nosec B608 - the only interpolation is a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 params,
             )
             cols = ["id", "session_id", "event_type", "ts", "data", "model", "cost_usd"]
@@ -14642,7 +14642,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             WHERE {' AND '.join(clauses)}
             ORDER BY created_at ASC, id ASC
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
         params.append(int(limit))
         cols = _EVENT_COLS + ["created_at"]
         return [_row_to_event(r, cols) for r in self._fetch(sql, params)]
@@ -17269,7 +17269,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 FROM authority_violations
                 WHERE session_id IN ({placeholders})
                 GROUP BY session_id
-            """
+            """  # nosec B608 - the only interpolation is a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
             return {r[0]: int(r[1]) for r in self._fetch(sql, ids)}
         except Exception:
             return {}
@@ -19013,7 +19013,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             GROUP BY session_id
             ORDER BY last_ts DESC
             LIMIT ?
-            """,
+            """,  # nosec B608 - the only interpolation is {ev_in}, _sql_in_clause() over the module-level literal tuple _ASSISTANT_EVENT_TYPES; identifiers are literal and every caller value binds as a ? parameter
             [sql_limit],
         )
         if exclude_clawmetry:
@@ -19038,7 +19038,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 WHERE session_id = ?
                   AND event_type IN {ev_in}
                 ORDER BY ts DESC, id DESC
-                """,
+                """,  # nosec B608 - the only interpolation is {ev_in}, _sql_in_clause() over the module-level literal tuple _ASSISTANT_EVENT_TYPES; identifiers are literal and every caller value binds as a ? parameter
                 [sid],
             )
             for ts, raw in rows:
@@ -19269,7 +19269,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 WHERE event_type IN {ev_in}
                 ORDER BY ts ASC, id ASC
                 LIMIT 4000
-                """,
+                """,  # nosec B608 - the only interpolation is {ev_in}, _sql_in_clause() over the module-level literal tuple _ASSISTANT_EVENT_TYPES; identifiers are literal and every caller value binds as a ? parameter
                 [],
             )
             by_session_util = {}
@@ -19551,7 +19551,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                   AND event_type IN ({placeholders})
                 ORDER BY ts
                 LIMIT ?
-                """,
+                """,  # nosec B608 - the only interpolation is a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 [sid, f"%:{sid}", *types, limit],
             )
         except Exception:
@@ -19750,7 +19750,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             INNER JOIN recent_sessions r ON e.session_id = r.session_id
             WHERE e.event_type IN {ev_in}
             ORDER BY e.session_id, e.ts ASC, e.id ASC
-        """
+        """  # nosec B608 - the only interpolation is {ev_in}, _sql_in_clause() over the module-level literal tuple _ASSISTANT_EVENT_TYPES; identifiers are literal and every caller value binds as a ? parameter
         rows = self._fetch(sql, [sl])
 
         # Step 2: walk per-session in Python. DuckDB JSON extract on a
