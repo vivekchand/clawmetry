@@ -39,6 +39,8 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
+from clawmetry import url_guard as _url_guard
+
 _EXPORT_ENDPOINT_ENV = "CLAWMETRY_OTEL_EXPORT_ENDPOINT"
 _EXPORT_HEADERS_ENV = "CLAWMETRY_OTEL_EXPORT_HEADERS"
 _EXPORT_INTERVAL_ENV = "CLAWMETRY_OTEL_EXPORT_INTERVAL"
@@ -247,6 +249,19 @@ def _flush_once(endpoint: str, headers: dict) -> int:
     """
     global _last_watermark
 
+    # The endpoint is operator configuration, not a literal: start_exporter()
+    # reads it from CLAWMETRY_OTEL_EXPORT_ENDPOINT or from the `otlp_endpoint`
+    # key in ~/.clawmetry/config.json. `urlopen` also speaks file:// and
+    # ftp://, and it serves a file:// URL even when the Request carries a
+    # data= body -- so a `file:///...` destination would read that path and
+    # report a successful export. Screened before the request is built, and
+    # raised in the same shape as the HTTP failure below, so _export_loop
+    # records it in _stats["last_error"] and /api/otel-status shows it.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(endpoint):
+        raise RuntimeError(
+            "configured OTLP export endpoint is not an http(s) URL")
+
     with _watermark_lock:
         since = _last_watermark
 
@@ -286,7 +301,7 @@ def _flush_once(endpoint: str, headers: dict) -> int:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - url_guard.is_http_url
             resp.read()
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"OTLP HTTP {exc.code}: {exc.reason}") from exc

@@ -33,6 +33,8 @@ import time
 import urllib.request
 from typing import Callable, Dict, Optional
 
+from clawmetry import url_guard as _url_guard
+
 # Shared with hooks_claude_code; each instrumenter owns one key in it, whose
 # value is ``{<settings path>: <record>}``.
 _MARKER_PATH = os.path.expanduser("~/.clawmetry/hooks_installed.json")
@@ -142,11 +144,21 @@ def _write_marker(marker_key: str, path: str, entry: dict | None,
 
 def _url_alive(base: str, timeout: float = _PROBE_TIMEOUT_S) -> bool:
     """True when a ClawMetry OTLP receiver answers at ``base``."""
+    # `base` reaches here from install(endpoint=...) -- a CLI flag or an API
+    # caller -- so its scheme is input, not a literal. `urlopen` also speaks
+    # file:// and ftp://, so a `file:///...` base would make this probe read a
+    # local path and answer "a receiver is listening". Screened before the
+    # request is built, and refused as the "not alive" answer this probe
+    # already gives for anything it cannot reach. The one internal caller,
+    # _port_alive, passes a literal http://127.0.0.1 base and is unaffected.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(base):
+        return False
     try:
         req = urllib.request.Request(
             base.rstrip("/") + "/api/otel-status",
             headers={"User-Agent": "clawmetry-instrument"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310 - url_guard.is_http_url
             return 200 <= r.status < 300
     except Exception:
         return False
