@@ -228,3 +228,27 @@ a domain-separated HKDF-SHA256API-token fingerprint, separate from encryption or
 remote account identity; invalid/missing credentials are rejected. Local Bandit
 reports no medium/high findings in the three changed implementation files.
 Fresh independent recovery-component review remains pending at this checkpoint.
+
+
+## Recovery review approved; native compression-contract guard
+
+Independent reviewer approved ADR-011and the domain-separated API-token identity,
+with43focused checks and an additional exact pending-root probe: unready objects
+reject resume, all-ready expected+1root reconciles without republishing. No
+blocking finding in that component.
+
+Required CI found389receiver/integration checks pass and one browser protocol
+check fail on Node20. This is upstream nodejs/node#58247: that runtime accepts
+extra gzip members, contrary to WHATWG and Chrome/Firefox/Safari. Native Node26
+already rejects them; official Node24.22.2webstreams passes rejectGarbageAfterEnd
+explicitly. Pin the protocol harness to that fixed release, preserve every
+rejection assertion, and add an actual Chromium decoder regression in the required
+browser gate. No production decoder relaxation or custom decompressor is added.
+Sources: https://compression.spec.whatwg.org/#supported-formats and
+https://github.com/nodejs/node/issues/58247 .
+
+
+Narrow CI/browser follow-up independently APPROVED:58protocol/reader/service
+checks passed on the official checksum-verified isolated Node24.22.2binary;
+one actual Chromium regression passed with all five cases. Root matched the
+same results. No production decoder change or assertion weakening occurred.
