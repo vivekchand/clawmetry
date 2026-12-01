@@ -23,8 +23,10 @@
     var box=document.getElementById('app-costs-results');box.replaceChildren();
     var coverage=document.getElementById('app-costs-coverage');
     var status=document.getElementById('app-costs-status');
-    status.hidden=!(data.truncated||data.invalid_records||data.invalid_times||data.uncertain_operations);
-    status.textContent=data.truncated?'Partial totals: choose a narrower period to see all recorded calls.':'Some captured operations could not be included. Open coverage details before using these totals.';
+    status.hidden=data.total_is_complete!==false;
+    status.textContent=data.truncated?'Partial totals: choose a narrower period to see all recorded calls.':
+      (data.invalid_records||data.invalid_times||data.uncertain_operations)?'Some captured operations could not be included. Open coverage details before using these totals.':
+      'Usage capture began '+new Date(data.activated_ms).toLocaleString()+'. Earlier calls in this period may be unavailable.';
     coverage.textContent=(window.CLOUD_MODE?'From the connected machine. ':'From this machine. ')+
       'As of '+new Date(data.as_of_ms).toLocaleString()+'. '+
       new Date(data.period.since_ms).toLocaleString()+' to '+new Date(data.period.until_ms).toLocaleString()+' (end excluded). '+

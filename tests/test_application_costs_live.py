@@ -35,6 +35,8 @@ def test_actual_model_work_is_visible_in_costs_and_its_request():
         try:
             page.goto(base + "/?runtime=" + application_key(evidence["service"]) + "#usage", wait_until="domcontentloaded")
             expect(page.locator("#app-costs-results")).to_contain_text(evidence["model"], timeout=30000)
+            expect(page.locator("#app-costs-status")).to_be_visible()
+            expect(page.locator("#app-costs-status")).to_contain_text("Earlier calls in this period may be unavailable")
             page.get_by_role("button", name="Open request", exact=True).first.click()
             expect(page.locator("#trace-treegantt .trace-row")).to_have_count(2, timeout=30000)
             expect(page.locator("#trace-list")).to_be_hidden()
