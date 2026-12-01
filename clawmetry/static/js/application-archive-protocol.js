@@ -62,6 +62,8 @@
           var compressed=await crypto.subtle.decrypt({name:'AES-GCM',iv:blob.slice(5,17),tagLength:128,
             additionalData:bytes([PROTOCOL,node,selected.scope_id,selected.epoch,selected.key_version,kind])},content,blob.slice(17));
           var raw=await inflate(new Uint8Array(compressed));
+          var isize=new DataView(compressed,compressed.byteLength-4).getUint32(0,true);
+          if ((raw.byteLength>>>0)!==isize) throw new Error('gzip members');
           var value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
           var keys=['protocol','node_id','scope_id','epoch','key_version','kind','expires_at','data'].sort().join(',');
           if (!value || typeof value!=='object' || Object.keys(value).sort().join(',')!==keys || value.protocol!==PROTOCOL ||
