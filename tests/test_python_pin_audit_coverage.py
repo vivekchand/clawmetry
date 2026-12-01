@@ -312,5 +312,70 @@ def test_an_unauditable_declaration_that_now_resolves_fails():
     assert "Remove the declaration" in failure
 
 
+def test_pinned_sets_are_audited_without_invoking_pip():
+    """`--no-deps` alone does not stop pip-audit re-resolving the file.
+
+    pip-audit only takes the pre-resolved path when `--disable-pip` is passed
+    (`pip_audit._dependency_source.requirement` gates it on `_disable_pip`).
+    With `--no-deps` alone it still builds a virtualenv and runs a RESOLVING
+    `pip install --dry-run -r <file>`, which asks a question these files are
+    not written to answer: a `--require-hashes` closure installed `--no-deps`
+    may legitimately pin a version above what one of its own members declares,
+    and a set pinned above the audit runner's interpreter cannot be resolved
+    here at all. Both came back as NO VERDICT or UNAUDITABLE -- an advisory gap
+    wearing a resolve error -- for five of these files at once.
+
+    So the flag is load-bearing, and it is invisible in the output when it
+    regresses: dropping it does not fail loudly, it just turns verdicts back
+    into resolve errors that a declaration can then wave through.
+    """
+    audit = _audit_module()
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+
+        class Result:
+            stdout = '{"dependencies": []}'
+            stderr = ""
+            returncode = 0
+
+        return Result()
+
+    original = audit.subprocess.run
+    audit.subprocess.run = fake_run
+    try:
+        audit.run_pip_audit("x.txt", resolve_deps=False)
+        audit.run_pip_audit("requirements.txt", resolve_deps=True)
+    finally:
+        audit.subprocess.run = original
+
+    pinned, ranged = calls
+    assert "--no-deps" in pinned and "--disable-pip" in pinned, (
+        "a hash-pinned set must be read, not re-resolved: without --disable-pip "
+        "pip-audit shells out to a resolving pip install and the verdict is lost"
+    )
+    assert "--disable-pip" not in ranged, (
+        "requirements.txt carries RANGES -- it must keep its full transitive "
+        "resolve, and pip-audit rejects --disable-pip for an unhashed set anyway"
+    )
+
+
+def test_the_audit_covers_every_pinned_set_with_a_real_verdict():
+    """No pinned set may be declared unauditable now that none needs a resolve.
+
+    `desktop/requirements-dev.txt` is the exception and stays declared: it is a
+    RANGE file, so it is audited with a real resolve, and that resolve still
+    has to build PyGObject's sdist metadata.
+    """
+    data = _load()
+    declared = set(data.get("unauditable") or {})
+    assert declared <= {os.path.join("desktop", "requirements-dev.txt")}, (
+        "A `--require-hashes` set is read straight out of the file now, so it "
+        "should not need an unauditable declaration. Unexpected: %s"
+        % sorted(declared - {os.path.join("desktop", "requirements-dev.txt")})
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

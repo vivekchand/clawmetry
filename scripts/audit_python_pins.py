@@ -25,12 +25,13 @@ looks so deliberate.
 This script closes that: it audits every declared file, and it reports three
 outcomes per file rather than one bit.
 
-  CLEAN        pip-audit resolved the closure and found nothing.
+  CLEAN        pip-audit read the closure and found nothing.
   ACCEPTED     pip-audit found only advisories declared in
                `.github/requirements/audit-acceptance.json` for that file --
                pins sitting at the last release installable on the interpreter
                their job runs, where every fix needs a newer Python.
-  UNAUDITABLE  pip-audit could not resolve the closure on this runner at all.
+  UNAUDITABLE  pip-audit could get no verdict for the file on this runner at
+               all.
                Declared ones are reported every run and never counted as
                clean. An UNDECLARED one FAILS.
 
@@ -65,8 +66,10 @@ ACCEPTANCE_PATH = os.path.join(".github", "requirements", "audit-acceptance.json
 #
 # Every other file is a `--require-hashes` set, which is already a complete
 # resolved closure: the installer refuses anything not listed. Those are
-# audited --no-deps, so the audit measures the artifacts the job installs
-# rather than re-resolving a tree the job will never see.
+# audited `--no-deps --disable-pip`, so the audit measures the artifacts the
+# job installs rather than re-resolving a tree the job will never see. Both
+# flags are needed -- see run_pip_audit, where `--no-deps` on its own still
+# leaves pip-audit re-resolving the file through pip.
 RANGE_FILES = (
     "requirements.txt",
     # The desktop shell's build/dev set and the LangGraph OTLP recipe users
@@ -132,7 +135,38 @@ def run_pip_audit(rel, resolve_deps, root=REPO_ROOT):
         "--progress-spinner", "off",
     ]
     if not resolve_deps:
-        cmd.append("--no-deps")
+        # `--no-deps` alone does NOT stop pip-audit shelling out to pip. It
+        # builds a throwaway virtualenv and runs `pip install --dry-run -r
+        # <file>` to enumerate the closure, and only `--disable-pip` takes
+        # that path out (pip_audit._dependency_source.requirement: the
+        # pre-resolved branch is gated on `self._disable_pip`). The install it
+        # attempts is a RESOLVING one -- no `--no-deps` reaches pip itself --
+        # so pip re-derives every pinned package's metadata and enforces the
+        # `==` pins its dependencies declare.
+        #
+        # That is the wrong question to ask of these files, and it is also a
+        # question three of them cannot answer:
+        #
+        #   * a complete `--require-hashes` closure that is installed
+        #     `--no-deps` may legitimately carry a version ABOVE what one of
+        #     its own members declares -- that is how the security floors in
+        #     ci-litellm-proxy.txt work, and it is what its header documents.
+        #     Re-resolving it reports ResolutionImpossible, which is a fact
+        #     about a tree the job never installs.
+        #   * a closure missing one transitive name fails `--require-hashes`
+        #     wholesale rather than for that name (release-publish.txt).
+        #   * a set pinned above the audit runner's interpreter, or one whose
+        #     sdist needs absent system libraries, cannot be resolved here at
+        #     all (windows-enterprise-tls.txt, desktop-bundle.txt).
+        #
+        # Each of those surfaced as NO VERDICT or UNAUDITABLE -- an advisory
+        # gap wearing a resolve error. With `--disable-pip` pip-audit reads the
+        # pinned versions straight out of the file and queries the advisory
+        # databases for exactly those artifacts, which is the set the job
+        # installs. Environment markers are still honoured, so a `sys_platform
+        # == "win32"` pin is skipped on this Linux runner the same way a
+        # successful resolve here would have skipped it.
+        cmd.extend(("--no-deps", "--disable-pip"))
     proc = subprocess.run(
         cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )

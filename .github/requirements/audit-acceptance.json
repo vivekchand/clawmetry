@@ -24,6 +24,25 @@
     "description of a repository that has moved on."
   ],
   "accepted_advisories": {
+    ".github/requirements/windows-enterprise-tls.txt": [
+      {
+        "package": "tornado",
+        "version": "6.5.10",
+        "ids": [
+          "CVE-2026-116577",
+          "CVE-2026-115927",
+          "CVE-2026-116578",
+          "CVE-2026-126347"
+        ],
+        "ghsa_aliases": [
+          "GHSA-pcg2-g6cj-q92c",
+          "GHSA-r4j5-9xpp-3985",
+          "GHSA-pw9p-v7r6-gx4p",
+          "GHSA-5cjw-f85j-cv6r"
+        ],
+        "reason": "windows-enterprise-tls.yml installs this set to stand up mitmproxy as the corporate TLS-interception proxy in front of `clawmetry doctor`. tornado is mitmproxy's dependency for mitmweb, its web UI; the job runs `mitmdump` -- the headless tool -- so no tornado server is ever listening. mitmproxy==12.3.1 (the newest release, measured 2026-12-01) declares tornado<=6.5.10,>=6.5.0, and 6.5.10 is that exact ceiling, so the file already carries the newest tornado the cap admits. All four fixes are in 6.6 or 6.6.1, above the cap: the way to clear them is a mitmproxy bump and a re-resolve, never a hand-edit above the cap, which this file's header forbids. Two are MODERATE and two are LOW; all four describe a tornado HTTP server handling untrusted requests or issuing redirects, which is not this job's shape. Nothing here ships in a released wheel or reaches a user machine, and the listener is bound to loopback on an ephemeral runner."
+      }
+    ],
     ".github/requirements/py39/ci-lint-verify.txt": [
       {
         "package": "click",
@@ -99,14 +118,6 @@
     ]
   },
   "unauditable": {
-    ".github/requirements/windows-enterprise-tls.txt": {
-      "reason": "Pins mitmproxy==12.2.3, which declares Requires-Python >=3.12. The audit runner is 3.11 (matching the rest of this workflow), so pip cannot find an installable distribution and no closure can be resolved. Measured 2026-10-04: pip offers up to 11.0.2 on 3.11. The 15 advisories this set's mitmproxy cap accepts are declared in its own header (#6320).",
-      "retry_when": "the audit runner moves to Python 3.12 or later, at which point delete this entry and let the file be audited normally."
-    },
-    ".github/requirements/desktop-bundle.txt": {
-      "reason": "Resolving this set builds sdist metadata for a package whose build requires the girepository-2.0 system library, which is not present on a bare ubuntu-latest runner: 'Dependency girepository-2.0 is required but not found' during metadata generation. The failure is the runner's missing system libraries, not an advisory verdict.",
-      "retry_when": "the audit step installs the GObject introspection development headers, or the bundle drops the package that needs them."
-    },
     "desktop/requirements-dev.txt": {
       "reason": "Pins PyGObject==3.58.0 on linux, whose sdist metadata generation requires the girepository-2.0 system library; it is not present on a bare ubuntu-latest runner, so pip cannot resolve the set and no verdict is available. Same cause as .github/requirements/desktop-bundle.txt, which carries the same package. The failure is the runner's missing system libraries, not an advisory verdict.",
       "retry_when": "the audit step installs the GObject introspection development headers, or the desktop dev set stops pinning PyGObject on linux."
