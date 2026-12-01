@@ -69,3 +69,8 @@ or a generated count of `?` placeholders, with request values bound separately.
 Added precise inline explanations at the flagged expressions and an executing SQL
 injection regression; no security baseline was raised. Focused contract/history
 verification after these changes: 47 passed. Required remote CI is rerunning.
+
+A delayed selected-span regression now executes the actual renderer with equal
+span IDs across two application views. On `origin/main` it reproduces the leak
+(cache contains the prior payload and renders twice); current source discards it
+(empty next-view cache and one initial render). Date/UI behavior suite: 5 passed.

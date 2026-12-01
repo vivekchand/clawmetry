@@ -66,3 +66,27 @@ def test_direct_list_navigation_cancels_detail_and_invalidates_old_payloads():
     """
     result=subprocess.run(['node','-e',code,str(script)],capture_output=True,text=True,check=True)
     assert json.loads(result.stdout)=={'aborted':True,'generation':8,'data':None,'cache':{}}
+
+
+def test_delayed_span_payload_cannot_enter_another_application_view():
+    script=Path(__file__).parents[1]/'clawmetry/static/js/app.js'
+    code="""
+      const fs=require('node:fs'),vm=require('node:vm');
+      const source=fs.readFileSync(process.argv[1],'utf8');
+      const fn=source.match(/^function traceShowSpan\\b[\\s\\S]*?^\\}/m)[0];
+      let finish,renders=0,selected='app-one';
+      const context={_traceData:{trace_id:'request-one',spans:[{span_id:'shared',kind:'llm',name:'answer'}]},
+        _traceSpanCache:{},_traceRequestGeneration:1,_cmCurrentTab:'tracing',CLOUD_NODE_ID:'node',CLOUD_TOKEN:'account',
+        _TRACE_SPAN_TABS:[],document:{getElementById:()=>({innerHTML:''}),querySelectorAll:()=>[]},
+        _traceCost:()=>0,_traceTokens:()=>0,_traceIcon:()=>'',_traceColor:()=>'',_traceFmtDur:()=>'',escHtml:String,
+        _traceSpanRenderActive:()=>renders++,_traceSpanTabBtn:()=>'',_cmRuntimeFilter:()=>selected,_cmIsOtlpRuntime:()=>true,
+        cmApplicationHistory:{detailUrl:()=>'/history'},fetch:()=>new Promise(resolve=>finish=resolve)};
+      context.window=context;vm.createContext(context);vm.runInContext(fn,context);
+      context.traceShowSpan('shared');
+      selected='app-two';context._traceData={trace_id:'request-two',spans:[{span_id:'shared'}]};
+      context._traceSpanCache={};context._traceRequestGeneration=2;
+      finish({ok:true,json:async()=>({available:true,span:{agent_type:'app-one',trace_id:'request-one',span_id:'shared',input:'private first application'}})});
+      setImmediate(()=>console.log(JSON.stringify({keys:Object.keys(context._traceSpanCache),renders})));
+    """
+    result=subprocess.run(['node','-e',code,str(script)],capture_output=True,text=True,check=True)
+    assert json.loads(result.stdout)=={'keys':[],'renders':1}
