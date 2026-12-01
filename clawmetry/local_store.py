@@ -12426,7 +12426,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 FROM ranked
                 WHERE rn <= ?
                 ORDER BY last_ms DESC NULLS LAST
-            """
+            """  # nosec B608 - interpolates only {rt_case}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES), and {renderable_in}, _sql_in_clause() over a module-level literal tuple; every value binds as a parameter
             rows = self._fetch(sql, list(prefixes) + [per_runtime])
             out: list[dict[str, Any]] = []
             seen_runtimes: set[str] = set()
@@ -12557,7 +12557,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                        MAX(last_ms)  AS last_activity_ms
                 FROM combined
                 GROUP BY 1
-            """
+            """  # nosec B608 - interpolates only {rt_case_sessions}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES), and {_DEDUPED_EVENTS_CTE}, a module-level literal already declared at its definition; every value binds as a parameter
             # rt_case_sessions binds the prefix list twice (prefix branch +
             # foreign-agent_type NOT IN branch).
             for r in self._fetch(sql_rt, list(prefixes) + list(prefixes)):
@@ -12592,7 +12592,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 FROM deduped
                 WHERE ts >= ?
                 GROUP BY 1
-            """
+            """  # nosec B608 - interpolates only {rt_case}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES), and {_DEDUPED_EVENTS_CTE}, a module-level literal already declared at its definition; every value binds as a parameter
             for r in self._fetch(sql_24h, list(prefixes) + [_since_24h]):
                 rt = r[0] or "openclaw"
                 b = by_runtime.setdefault(rt, {
@@ -12612,7 +12612,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 FROM deduped
                 WHERE model IS NOT NULL AND model <> ''
                 GROUP BY 1, 2
-            """
+            """  # nosec B608 - interpolates only {rt_case}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES), and {_DEDUPED_EVENTS_CTE}, a module-level literal already declared at its definition; every value binds as a parameter
             for r in self._fetch(sql_rtm, list(prefixes)):
                 by_runtime_model.append({
                     "runtime": r[0] or "openclaw",
@@ -12640,7 +12640,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 ) t
                 WHERE prev_model IS NOT NULL AND prev_model <> model
                 LIMIT ?
-            """
+            """  # nosec B608 - the only interpolation is {rt_case}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES); every value binds as a parameter
             sw_rows = self._fetch(sql_sw, list(prefixes) + [_SWITCH_CAP + 1])
             if len(sw_rows) > _SWITCH_CAP:
                 log.warning(
@@ -12682,7 +12682,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 SELECT {rt_case} AS runtime, MAX(ts) AS last_ts
                 FROM events
                 GROUP BY 1
-            """
+            """  # nosec B608 - the only interpolation is {rt_case}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES); every value binds as a parameter
             out: dict[str, str] = {}
             for r in self._fetch(sql, list(prefixes)):
                 rt = r[0] or "openclaw"
@@ -18045,7 +18045,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                        COUNT(eval_score) AS scored
                   FROM sessions
                  WHERE (? = '' OR COALESCE(last_active_at, started_at, '') >= ?){rt_sql}
-                """,
+                """,  # nosec B608 - the only interpolation is {rt_sql}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES); the runtime label binds as a parameter, never as SQL text
                 [cutoff, cutoff] + rt_params,
             )
         except Exception as e:
@@ -18067,7 +18067,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                       FROM sessions
                      WHERE eval_score IS NOT NULL
                        AND (? = '' OR COALESCE(last_active_at, started_at, '') >= ?){rt_sql}
-                    """,
+                    """,  # nosec B608 - the only interpolation is {rt_sql}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES); the runtime label binds as a parameter, never as SQL text
                     [cutoff, cutoff] + rt_params,
                 )
                 if stats:
@@ -20412,7 +20412,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             FROM events
             WHERE ts >= ? AND {_DAY_EXPR} >= ?
             GROUP BY 1, 2, 3
-        """
+        """  # nosec B608 - interpolates only {rt_expr}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES), and {_DAY_EXPR}/{_HOUR_EXPR}, module-level constants built from a literal column name; every value binds as a parameter
         dates = [
             (now - timedelta(days=i)).strftime("%Y-%m-%d")
             for i in range(n_days - 1, -1, -1)
