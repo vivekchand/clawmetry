@@ -301,3 +301,23 @@ row counts for first large batches, deduplicate trace IDs across app pairs, and
 never use this performance hint to exclude operations. Unknown/stale sizes must
 retain complete results. Cover first ingestion, corrections/moves, mixed apps and
 multiple high-fanout traces with the executing physical-INSERT regression.
+
+
+## Delivered correction and final verification
+
+The implemented writer reuses DELETE RETURNING span counts and incoming row
+counts as conservative hints. Small trace IDs use independent materialized
+equality arms; known large traces share one materialized IN arm. All data values
+are bound and only scalar aggregate columns are extracted. Old/new app and trace
+pairs, null usage, late updates and archive journal atomicity remain intact.
+No new count query, writer handle, optimizer configuration or payload scan was
+introduced. Unknown or stale hints preserve complete totals.
+
+Published 955 contains the independently reviewed source. Required feature and
+separate release CI passed, the actual wheel and attestation were inspected,
+installed new writes and retained/new encrypted archives passed, cloud 2842
+merged and deploy 46744456630 promoted after all gates. Actual production browser
+proof passed on revision clawmetry-cloud-04180-zik with two classifier requests,
+one session, four operations and source-offline reads. All six candidate and
+production desktop/mobile/handoff images were inspected. No additional product
+code is introduced by this execution-record closeout.

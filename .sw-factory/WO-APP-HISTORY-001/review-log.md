@@ -457,3 +457,63 @@ changing security gates. Executable source unchanged by these comments.
 
 Source/performance verdict: APPROVED. RequiredCI and full release/roll remain
 open. Current implementationPR: https://github.com/vivekchand/clawmetry/pull/6806.
+
+
+## Feature and separate release CI accepted
+
+Feature6806mergedaa5cd0cef8 at20:05:09Z after51SUCCESSchecks andtheexisting
+OpenSSFScorecardPRskip. An initialJavaMaven180stimeout didnotrecur onunchanged
+source. ExternalClaudeautomationaddedempty34aa44e946to retriggerCI, cancelling
+theobsoleteattempt;rootpreservedandfast-forwardedthatcommit. TheactualJava
+recipe separatelypassed candidateClawMetryreceiver/DuckDB/traceAPI/history
+in17.81s,correctapp/parentrelationshipsandnullusage. No gate/timeoutchange.
+
+Release6807isCHANGELOGonly,merged123b665cf82ceb8eebed0834a2b079cc2e930a8b
+at20:24:32Z withverifiedRELEASEsubject,45SUCCESSchecks andexistingScorecard
+skip. Thelongentitlementsuitecompleted11025tests in780.21s;notaflakeorhang.
+Publish46737378472isrunning. Noactualnewwheel/cloudpin/liveproof isclaimedyet.
+Source/performanceapprovalstands;wholeWOremainsopenforreleasedelivery.
+
+
+## Final complete Work Order acceptance: APPROVED
+
+Independent reviewer: /root/review_ai_apps. Date: 2026-12-01.
+Changed paths for this closeout are the four execution records only; product
+changes remain the reviewed history, archive, startup and refresh PR chain.
+
+- Requirements alignment: dated investigations, explicit sessions, full scoped
+  traces, immutable pagination, truthful coverage and real older/new work pass.
+- Blueprint alignment: daemon-owned writer, sealed connected relay, acknowledged
+  encrypted archive, bounded browser readers and source-offline retrieval match
+  the documented components. No plaintext telemetry entered the cloud server.
+- Architecture and performance: the 954 wide-table issue is resolved by the 955
+  selective equality and grouped large-trace correction, not waived. Independent
+  1.5.5 and 2.0.1 executing profiles, replay/move/mixed-app oracles and null handling
+  pass. Affected volume and stale hints remain honest limits; no constant-cost
+  or universal ART claim is made.
+- Build and delivery: feature6806 and separate release6807 merged with required
+  CI green; publish46737378472 succeeded. The actual 955 wheel matches23reviewed
+  files and root verified its attestation. Cloud2842 merged after16successful
+  checks. Deploy46744456630 succeeded; production100% revision04180-zik verified.
+- User-facing verification: reviewer independently inspected all six final
+  candidate and production images. Session, requests, tree, outputs, mobile and
+  safe fleet handoff are readable. The application selector remains; native
+  runtime controls are hidden. Unknown usage stays Not reported. Root's actual
+  production browser run exited0 with zero errors and removed its fresh owned
+  unbilled account. Reviewer reviewed evidence, not a second live browser run.
+- Security/privacy/lifecycle: fresh and retained installed receipts bind released
+  writer hashes and authenticated ciphertext reads without source queries. Prior
+  sealed relay, fresh ownership, revocation, strict key/binding, generation and
+  deletion proofs remain accepted. Real SchedulerHTTP200/provider404 evidence
+  plus final enabled-job reinspection closes expiry operations.
+- Artifact reconciliation: reviewer independently recomputed the four served
+  asset hashes against the955wheel and reconciled traffic, deploy and artifact
+  receipts. Source-offline actual classifier work is2requests/1session/4operations.
+  It is not represented as a model inference or complete provider accounting.
+
+No blocking findings remain. The inherited submillisecond rounding and dense
+Gantt ticks are nonblocking presentation advisories already recorded for the
+next shared renderer change. Costs, evals, model experiments, alerts and billing
+are subsequent requested work; this approval does not claim those are shipped.
+
+**Final verdict: APPROVED. WO-APP-HISTORY-001 is complete and in_review locally.**

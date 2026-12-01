@@ -1,75 +1,55 @@
-<!--lint disable no-undefined-references strong-marker-->
-
 # Work Order Execution Checklist: WO-APP-HISTORY-001
 
-**Work Order Number:** WO-APP-HISTORY-001
-**Work Order Title:** Application sessions and historical tracing
-**Initialized At (UTC):** 2026-12-01T10:10:18Z
+Work Order: Application sessions and historical tracing.
+Final independent verdict: **APPROVED**, 2026-12-01.
+Current local record status: **in_review**.
 
-## Phase 1: Start / Context Gathering
+## Phase 1: Context gathering
 
-### Required Steps
+- [x] Read the filesystem Work Order, connected requirements and blueprints.
+- [x] Follow and read the available referenced OTel composition and repository architecture.
+- [SKIP] Resolve the hosted Local Agent Observability blueprint through Factory MCP.
+  Skip reason: No Software Factory MCP is available. Local architecture and OTel mirrors were read; no hosted entity was fabricated.
+- [x] Extract acceptance criteria and identify the writer, relay, browser and archive boundaries.
+- [x] Update the entity index with the provided context-index script and delivery links.
+- [x] Certification: Phase 1 complete.
 
-- [x] Review work order description from the filesystem record (no hosted Factory tool is available).
-- [x] Identify linked requirements and blueprints
-- [x] Review every connected requirements document
-- [x] Review every connected blueprint document
-- [SKIP] Resolve the hosted Local Agent Observability blueprint via MCP.
-  Skip reason: No Software Factory MCP is available. The linked local OTel composition mirror and repository architecture were read; no hosted entity was fabricated.
-- [x] Review the available referenced OTel blueprint and record it in `context.md`.
-- [x] Extract acceptance criteria from requirements
-- [x] Identify architecture path from blueprints (components, contracts, composition)
-- [x] `context.md` is filled or updated with `execution/scripts/update-context-index.sh` for Work Order, connected requirements, connected blueprints, referenced blueprints, and known delivery links
+## Phase 2: Planning and implementation
 
-- [x] **Certification: Phase 1 complete. Proceeding to Phase 2.**
+- [x] Write the implementation plan and testing approach before implementation.
+- [x] Implement scoped conversation identity, date controls and stable history pagination.
+- [x] Implement sealed connected requests and bound encrypted responses.
+- [x] Implement durable encrypted capture, pages, publisher acknowledgements and browser reads.
+- [x] Implement private storage, ownership, retention, revocation and scheduled deletion.
+- [x] Correct installed writer startup and selective/high-fanout index maintenance.
+- [x] Preserve daemon writer ownership, bounded work, null usage and read-only agent behavior.
+- [x] Add executing regressions, correction/replay tests, privacy guards and documentation.
+- [x] Certification: Phase 2 complete.
 
-## Phase 2: Planning And Implementation
+## Phase 3: Review and verification
 
-### Implementation Plan
+- [x] Obtain independent source, privacy, lifecycle, startup and performance reviews.
+- [x] Satisfy all linked acceptance criteria, including actual November 24 recorded work and fresh multi-request application work.
+- [x] Confirm blueprint alignment, transactional old/new index updates and bounded selective/heavy queries.
+- [x] Verify feature CI, separate release CI, successful publish and actual inspected/attested 0.12.955 wheel.
+- [x] Verify actual installed new writes and retained/new acknowledged encrypted archive reads with released-source equality.
+- [x] Merge cloud PR2842 after all16 checks pass; deploy46744456630 succeeds past candidate gates and promotes100% traffic.
+- [x] Verify the immutable candidate package and four actual served history assets.
+- [x] Run production browser acceptance with actual classifier work; source exits before saved reads. Inspect all six candidate and production desktop/mobile/handoff images. Zero browser errors; fresh owned unbilled account removed.
+- [x] Verify scheduled worker/provider expiry and re-inspect enabled five-minute cleanup after final promotion.
+- [x] Record final independent full-Work-Order verdict APPROVED in the review log.
+- [x] Certification: Phase 3 complete.
 
-(see `execution/writing-implementation-plans.md`)
+## Final completion
 
-- [x] Implementation plan documented in `implementation-plan.md`
-- [x] Testing section documented in `implementation-plan.md`
+- [x] Complete all phase certifications and checklist evidence.
+- [x] Keep the implementation plan aligned with the final correction and delivery.
+- [x] Ensure all intended execution records are present in this isolated worktree.
+- [x] Fill current entity index, acceptance evidence and delivery links.
+- [x] Set local Work Order status to in_review.
+- [SKIP] Update the remote Factory entity status through MCP.
+  Skip reason: No Software Factory MCP is available. The local entity index is the execution record and explicitly says in_review.
 
-### Component milestones
-
-- [x] Connected query/session/date milestone reviewed, merged and published0.12.952.
-- [x] Installed real two-request session and recorded older native history verified.
-- [x] Hosted952promotion and actual encrypted history relay proof (PR2826merged aa1811f1ad, deploy46653052242success).
-- [x] Actual production browser screenshots: source-offline classifier, desktop/mobile and fleet handoff; zero console errors. Native CUA remains unavailable, so the repository acceptance uses a fresh owned unbilled account.
-- [x] Durable journal/outbox foundation independently approved.
-- [x] Cross-runtime crypto foundation independently approved.
-- [x] Bounded capture/tree/builder foundation independently approved.
-- [x] Private provider/strict claim/lifecycle foundation independently approved.
-- [x] Publisher/controller/retention/worker and offline browser integration; deployed953 browser path verified. Installed stale-discovery startup follow-up is under release acceptance.
-- [x] Actual private provider and source-offline acknowledged-history proof; real Scheduler completedHTTP200 and owned provider object returned404 after expiry.
-
-### Implementation
-
-- [x] Implemented changes are scoped to the Work Order
-- [x] Tests added or updated for changed behavior
-- [x] Documentation, generated files, fixtures, migrations, or config updated where relevant
-
-- [x] **Certification: Phase 2 complete. Proceeding to Phase 3.**
-
-## Phase 3: Review And Verification
-
-### Review
-
-- [x] Review subagent spawned per `execution/review-phase.md` and returned a verdict; latest writer-startup source APPROVED with33 independent checks.
-- [ ] All acceptance criteria from the Work Order and linked requirements are satisfied
-- [ ] Architecture is aligned with linked blueprints, or documented drift is accepted
-- [ ] Exploratory pass on user-visible or external behavior — not only automated tests; for browser apps, use browser-based testing if available. Brief notes in `review-log.md` or evidence.
-- [ ] Latest `review-log.md` verdict is `APPROVED`
-
-- [ ] **Certification: Phase 3 complete. Proceeding to Final Completion.**
-
-## Final Completion Check
-
-- [ ] All phase certifications above are complete
-- [ ] Checklist is fully filled out with evidence
-- [ ] Review log is complete (`review-log.md`)
-- [ ] Implementation plan was followed (`implementation-plan.md`)
-- [ ] All intended files are present in the working tree
-- [ ] Work order status updated to `in_review`
+Evidence filenames, release/PR chain, coverage limits and browser-tool fallback
+are recorded in context.md. Review history remains append-only in review-log.md.
+This closeout changes execution records only; no extra runtime release is needed.
