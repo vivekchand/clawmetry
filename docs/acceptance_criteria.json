@@ -3280,6 +3280,66 @@
       "doc": "Little Clawbot brand replacement",
       "doc_id": "little-clawbot-brand-20261125",
       "text": "Logo generation derives all variants from one editable vector definition. Existing links, theme controls, locale behavior, authentication, and packaging remain functional."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-001.1",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "New supported custom operations shall retain typed usage, requested/reported models, provider and explicit reported USD. Missing, invalid, conflicting and zero values shall remain distinct."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-001.2",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "Exact resource identities and scoped wire operation IDs shall keep different applications separate. Retries/corrections shall replace evidence atomically with the span. Native compatibility shall use source shapes. These identities apply to versioned application telemetry only. Existing unversioned emitters retain their compatibility path."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-001.3",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "The writer shall acknowledge the supported evidence contract after commit. Older or unsupported evidence shall not count as zero."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-001.4",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "Descriptive evidence shall follow redaction/rescrub policy. Exact numeric strings and structural IDs shall not be scrubbed as PII."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-002.1",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "The selected application/node and date range shall scope all displayed totals, UTC daily series, model/provider rows and operation pages. Conversation/model/provider filters shall remain consistent."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-002.2",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "The view shall show recorded model calls, known input, output/cache tokens, reported USD and missing-usage/money counts. No estimate or invoice claim shall be fabricated when the producer supplies no cost."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-002.3",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "Totals and continued operation pages shall share one immutable bounded snapshot. Trace links shall explain that current trace detail may contain newer updates. Unknown duration/status shall remain unknown."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-002.4",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "Hosted arguments/results shall remain encrypted and query-bound. Costs shall use the connected path for every date range and shall never substitute trace-only archives. Inactive/stale consumers shall cancel."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-003.1",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "The first view may cap matching operations/metadata bytes. It shall state partial coverage and ask for a narrower period. It shall exclude invalid times and explain missing legacy evidence before activation."
+    },
+    {
+      "id": "AC-APP-COSTS-CORE-003.2",
+      "doc": "First custom application Costs view",
+      "doc_id": "docs/product-records/application-costs-first-view.md",
+      "text": "Real newly instrumented work shall be verified through receiver, writer, local and encrypted hosted Costs and trace drill-down. The published wheel and production browser must pass before this increment is done."
     }
   ]
 }

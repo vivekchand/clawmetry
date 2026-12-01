@@ -143,7 +143,7 @@
       box.replaceChildren(element('p','History could not be loaded. Keep the collector running and refresh.', 'app-history-empty'));
     }
   }
-  window.cmApplicationHistory = {load:load, detailUrl:function(traceId,spanId) {
+  window.cmApplicationHistory = {load:load, cancel:function(){state.generation++;if(state.controller)state.controller.abort();}, detailUrl:function(traceId,spanId) {
     var row=state.items.find(function(item){return item.trace_id===traceId;});
     var start=row && Number.isSafeInteger(row.start_ms) ? row.start_ms : null;
     return endpoint({agent_type:_cmRuntimeFilter(), view:spanId ? 'span_detail' : 'trace_detail', trace_id:traceId,

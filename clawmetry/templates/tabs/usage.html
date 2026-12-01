@@ -1,4 +1,18 @@
 <div class="page" id="page-usage">
+  <section id="application-costs" hidden aria-label="Application costs">
+    <div class="app-costs-heading"><div><h2>Model usage and cost</h2><p>See which model calls used tokens and what your application reported.</p></div><button class="refresh-btn" id="app-costs-refresh" type="button">Refresh</button></div>
+    <div id="app-costs-period"></div>
+    <details class="app-costs-filters"><summary>Filter model calls</summary><div>
+      <label>Model <input id="app-costs-model" placeholder="Exact model name" maxlength="4096"></label>
+      <label>Provider <input id="app-costs-provider" placeholder="Exact provider name" maxlength="4096"></label>
+      <label>Conversation <input id="app-costs-conversation" placeholder="Conversation ID" maxlength="1024"></label>
+      <button class="refresh-btn" id="app-costs-filter" type="button">Apply filters</button>
+    </div></details>
+    <p id="app-costs-status" role="status" hidden></p>
+    <details class="app-costs-coverage"><summary>Coverage and cost details</summary><p id="app-costs-coverage"></p></details>
+    <div id="app-costs-results"></div>
+  </section>
+  <div id="native-usage">
   <div id="usage-node-scope-banner" style="background:var(--bg-secondary,#f1f5f9);border:1px solid var(--border-primary,#e2e8f0);border-left:3px solid #3b82f6;padding:10px 14px;border-radius:4px;margin-bottom:12px;font-size:13px;color:var(--text-secondary,#64748b);">
     ℹ️ <span data-i18n="usage.local_scope_note">Numbers below are for this computer only.</span> <a id="usage-fleet-note" href="#" onclick="showTab('fleet');return false" style="color:#3b82f6;text-decoration:none;display:none;" data-i18n="usage.fleet_note">See Fleet for all machines.</a>
   </div>
@@ -221,5 +235,6 @@
   <div class="section-title" id="usage-by-team-title" style="display:none;">👥 Cost by Team <span style="font-size:11px;font-weight:400;color:var(--text-muted);margin-left:8px;">per-agent attribution · last 7 days</span></div>
   <div class="card" id="usage-by-team-card" style="display:none;">
     <div id="usage-by-team-content" style="font-size:13px;color:var(--text-secondary);min-height:40px;"></div>
+  </div>
   </div>
 </div>

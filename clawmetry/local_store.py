@@ -1627,6 +1627,12 @@ _DDL = [
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS content_hash VARCHAR",
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS conversation_id VARCHAR",
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS conversation_source VARCHAR",
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS custom_operation BLOB",
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS custom_operation_bytes INTEGER",
+    """CREATE TABLE IF NOT EXISTS application_costs_apps (
+        app_id VARCHAR PRIMARY KEY, service_name VARCHAR, namespace VARCHAR,
+        activated_ms BIGINT NOT NULL, revision BIGINT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS application_history_traces (
         agent_type VARCHAR NOT NULL, trace_id VARCHAR NOT NULL,
         title VARCHAR, start_ts DOUBLE, end_ts DOUBLE, span_count BIGINT,
@@ -11223,10 +11229,17 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         except Exception:
             redact = None  # partial install: never block ingest
         rejected = 0
+        accounting_received = False
         rejected_ids: list[str] = []
         rows: dict[str, tuple[list[Any], dict[str, Any], str]] = {}
         for span in spans:
             try:
+                from clawmetry import application_accounting as _accounting
+                companion = span.get(_accounting.KEY) if isinstance(span, dict) else None
+                if companion is not None:
+                    accounting_received = True
+                    companion = _accounting.validate_operation(companion)
+                    span = _accounting.project_span(span, companion)
                 params = _span_row(span)
             except ValueError:
                 if not with_outcome:
@@ -11242,7 +11255,9 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             # created_at is not content.
             # Keep the legacy hash for rows with no new conversation evidence.
             # Native replay must not rewrite millions of unchanged spans.
-            hash_fields = params[:-1] if params[29] is not None else params[:29]
+            hash_fields = params[:31] if params[29] is not None else params[:29]
+            if companion is not None:
+                hash_fields = hash_fields + [_accounting.capture_digest(companion)]
             rows[str(params[0])] = (params, span, _content_hash(hash_fields))
 
         def _out(n: int) -> Any:
@@ -11251,7 +11266,10 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             # An id repeated in the batch whose LAST occurrence is storable is
             # not a refused span.
             ids = [i for i in dict.fromkeys(rejected_ids) if i not in rows]
-            return {"written": n, "rejected": rejected, "rejected_span_ids": ids}
+            outcome = {"written": n, "rejected": rejected, "rejected_span_ids": ids}
+            if accounting_received:
+                outcome["custom_operation_contract"] = "custom-operation/1"
+            return outcome
 
         if not rows:
             return _out(0)
@@ -11269,6 +11287,10 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         # span on the retry path is exactly as redacted as one in the batch.
         to_write: list[list[Any]] = []
         for params, span, h in pending:
+            companion = span.get(_accounting.KEY)
+            if companion is not None:
+                span = dict(span)
+                span.pop(_accounting.KEY, None)
             if redact is not None:
                 try:
                     redacted_span = redact(span)
@@ -11281,6 +11303,19 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 except ValueError:
                     # Redaction left the span unstorable. Never fall back to
                     # the unredacted row: refuse it instead.
+                    if not with_outcome:
+                        raise
+                    rejected += 1
+                    rows.pop(str(params[0]), None)
+                    rejected_ids.append(str(params[0]))
+                    continue
+            if companion is not None:
+                try:
+                    safe_companion = _accounting.scrub_operation(companion, span)
+                    safe_span = dict(redacted_span if redact is not None else span)
+                    safe_span = _accounting.project_span(safe_span, safe_companion)
+                    params = _span_row(safe_span)
+                except ValueError:
                     if not with_outcome:
                         raise
                     rejected += 1
@@ -11343,7 +11378,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                     model, tool_name, cost_usd, token_count,
                     tokens_input, tokens_output,
                     input, output, attributes, events, links,
-                    ts, conversation_id, conversation_source, created_at, content_hash
+                    ts, conversation_id, conversation_source,
+                    custom_operation, custom_operation_bytes, created_at, content_hash
                 ) VALUES (?, ?, ?, ?, ?,
                           ?, ?, ?, ?, ?,
                           ?, ?, ?,
@@ -11351,8 +11387,22 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                           ?, ?, ?, ?,
                           ?, ?,
                           ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?)
+                          ?, ?, ?, ?, ?, ?, ?)
             """, to_write)
+            app_rows = {}
+            for row in to_write:
+                if row[31] is not None:
+                    operation = json.loads(row[31])
+                    app_rows[operation["app_id"]] = (
+                        operation["app_id"], operation["service_name"],
+                        operation["namespace"], row[33], 1)
+            if app_rows:
+                self._conn.executemany("""
+                    INSERT INTO application_costs_apps VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(app_id) DO UPDATE SET
+                        service_name = excluded.service_name, namespace = excluded.namespace,
+                        revision = application_costs_apps.revision + 1
+                """, list(app_rows.values()))
             incoming_counts = {}
             for row in to_write:
                 incoming_counts[row[1]] = incoming_counts.get(row[1], 0) + 1
@@ -12152,7 +12202,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 return 0
             rows = self._conn.execute(
                 "SELECT span_id, conversation_id, attributes FROM spans "
-                "WHERE span_id > ? ORDER BY span_id LIMIT ?",
+                "WHERE span_id > ? AND custom_operation_bytes IS NULL ORDER BY span_id LIMIT ?",
                 [state.get("conversation_backfill_after", ""), max(1, min(500, int(limit)))],
             ).fetchall()
             updates = []
@@ -12507,6 +12557,10 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             out: list[dict[str, Any]] = []
             for r in self._fetch(sql, params):
                 d = dict(zip(cols, r))
+                if str(d.get("agent_type") or "").startswith("app_"):
+                    labels = self._fetch("SELECT service_name, namespace FROM application_costs_apps WHERE app_id=?", [d["agent_type"]])
+                    if labels:
+                        d["service_name"], d["namespace"] = labels[0]
                 # Per-app primary model (most frequent model on its spans). One
                 # tiny grouped read per app; the app set is already capped at
                 # ``limit`` so this stays bounded.
@@ -22240,6 +22294,7 @@ def _span_row(span: dict[str, Any]) -> list[Any]:
         _to_blob(span.get("links")),
         start_ts_f,  # ts = canonical retention key, mirror of start_ts
         *_span_conversation(span),
+        *_span_operation(span),
         int(time.time() * 1000),
     ]
 
@@ -22247,6 +22302,15 @@ def _span_row(span: dict[str, Any]) -> list[Any]:
 def _span_conversation(span):
     from clawmetry.application_history import explicit_conversation
     return explicit_conversation(span)
+
+
+def _span_operation(span):
+    from clawmetry.application_accounting import KEY, canonical_bytes
+    value = span.get(KEY)
+    if value is None:
+        return None, None
+    encoded = canonical_bytes(value)
+    return encoded, len(encoded)
 
 
 def _row_to_event(row: tuple, cols: list[str]) -> dict[str, Any]:

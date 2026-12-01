@@ -1789,6 +1789,15 @@ jobs:
             tests/test_otlp_durable_ack.py \
             tests/test_custom_app_tracer.py \
             tests/test_custom_app_http.py \
+            tests/test_custom_operations.py \
+            tests/test_custom_application_identity.py \
+            tests/test_custom_operation_json_evidence.py \
+            tests/test_custom_span_classification.py \
+            tests/test_openclaw_otel_signature.py \
+            tests/test_application_accounting.py \
+            tests/test_application_costs.py \
+            tests/test_application_costs_intake.py \
+            tests/test_application_costs_live.py \
             tests/test_application_history.py \
             tests/test_application_history_dates.py \
             tests/test_history_protocol.py \

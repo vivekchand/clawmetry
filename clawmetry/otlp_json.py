@@ -81,6 +81,52 @@ _STATUS_CODES = {
 }
 
 
+class _JsonNumber(float):
+    """Keep the source spelling for exact integer evidence without changing
+    the legacy mapper's float-compatible projection."""
+
+    def __new__(cls, text):
+        value = super().__new__(cls, text)
+        value.lexeme = text
+        return value
+
+
+class _JsonObject(dict):
+    """Retain duplicate-member evidence before last-wins dictionary reduction."""
+
+    __slots__ = ("_duplicate_keys",)
+
+    def __init__(self, pairs):
+        super().__init__()
+        duplicates = set()
+        for key, value in pairs:
+            if key in self:
+                duplicates.add(key)
+            self[key] = value
+        self._duplicate_keys = frozenset(duplicates)
+
+
+def _ambiguous_field(raw, names):
+    return bool(set(names).intersection(getattr(raw, "_duplicate_keys", ()))) or sum(
+        name in raw for name in names) > 1
+
+
+def _structural_fields(raw, *groups):
+    # Validate only fields known at this message level. Unknown OTLP fields
+    # remain ignored, including their duplicates, as required by the protocol.
+    if any(_ambiguous_field(raw, names) for names in groups):
+        raise ValueError("OTLP trace structure has duplicate fields")
+
+
+def _source_field(raw, *names):
+    if _ambiguous_field(raw, names):
+        return None, "duplicate_field"
+    for name in names:
+        if name in raw and raw[name] is not None:
+            return raw[name], None
+    return None, "not_supplied"
+
+
 def _get(d: dict, *names, default=None):
     """First present key among ``names`` (camelCase and snake_case aliases)."""
     for n in names:
@@ -108,7 +154,7 @@ def _as_int(v, default: int = 0) -> int:
         return default
     try:
         return int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -221,25 +267,29 @@ def _plain_value(raw: Any) -> Any:
 
 
 class _KeyValue:
-    __slots__ = ("key", "value")
+    __slots__ = ("key", "value", "_issue", "_key_ambiguous")
 
     def __init__(self, raw: dict):
         self.key = str(raw.get("key", "") or "")
         self.value = _AnyValue(raw.get("value"))
+        self._key_ambiguous = _ambiguous_field(raw, ("key",))
+        self._issue = ("duplicate_keyvalue_field" if any(
+            _ambiguous_field(raw, (name,)) for name in ("key", "value")) else "")
 
 
 def _attrs(raw_list) -> list:
     out = []
     for item in _seq(raw_list):
-        if isinstance(item, dict) and item.get("key"):
+        if isinstance(item, dict) and (item.get("key") or _ambiguous_field(item, ("key",))):
             out.append(_KeyValue(item))
     return out
 
 
 class _Status:
-    __slots__ = ("code", "message")
+    __slots__ = ("code", "message", "_raw")
 
     def __init__(self, raw: dict):
+        self._raw = raw
         self.code = _as_enum(raw.get("code"), _STATUS_CODES)
         self.message = str(raw.get("message", "") or "")
 
@@ -267,9 +317,13 @@ class _Span:
         "trace_id", "span_id", "parent_span_id", "name", "kind",
         "start_time_unix_nano", "end_time_unix_nano",
         "attributes", "events", "links", "status", "_has_status",
+        "_raw_start_time", "_raw_start_issue", "_raw_end_time", "_raw_end_issue",
     )
 
     def __init__(self, raw: dict):
+        _structural_fields(raw, ("traceId", "trace_id"), ("spanId", "span_id"),
+                           ("parentSpanId", "parent_span_id"), ("name",), ("kind",),
+                           ("attributes",), ("events",), ("links",), ("status",))
         self.trace_id = _as_hex(_get(raw, "traceId", "trace_id"))
         self.span_id = _as_hex(_get(raw, "spanId", "span_id"))
         self.parent_span_id = _as_hex(_get(raw, "parentSpanId", "parent_span_id"))
@@ -279,6 +333,10 @@ class _Span:
             _get(raw, "startTimeUnixNano", "start_time_unix_nano"))
         self.end_time_unix_nano = _as_int(
             _get(raw, "endTimeUnixNano", "end_time_unix_nano"))
+        self._raw_start_time, self._raw_start_issue = _source_field(
+            raw, "startTimeUnixNano", "start_time_unix_nano")
+        self._raw_end_time, self._raw_end_issue = _source_field(
+            raw, "endTimeUnixNano", "end_time_unix_nano")
         self.attributes = _attrs(raw.get("attributes"))
         self.events = [_SpanEvent(e) for e in _seq(raw.get("events")) if isinstance(e, dict)]
         self.links = [_SpanLink(ln) for ln in _seq(raw.get("links")) if isinstance(ln, dict)]
@@ -315,6 +373,7 @@ class _Resource:
     __slots__ = ("attributes",)
 
     def __init__(self, raw: dict):
+        _structural_fields(raw, ("attributes",))
         self.attributes = _attrs(raw.get("attributes"))
 
 
@@ -323,19 +382,23 @@ class _Scope:
     recognise telemetry by the library that emitted it: LiteLLM's proxy exports
     every span under the ``litellm`` scope (REQ-OBS-GWY-001), and the protobuf
     decoder already exposed it, so an OTLP/JSON exporter must too."""
-    __slots__ = ("name", "version")
+    __slots__ = ("name", "version", "_raw")
 
     def __init__(self, raw: dict):
+        _structural_fields(raw, ("name",), ("version",), ("attributes",))
+        self._raw = raw
         self.name = str(raw.get("name") or "")
         self.version = str(raw.get("version") or "")
 
 
 class _ScopeSpans:
-    __slots__ = ("scope", "spans")
+    __slots__ = ("scope", "spans", "schema_url")
 
     def __init__(self, raw: dict):
+        _structural_fields(raw, ("scope",), ("spans",), ("schemaUrl", "schema_url"))
         scope = raw.get("scope")
         self.scope = _Scope(scope if isinstance(scope, dict) else {})
+        self.schema_url = _get(raw, "schemaUrl", "schema_url", default="")
         self.spans = [_Span(s) for s in _seq(raw.get("spans")) if isinstance(s, dict)]
 
 
@@ -348,9 +411,12 @@ class _ScopeLogs:
 
 
 class _ResourceSpans:
-    __slots__ = ("resource", "scope_spans")
+    __slots__ = ("resource", "scope_spans", "schema_url")
 
     def __init__(self, raw: dict):
+        _structural_fields(raw, ("resource",), ("scopeSpans", "scope_spans"),
+                           ("schemaUrl", "schema_url"))
+        self.schema_url = _get(raw, "schemaUrl", "schema_url", default="")
         res = raw.get("resource")
         self.resource = _Resource(res) if isinstance(res, dict) else None
         scopes = _seq(_get(raw, "scopeSpans", "scope_spans"))
@@ -490,6 +556,7 @@ class _TraceRequest:
     __slots__ = ("resource_spans",)
 
     def __init__(self, raw: dict):
+        _structural_fields(raw, ("resourceSpans", "resource_spans"))
         items = _seq(_get(raw, "resourceSpans", "resource_spans"))
         self.resource_spans = [_ResourceSpans(r) for r in items if isinstance(r, dict)]
 
@@ -543,7 +610,8 @@ def decode(payload, kind: str, content_encoding: str | None = None):
                           str(payload).encode("utf-8"))
     if isinstance(payload, (bytes, bytearray)):
         payload = payload.decode("utf-8")
-    raw = json.loads(payload or "{}")
+    raw = json.loads(payload or "{}", parse_float=_JsonNumber,
+                     object_pairs_hook=_JsonObject)
     if not isinstance(raw, dict):
         raise ValueError("OTLP/JSON body must be an object")
 

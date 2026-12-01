@@ -157,3 +157,20 @@ def test_partial_rejection_is_a_failed_delivery(tracer, monkeypatch):
     import io
     monkeypatch.setattr(tracer.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b'{"partialSuccess":{"rejectedSpans":"1"}}'))
     assert tracer._post_batch([{"name": "request"}]) is False
+
+
+def test_versioned_resource_is_opt_in_and_reinitialization_keeps_legacy_default(tracer, monkeypatch):
+    import io
+    resources=[]
+    def received(request, **kwargs):
+        resources.append(json.loads(request.data)["resourceSpans"][0]["resource"]["attributes"])
+        return io.BytesIO(b'{}')
+    monkeypatch.setattr(tracer.urllib.request, "urlopen", received)
+    tracer.init("app", application_version="1")
+    assert tracer._post_batch([{"name":"request"}])
+    assert {row["key"]:row["value"]["stringValue"] for row in resources[-1]}["clawmetry.application.version"] == "1"
+    tracer.init("app")
+    assert tracer._post_batch([{"name":"request"}])
+    assert all(row["key"] != "clawmetry.application.version" for row in resources[-1])
+    with pytest.raises(ValueError):
+        tracer.init("app", application_version=True)

@@ -4589,7 +4589,7 @@ def _hex(b):
         return ""
 
 
-def _otel_to_row(span, resource_attrs):
+def _otel_to_row(span, resource_attrs, classification=None):
     """Translate one OTel proto Span (plus its resource attributes) to the
     dict shape :func:`clawmetry.local_store.LocalStore.ingest_span` expects.
 
@@ -4717,7 +4717,7 @@ def _otel_to_row(span, resource_attrs):
     # so the derived cost below is cache-aware (matches the #2049 event path).
     # A registered runtime profile may name these differently on its own
     # spans (WO-57); the aliases are data, the mapping stays generic.
-    _prof = _otel_profile_for_resource(resource_attrs)
+    _prof = classification.profile if classification is not None else _otel_profile_for_resource(resource_attrs)
     _al = (_prof.span_attr_aliases if _prof is not None else {}) or {}
     # Two spellings, both live in the wild. The CURRENT OTel GenAI semantic
     # convention puts a dot before the noun --
@@ -4808,6 +4808,8 @@ def _otel_to_row(span, resource_attrs):
         derived = _otlp_service_name_to_agent_type(service_name)
         agent_type = derived or "openclaw"
     node_id = _pick("node.id", "openclaw.node_id", "host.name")
+    if classification is not None and _prof is not None:
+        agent_type = _prof.runtime
     if _prof is not None and session_id and _prof.session_key_prefix:
         # The daemon's key for this runtime's sessions (``<runtime>:<id>``),
         # so the span joins the transcript session (WO-57). No profile: the
@@ -5080,6 +5082,8 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
     # span returned None both on success and when the daemon proxy lost the
     # write, so a dropped span used to be acknowledged as received.
     from clawmetry import otlp_intake as _oi
+    from clawmetry.application_accounting import (intake_context, application_version,
+        project_span, KEY as _operation_key)
     _result = _oi.new_result("traces")
     _span_rows = []
     # The live tiles are lit after the store answers, so a span it refuses
@@ -5089,6 +5093,10 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
     _refused_keys = set()
 
     for resource_spans in req.resource_spans:
+        try:
+            _application_version = application_version(resource_spans.resource)
+        except ValueError:
+            _application_version = "unsupported"
         resource_attrs = {}
         if resource_spans.resource:
             for attr in resource_spans.resource.attributes:
@@ -5116,11 +5124,26 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
 
                 ts = time.time()
                 _result["received"] += 1
+                _source_scope = getattr(scope_spans, "scope", None)
+                _classification, _operation = None, None
+                try:
+                    if _application_version == "unsupported":
+                        raise ValueError("Unsupported application format.")
+                    if _application_version == "1":
+                        _classification, _operation = intake_context(span, resource_spans.resource, resource_attrs,
+                            {"name": getattr(_source_scope, "name", ""), "version": getattr(_source_scope, "version", ""),
+                             "scope_schema": getattr(scope_spans, "schema_url", ""),
+                             "resource_schema": getattr(resource_spans, "schema_url", "")})
+                        if _classification.state != "supported":
+                            raise ValueError("Unsupported source compatibility.")
+                except (ValueError, TypeError, UnicodeError):
+                    _result["rejected"] += 1
+                    continue
                 # The live tiles count a span once per (trace_id, span_id): a
                 # retried export (and every 503 asks for one) used to add its
                 # cost and tokens a second time. A span with no ids or no name
                 # is refused by the store below, so it lights no tile either.
-                _span_key = str(_hex(span.span_id) or "")
+                _span_key = _operation["span_id"] if _operation else str(_hex(span.span_id) or "")
                 _trace_key = str(_hex(span.trace_id) or "")
                 _seen_id = "span:%s:%s" % (_trace_key, _span_key)
                 _live = bool(_span_key and _trace_key and span.name) and not _otlp_seen(
@@ -5129,6 +5152,24 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
                     _seen_keys[_span_key] = _seen_id
                 duration_ns = span.end_time_unix_nano - span.start_time_unix_nano
                 duration_ms = duration_ns / 1_000_000
+
+                if _operation is not None:
+                    # The old heuristic path is retained for native exporters.
+                    # Custom tiles use only the same validated model evidence
+                    # as the persisted Costs view, including explicit zeros.
+                    if _live and _operation["eligible"]:
+                        _pending_tiles.append((_span_key, "runs", {"timestamp":ts,
+                            "duration_ms":duration_ms, "model":None, "channel":""}))
+                        _money = _operation["reported_usd"]
+                        if _money["state"] == "known":
+                            _pending_tiles.append((_span_key, "cost", {"timestamp":ts,
+                                "usd":float(_money["value"]), "model":"", "channel":""}))
+                        _usage = _operation["usage"]
+                        if all(_usage[key]["state"] == "known" for key in ("input", "output", "derived_total")):
+                            _pending_tiles.append((_span_key, "tokens", {"timestamp":ts,
+                                "input":int(_usage["input"]["value"]), "output":int(_usage["output"]["value"]),
+                                "total":int(_usage["derived_total"]["value"]), "model":"", "channel":""}))
+                    _live = False
 
                 span_name = span.name.lower()
                 # Count a "run" for OpenClaw-shaped span names AND for GenAI LLM
@@ -5218,7 +5259,9 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
                         # The row is written with the rest of the export in
                         # ONE ingest_spans_batch call after this loop (keyword
                         # args only: the daemon proxy forwards **kwargs).
-                        _row = _otel_to_row(span, resource_attrs)
+                        _row = _otel_to_row(span, resource_attrs, classification=_classification)
+                        if _operation is not None:
+                            _row = project_span(_row, _operation)
                         if not _otlp_span_row_storable(_row):
                             _result["rejected"] += 1
                             _refused_keys.add(_span_key)
@@ -5230,7 +5273,7 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
                         # need a span-derived sessions row.
                         _sid = _row.get("session_id")
                         _atype = _row.get("agent_type") or ""
-                        _wprof = _otel_profile_for_resource(resource_attrs)
+                        _wprof = _classification.profile if _classification is not None else _otel_profile_for_resource(resource_attrs)
                         _wsuf = (_wprof.wait_span_suffix if _wprof is not None else "") or ""
                         if _wprof is not None and _row.get("tool_name"):
                             _wait_tool_by_span[str(_hex(span.span_id))] = _row.get("tool_name")
@@ -5313,6 +5356,9 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
             # its column's range) is refused on its own instead of failing the
             # whole export, which a retry would fail again, forever.
             _written = _store.ingest_spans_batch(spans=_span_rows, with_outcome=True)
+            if any(_operation_key in row for row in _span_rows) and (
+                    not isinstance(_written, dict) or _written.get("custom_operation_contract") != "custom-operation/1"):
+                _written = None
         except Exception as e:
             _oi.mark_unstored(_result, _oi.FAILURE_STORE_WRITE_FAILED)
             try:
@@ -7689,6 +7735,7 @@ DASHBOARD_HTML = r"""
 <script src="{{ url_for('static', filename='js/application-archive-protocol.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/application-archive-reader.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/application-history.js', v=asset_version|default(version, true)) }}"></script>
+<script src="{{ url_for('static', filename='js/application-costs.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/app.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/guard-checks.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/activity-live.js', v=asset_version|default(version, true)) }}"></script>

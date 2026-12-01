@@ -33,7 +33,9 @@ def run(endpoint, service, text):
         "status": {"code": 1},
     }]
     body = {"resourceSpans": [{
-        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+        "resource": {"attributes": [
+            {"key": "service.name", "value": {"stringValue": service}},
+            {"key": "clawmetry.application.version", "value": {"stringValue": "1"}}]},
         "scopeSpans": [{"scope": {"name": "custom-app-http"}, "spans": spans}],
     }]}
     headers = {"Content-Type": "application/json"}

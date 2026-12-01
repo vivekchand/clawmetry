@@ -298,6 +298,7 @@ def _coerce_args(shape: str, raw: dict) -> dict:
             "until_ms": raw.get("until_ms"), "view": raw.get("view") or "traces",
             "trace_id": raw.get("trace_id"), "span_id": raw.get("span_id"),
             "conversation_id": raw.get("conversation_id"), "cursor": raw.get("cursor"),
+            "model": raw.get("model"), "provider": raw.get("provider"),
             "limit": _safe_int(raw.get("limit"), default=50, lo=1, hi=100),
         }
     if shape == "traces":

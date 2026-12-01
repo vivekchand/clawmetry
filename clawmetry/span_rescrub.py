@@ -49,6 +49,7 @@ _SELECT_COLS = (
     "duration_ns", "model", "tool_name", "cost_usd", "token_count",
     "tokens_input", "tokens_output", "input", "output", "attributes",
     "events", "links",
+    "conversation_id", "conversation_source", "custom_operation", "content_hash",
 )
 _BLOB_COLS = ("input", "output", "attributes", "events", "links")
 MAX_BATCH = 1000
@@ -82,9 +83,12 @@ def rescrub_batch(store, *, apply: bool = False, after: str = "",
         [str(after or ""), limit],
     )
     updates: list = []
+    operation_updates = []
     affected = set()
     for row in rows:
         span = dict(zip(_SELECT_COLS, row))
+        raw_operation = span.pop("custom_operation", None)
+        content_hash = span.pop("content_hash", None)
         for col in _BLOB_COLS:
             span[col] = _ls._from_blob(span[col])
         out["scanned"] += 1
@@ -92,26 +96,44 @@ def rescrub_batch(store, *, apply: bool = False, after: str = "",
         try:
             before = _ls._span_row(span)
             scrubbed = _r.redact_span(span)
+            operation_changed = False
+            safe_operation = None
+            if raw_operation:
+                from clawmetry.application_accounting import scrub_operation, project_span, canonical_bytes
+                safe_operation = scrub_operation(json.loads(raw_operation), span)
+                operation_changed = canonical_bytes(safe_operation) != bytes(raw_operation)
+                scrubbed = project_span(scrubbed, safe_operation)
             after_row = _ls._span_row(scrubbed)
         except Exception:
             log.warning("rescrub: span %s could not be scrubbed; left as stored",
                         str(span.get("span_id"))[:64], exc_info=True)
             continue
-        if all(before[i] == after_row[i] for _, i in _CONTENT_COLUMNS):
+        if all(before[i] == after_row[i] for _, i in _CONTENT_COLUMNS) and not operation_changed:
             continue
         out["changed"] += 1
         attrs = scrubbed.get("attributes")
         if isinstance(attrs, dict) and _r.REDACTION_MARKER_KEY in attrs:
             out["withheld"] += 1
         affected.add((span["agent_type"], span["trace_id"]))
-        updates.append([after_row[i] for _, i in _CONTENT_COLUMNS] + [before[0]])
+        updates.append([after_row[i] for _, i in _CONTENT_COLUMNS] + [before[0], content_hash])
+        if safe_operation is not None:
+            operation_updates.append([after_row[7], after_row[17], after_row[31], after_row[32], before[0], content_hash])
     out["done"] = len(rows) < limit
     if apply and updates:
         sql = ("UPDATE spans SET " + ", ".join(c + " = ?" for c, _ in _CONTENT_COLUMNS)  # nosec B608 - _CONTENT_COLUMNS is a module constant column list; values bound
-               + " WHERE span_id = ?")
+               + " WHERE span_id = ? AND content_hash IS NOT DISTINCT FROM ?")
         with store._write_lock:
             with _ls._txn(store._conn):
                 store._conn.executemany(sql, updates)
+                if operation_updates:
+                    store._conn.executemany("""UPDATE spans SET service_name=?, model=?,
+                        custom_operation=?, custom_operation_bytes=?
+                        WHERE span_id=? AND content_hash IS NOT DISTINCT FROM ?""", operation_updates)
+                    for app_id in {pair[0] for pair in affected}:
+                        latest = store._conn.execute("SELECT custom_operation FROM spans WHERE agent_type=? AND custom_operation_bytes IS NOT NULL ORDER BY created_at DESC LIMIT 1", [app_id]).fetchone()
+                        if latest:
+                            operation = json.loads(latest[0])
+                            store._conn.execute("UPDATE application_costs_apps SET service_name=?, namespace=?, revision=revision+1 WHERE app_id=?", [operation["service_name"], operation["namespace"], app_id])
                 store._refresh_history_traces_locked(affected)
         from clawmetry.application_history import invalidate_history
         invalidate_history(store)

@@ -27,6 +27,7 @@ In the application's environment:
 
 ```sh
 export OTEL_SERVICE_NAME=support-assistant
+export OTEL_RESOURCE_ATTRIBUTES=clawmetry.application.version=1
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8900
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 export OTEL_METRICS_EXPORTER=none
@@ -159,7 +160,7 @@ needs only the ClawMetry package:
 ```python
 import clawmetry.trace as ct
 
-ct.init(app="my-assistant", endpoint="http://127.0.0.1:8900/v1/traces")
+ct.init(app="my-assistant", endpoint="http://127.0.0.1:8900/v1/traces", application_version="1")
 
 @ct.trace
 async def handle_request():
@@ -186,7 +187,7 @@ its batch is exported can lose pending telemetry.
 
 Each observed service appears in the **Your applications** dropdown group.
 Select it to open a focused workspace: **Tracing** for its requests and
-**Agent Inventory** for the connected sources. Native-runtime navigation returns
+**Costs** for validated model usage, plus **Agent Inventory** for connected sources. Native-runtime navigation returns
 when you switch back. Model calls, tools, tokens and cost appear inside a trace
 when the application reports them. Missing usage is shown as not reported.
 
@@ -205,8 +206,8 @@ transcript. Hosted Tracing shows a bounded recent sync window and labels it.
 | `gen_ai.conversation.id` | Grouping into a conversation/session |
 | `gen_ai.request.model`, `gen_ai.provider.name` | Model and provider attribution |
 | `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` | Reported token usage |
-| Token usage and a recognized priced model | Estimated model cost where pricing is known |
-| `gen_ai.usage.cost_usd` | Application-supplied cost, taking precedence over an estimate |
+| Resource `clawmetry.application.version` set to string `1` | Validated model accounting with exact application identities |
+| `gen_ai.usage.cost_usd` | Application-reported USD, with no price estimate in Costs |
 | `gen_ai.tool.name` | Tool identity |
 
 A predictive model does not need a chat operation or token count. Wrap inference
@@ -215,6 +216,41 @@ free. Sampling and omitted spans limit what you can infer about total usage.
 This integration does not provide model-quality evaluation, a general metric
 warehouse or a generic log explorer. Trace access does not imply support for
 all project/environment filters in every screen.
+
+## Inspect model usage and reported cost
+
+Use resource `clawmetry.application.version=1` to opt new instrumentation into
+validated Costs. With a standard SDK, set `OTEL_RESOURCE_ATTRIBUTES` as above
+or add the string attribute to its Resource. The lightweight helper accepts
+`application_version="1"`. Existing helper defaults and unversioned emitters
+keep their existing identity and session behavior. Opting in creates a separate
+application group; earlier traces remain in their earlier group. The versioned
+format covers traces. It does not migrate generic log identities.
+
+In **Costs**, choose a period to see model/provider usage, daily totals in UTC,
+and individual model calls. Model, provider and conversation filters apply to
+the same frozen totals and call pages. **Open request** loads the current trace,
+which can include changes made after that accounting snapshot.
+
+Mark a model operation with `gen_ai.operation.name` equal to `chat`,
+`generate_content`, `text_completion` or `embeddings`. OpenInference `LLM` spans
+are also supported. Root spans, tool calls and predictive classifier spans stay
+in Tracing; they do not become extra model calls just because they name a model.
+Report real input/output tokens and optional cache usage. Cache and reasoning
+tokens are subsets, not extra tokens to add to the total. Costs shows requested
+and reported response models and uses the reported response model for grouping
+when supplied. That is source evidence, not proof of provider routing.
+
+Costs sums only explicit, valid `gen_ai.usage.cost_usd` or supported USD aliases.
+It does not estimate prices or claim to reproduce an invoice. Missing, invalid,
+conflicting and explicit zero measurements stay distinct. Sampling and omitted
+calls limit coverage. The first view reads at most 10,000 candidate operations
+and 8 MiB of accounting metadata; narrow the period when results are partial.
+Older traces have no validated accounting and cannot establish zero usage.
+
+Hosted Costs requires the collector to be connected, for every date range.
+Arguments and results are encrypted. Saved trace archives do not substitute for
+accounting data, and Costs is unavailable in the saved-only workspace.
 
 ## Deployment and content
 

@@ -1876,6 +1876,7 @@ function switchTab(name) {
   if (name !== 'overview' && typeof customDashboardLeave === 'function') customDashboardLeave();
   if (name !== 'node-activity' && typeof nodeActivityStop === 'function') nodeActivityStop();
   _cmCurrentTab = name;
+  if (name !== 'usage' && window.cmApplicationCosts) window.cmApplicationCosts.cancel();
   if (window.cmActivityVisibilityChanged) window.cmActivityVisibilityChanged();
   if (window.cmErrorGroupsVisibilityChanged) window.cmErrorGroupsVisibilityChanged();
   document.body.classList.toggle('cm-assistant-active', name === 'assistant');
@@ -12834,7 +12835,7 @@ var _CM_RT_ALL_TABS = ['node-activity','flow','brain','models','tracing','turn-a
 // model/tool/usage metadata stays in those traces; native-runtime screens
 // require a separately verified integration and are not implied by OTLP.
 var _CM_OTLP_CAPS = ['TRACES'];
-var _CM_APP_TABS = {tracing:1, inventory:1};
+var _CM_APP_TABS = {tracing:1, usage:1, inventory:1};
 function _cmCapsForRuntime(rt) {
   if (_cmIsOtlpRuntime(rt)) return _CM_OTLP_CAPS;
   return _CM_RT_CAPS[rt];
@@ -12892,6 +12893,12 @@ function _cmApplyRuntimeTabVisibility() {
     if (_cmCurrentTab === 'tracing' && historyControls && historyControls.hidden && window.cmApplicationHistory) {
       Promise.resolve().then(function() {
         if (_cmCurrentTab === 'tracing' && historyControls.hidden && _cmIsOtlpRuntime(_cmRuntimeFilter())) loadTracing();
+      });
+    }
+    var appCosts = document.getElementById('application-costs');
+    if (_cmCurrentTab === 'usage' && appCosts && appCosts.hidden && window.cmApplicationCosts) {
+      Promise.resolve().then(function() {
+        if (_cmCurrentTab === 'usage' && appCosts.hidden && _cmIsOtlpRuntime(_cmRuntimeFilter())) loadUsage();
       });
     }
     return;
@@ -19072,6 +19079,11 @@ function _cmUpdateUsageFleetNote() {
 }
 
 async function loadUsage() {
+  var appCosts = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(_cmRuntimeFilter());
+  document.getElementById('application-costs').hidden = !appCosts;
+  document.getElementById('native-usage').hidden = appCosts;
+  if (appCosts && window.cmApplicationCosts) return window.cmApplicationCosts.load();
+  if (window.cmApplicationCosts) window.cmApplicationCosts.cancel();
   // Efficiency grade + savings ideas card (design spec §1b). Fired BEFORE the
   // main try block: it has its own error handling and must paint its honest
   // state even when an unrelated usage loader throws below (on nodes where

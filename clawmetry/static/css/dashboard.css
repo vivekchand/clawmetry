@@ -4511,3 +4511,19 @@ html.cm-app-workspace #cm-waiting-strip-bar { display: none !important; }
   .app-history-stats {justify-content:space-between;text-align:left;gap:12px;}
   .app-history-stats>span {min-width:0;max-width:34%;overflow-wrap:anywhere;}
 }
+/* Custom application accounting uses the existing theme and type scale. */
+.app-costs-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin:12px 0 24px}
+.app-costs-heading h2{margin:0 0 8px;font-size:26px;letter-spacing:-.5px}
+.app-costs-heading p,.app-costs-note,#app-costs-coverage{color:var(--text-secondary);font-size:13px;line-height:1.6;max-width:90ch}
+.app-costs-coverage{font-size:13px;margin:16px 0;color:var(--text-secondary)}
+#app-costs-status{padding:10px 12px;border-left:3px solid var(--text-warning);background:var(--bg-warning);color:var(--text-warning);font-size:13px;line-height:1.5}
+.app-costs-filters{margin:18px 0}.app-costs-filters>div{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin-top:12px}
+.app-costs-filters label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--text-secondary)}
+.app-costs-filters input{background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border-primary);border-radius:6px;padding:8px;max-width:100%}
+.app-costs-summary{display:flex;flex-wrap:wrap;gap:40px;padding:24px 0;border-top:1px solid var(--border-primary);border-bottom:1px solid var(--border-primary)}
+.app-costs-summary>div{display:flex;flex-direction:column;gap:8px}.app-costs-summary strong{font-size:32px;font-variant-numeric:tabular-nums;letter-spacing:-1px}
+.app-costs-summary span{font-size:12px;color:var(--text-secondary)}
+.app-costs-table{overflow-x:auto;border:1px solid var(--border-primary);border-radius:8px;margin-bottom:24px}
+.app-costs-table td,.app-costs-table th{font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-width:100px}
+#application-costs h3{margin:28px 0 12px;font-size:17px}
+@media(max-width:600px){.app-costs-summary{gap:24px}.app-costs-summary strong{font-size:25px}.app-costs-heading h2{font-size:22px}}
