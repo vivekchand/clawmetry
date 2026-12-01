@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from clawmetry.endpoints import ingest_url as _resolve_ingest_url
+from clawmetry.url_guard import is_http_url
 
 log = logging.getLogger("clawmetry.insights")
 
@@ -643,13 +644,27 @@ def _synthesize_via_relay(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {cm_token}",
     }
+    # RELAY_SYNTHESIZE_URL is built from INGEST_URL, which clawmetry.endpoints
+    # resolves from CLAWMETRY_ENDPOINT > CLAWMETRY_INGEST_URL > config
+    # "endpoint" -- so the scheme is configuration, not a literal. `urlopen`
+    # serves a `file://` URL even when the Request carries a `data=` body, so
+    # a mistyped or hostile endpoint would read a local file while this
+    # function's Authorization header carried the user's `cm_` bearer, and the
+    # file would then be parsed as the synthesis response. ValueError is in
+    # the caller's caught set, so a refusal takes the documented fallback
+    # path: the "<n> rows" stub narrative, exactly as a 404 or network error
+    # already does.
+    if not is_http_url(RELAY_SYNTHESIZE_URL):
+        raise ValueError("insights relay endpoint is not an http(s) URL")
     req = urllib.request.Request(
         RELAY_SYNTHESIZE_URL,
         data=json.dumps(body).encode("utf-8"),
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=SYNTHESIS_TIMEOUT_SECS) as resp:
+    with urllib.request.urlopen(  # nosec B310 - is_http_url
+        req, timeout=SYNTHESIS_TIMEOUT_SECS
+    ) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     raw_text = data.get("text")
     text = raw_text.strip() if isinstance(raw_text, str) else ""
