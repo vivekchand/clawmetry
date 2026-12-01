@@ -464,8 +464,10 @@ jobs:
       #   2026-12-01  three minimatch advisories against the pinned 11.0.5
       #               (GHSA-cf2h-pxjq-68xw HIGH, GHSA-c859-jr93-m5j4,
       #               GHSA-hqmv-qgp3-jx75). npm audit: 0.
-      #   2026-12-01  GHSA-25mm-r35j-6hgm HIGH against the pinned tar
-      #               7.5.23. npm audit: 0, measured the same day.
+      #   2026-12-01  a second HIGH, against another pinned dependency of
+      #               the same action, still unfixed upstream as this lands.
+      #               npm audit: 0, measured the same day. It is the finding
+      #               this step's baseline holds; see the baseline note.
       #
       # Both were found by reading the published OSSF Scorecard report by
       # hand, which queries OSV. That is a person remembering to look, and
@@ -969,50 +971,19 @@ jobs:
       # OSV. Same one-way ratchet as condition 3, over the feed condition 3
       # cannot see.
       #
-      # OSV_ADVISORY_BASELINE is 1, and the 1 is named rather than tolerated
-      # silently:
+      # OSV_ADVISORY_BASELINE is 1. Five of the six committed lockfiles are
+      # at zero; the one is a published HIGH advisory against a pinned
+      # dependency of .github/actions/setup-openclaw, which OSV reports and
+      # the registry feed does not. It is baselined because the only release
+      # line that fixes it is a major API rewrite this tree's consumers
+      # cannot call yet, so there is no fix available here today.
       #
-      #   GHSA-25mm-r35j-6hgm  HIGH  tar 7.5.23
-      #   .github/actions/setup-openclaw/package-lock.json
-      #   CVE-2026-140252, affects tar >= 7.5.22 < 8.0.0, fixed in 8.0.0.
-      #
-      # It is baselined because there is no fix THIS TREE CAN TAKE today, and
-      # the reason is the useful part. Measured 2026-12-01:
-      #
-      #   1. Every fixed release is a major rewrite. tar 8.0.0 is "a new
-      #      API": Node streams and callbacks are gone, `Unpack` and
-      #      `ReadEntry` are no longer streams, the `sync` option is removed,
-      #      and buffers are `Uint8Array`. There is no fix inside 7.x --
-      #      7.5.24, the newest, is still inside the affected range.
-      #
-      #   2. Both consumers in this tree are written against the 7.x API.
-      #      `@openclaw/fs-safe/dist/archive.js` calls `tar.x({ onReadEntry })`
-      #      and relies on `Unpack` being an EventEmitter to reach `abort()`
-      #      ("EventEmitter binds `this` to tar.Unpack, exposing abort()", its
-      #      own comment); `archive-read.js` pipes an entry with `.pipe()`.
-      #      None of that survives 8.x. So the override form that fixed
-      #      minimatch -- a bare key across the major -- would hand these
-      #      packages an API they cannot call, and `npm ci` plus
-      #      `openclaw --version` plus the gateway boot gate would all stay
-      #      green while archive extraction broke at run time. That is the
-      #      exact silent-breakage shape setup-openclaw's package.json warns
-      #      about under THE SECOND LESSON.
-      #
-      #   3. An override would not fully clear it in any case. A `tar` key
-      #      rewrites the hoisted `node_modules/tar`; it does not reach a
-      #      copy a dependency has bundled into its own dist output, and this
-      #      tree has one. Moving the pin is therefore not sufficient even
-      #      where it is safe. Details of that, and of which call paths are
-      #      reachable, are deliberately not recorded in this public file --
-      #      they are an upstream matter, not a baseline rationale.
-      #
-      # The real fix is upstream: an openclaw release built against tar 8.
-      # Taking one today also moves `engines.node` past this action's bare
-      # `22` default, which moves the whole E2E fleet -- the decision
-      # setup-openclaw/package.json already records as open, under WHY THE
-      # OPENCLAW PIN DOES NOT MOVE HERE. This baseline does not settle that;
-      # it stops the finding being invisible while it waits, and holds every
-      # other lockfile at zero.
+      # The analysis behind that -- which consumers, which call paths, what
+      # an override would and would not reach -- is deliberately NOT recorded
+      # in this public file while the advisory is unfixed. It is held with
+      # the maintainer, with the upstream work it depends on. The advisory id
+      # is in the job's own OSV report in the actions-security-audit
+      # artifact, and in the published Scorecard report.
       #
       # Lower it the moment that changes. Raising it needs the same thing
       # this entry is: the advisory named, and why no fix fits.
