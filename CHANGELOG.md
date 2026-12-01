@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Added: connect custom AI applications with OpenTelemetry (#6777)
+
+- Python, Java and HTTP starters connect chatbots, predictive assistants and custom agents to the existing receiver and trace store. No named agent runtime is required.
+- Each observed service appears under Your applications, with a focused Tracing and Agent Inventory workspace. Model, tool, token and cost metadata appears when reported. Runtime-specific files and process controls need separately supported integration.
+- The lightweight Python helper now keeps concurrent request contexts independent, awaits async work, reports failures and supports a bounded best-effort flush.
+- Verified actual Python, Java and HTTP classifier exports through receiver, DuckDB and trace API, plus a real chatbot request in the browser. SDK, scope, capability, source-contract and usage regressions passed, with all feature CI green.
+
 ### Fixed: a HOME-installed clawmetry-pro now loads outside the daemon
 
 - When the interpreter site-packages is not writable (a root `install.sh`, a system-wide `/opt` install, a distro-managed Python), the provisioner puts the Pro wheel in a HOME-owned fallback directory instead. The sync daemon called `ensure_pro_on_path()` itself and loaded Pro fine. The dashboard, the enforcement proxy and the CLI never did, so on those machines Pro silently never loaded: `plugin_count` 0, every Pro route 404, the Physical AI tab absent, and nothing in the log, because a plugin that cannot be imported is indistinguishable from one that was never installed. `ensure_pro_on_path`'s own docstring already said to call it at dashboard startup; only the daemon half had been wired up.
