@@ -17476,7 +17476,9 @@ def _merge_otlp_apps_into_summary(out: dict, store) -> None:
         return
     exclude = set(_RUNTIME_PREFIXES) | {"openclaw", "nemoclaw"}
     rows = store.query_otlp_app_rollup(
-        exclude_agent_types=exclude, limit=_OTLP_APP_CAP + 1,
+        # The dashboard calls this through the daemon JSON proxy. A set is
+        # valid for the local SQL helper but cannot cross that transport.
+        exclude_agent_types=sorted(exclude), limit=_OTLP_APP_CAP + 1,
     )
     if not rows:
         return

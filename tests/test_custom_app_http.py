@@ -177,16 +177,18 @@ function item(tab,display='') { let attributes={'data-tab':tab};return {style:{d
  setAttribute:(key,value)=>{attributes[key]=value},removeAttribute:key=>{delete attributes[key]}}; }
 let nodes=['tracing','inventory','overview','setup','memory','guard','future-native-tab'].map(name=>item(name));
 let gated=item('plan-feature','none');nodes.push(gated);
-const document={getElementById:()=>null,querySelectorAll:query=>query.includes('[data-tab]')?nodes:nodes.filter(node=>query.includes('data-tab="'+node.getAttribute('data-tab')+'"'))};
+let workspace=false;
+const document={documentElement:{classList:{toggle:(name,on)=>{workspace=on}}},getElementById:()=>null,querySelectorAll:query=>query.includes('[data-tab]')?nodes:nodes.filter(node=>query.includes('data-tab="'+node.getAttribute('data-tab')+'"'))};
 var _CM_RT_CAPS =BLOCK
 _cmApplyRuntimeTabVisibility();
 const custom=nodes.filter(n=>n.style.display!=='none').map(n=>n.getAttribute('data-tab'));
-const firstTab=_cmCurrentTab;
+const firstTab=_cmCurrentTab,customWorkspace=workspace;
 selected='openclaw';_cmApplyRuntimeTabVisibility();
-console.log(JSON.stringify({custom,firstTab,restored:nodes.find(n=>n.getAttribute('data-tab')==='setup').style.display,gated:gated.style.display}));
+console.log(JSON.stringify({custom,firstTab,customWorkspace,workspace,restored:nodes.find(n=>n.getAttribute('data-tab')==='setup').style.display,gated:gated.style.display}));
 '''.replace('BLOCK',block)
     result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
     state=json.loads(result.stdout)
+    assert state['customWorkspace'] is True and state['workspace'] is False
     assert state['custom']==['tracing','inventory']
     assert state['firstTab']=='tracing'
     assert state['restored']=='' and state['gated']=='none'
@@ -319,3 +321,12 @@ console.log(el.innerHTML);
     result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
     assert '>46</span>' in result.stdout
     assert '0.0K' not in result.stdout
+
+
+
+def test_custom_app_workspace_hides_late_native_alerts_without_mutating_them():
+    import re
+    source=(Path(__file__).parents[1] / 'clawmetry/static/css/dashboard.css').read_text()
+    for element in ('alert-banner','connector-down-banner','anomaly-engine-banner','alerts-bell-btn'):
+        pattern=r'html\.cm-app-workspace\s+#'+element+r'(?=[\s,{])[^}]*display:\s*none\s*!important'
+        assert re.search(pattern,source,re.S),element

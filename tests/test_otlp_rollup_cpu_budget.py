@@ -77,3 +77,36 @@ def test_otlp_rollup_lives_in_cached_rollup_builder():
                     break
     assert enclosing == "_merge_otlp_apps_into_summary", (
         f"expected the call inside _merge_otlp_apps_into_summary, got {enclosing}")
+
+
+def test_custom_app_discovery_crosses_daemon_json_transport(monkeypatch):
+    """The normal installed dashboard uses a proxy, not the daemon's store.
+
+    Exercise that boundary: non-JSON arguments are swallowed by _ProxyStore
+    as an empty result, which used to erase the app's OTLP identity.
+    """
+    import json
+    from clawmetry import local_store, sync
+    import routes.local_query as local_query
+
+    calls = []
+
+    def transport(method, **kwargs):
+        wire = json.loads(json.dumps(kwargs))
+        calls.append((method, wire))
+        assert method == "query_otlp_app_rollup"
+        assert "openclaw" in wire["exclude_agent_types"]
+        return [{"agent_type": "custom_chatbot", "service_name": "Customer chatbot",
+                 "sessions": 1, "traces": 1, "spans": 2, "tokens": 46,
+                 "token_fields": 1, "cost_fields": 1, "cost_usd": 0.01}]
+
+    monkeypatch.setattr(local_query, "local_store_via_daemon", transport)
+    summary = {"custom_chatbot": {"sessions": 1, "tokens": 46}}
+    sync._merge_otlp_apps_into_summary(summary, local_store._ProxyStore())
+    app = summary["custom_chatbot"]
+    assert app.get("otlp") is True
+    assert app["display_name"] == "Customer chatbot (OTel)"
+    assert app["traces"] == 1
+    assert app["tokens_recorded"] is True
+    assert app["cost_recorded"] is True
+    assert len(calls) == 1
