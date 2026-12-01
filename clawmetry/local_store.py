@@ -1624,9 +1624,25 @@ _DDL = [
     # live span on a real store). ALTER (not a new CREATE) so existing stores
     # pick it up; NULL on legacy rows means "unknown", written once, then set.
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS content_hash VARCHAR",
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS conversation_id VARCHAR",
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS conversation_source VARCHAR",
+    """CREATE TABLE IF NOT EXISTS application_history_traces (
+        agent_type VARCHAR NOT NULL, trace_id VARCHAR NOT NULL,
+        title VARCHAR, start_ts DOUBLE, end_ts DOUBLE, span_count BIGINT,
+        cost_usd DOUBLE, tokens_input HUGEINT, tokens_output HUGEINT, token_count HUGEINT,
+        error_count BIGINT, conversation_id VARCHAR, conversation_conflict BOOLEAN,
+        cost_recorded_spans BIGINT, tokens_recorded_spans BIGINT, model VARCHAR,
+        model_count BIGINT, revision_ns BIGINT,
+        PRIMARY KEY (agent_type, trace_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS application_history_state (
+        key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL
+    )""",
+
     # #5500 — point lookups only (trace, parent, session); the range
     # indexes on ts / start_ts / agent_type are zone-map work, see events.
     "CREATE INDEX IF NOT EXISTS idx_spans_trace_id    ON spans(trace_id, span_id)",
+    "CREATE INDEX IF NOT EXISTS idx_spans_history_trace ON spans(trace_id)",
     "CREATE INDEX IF NOT EXISTS idx_spans_parent      ON spans(parent_span_id)",
     "CREATE INDEX IF NOT EXISTS idx_spans_session     ON spans(session_id, start_ts)",
     "DROP INDEX IF EXISTS idx_spans_trace_start",
@@ -4502,11 +4518,18 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
         # so a tick that observed the same phase writes nothing (bounded by a
         # freshness floor so observed_at never goes stale for long).
         self._phase_hashes: dict[str, tuple[str, int]] | None = None
+        self._history_maintenance_at = 0.0
+        self._history_maintenance_done = False
         self._last_oom_reopen_ts: float | None = None
         self._conn = _open_connection(read_only=read_only)
         if not read_only:
             try:
                 self._migrate()
+                try:
+                    self.initialize_application_history()
+                    self._history_maintenance_done = self.backfill_span_conversations(limit=500) == 0
+                except Exception:
+                    log.exception("local store: history preparation failed (will retry on maintenance)")
                 # #2988 — one-time bounded backfill of the materialized
                 # rollup tables on upgrade (no-op once they hold rows).
                 try:
@@ -11215,7 +11238,10 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             # for a scan (FLYWHEEL 1e), and hashes stored before redaction
             # existed still match, so an upgrade does not rewrite the table.
             # created_at is not content.
-            rows[str(params[0])] = (params, span, _content_hash(params[:-1]))
+            # Keep the legacy hash for rows with no new conversation evidence.
+            # Native replay must not rewrite millions of unchanged spans.
+            hash_fields = params[:-1] if params[29] is not None else params[:29]
+            rows[str(params[0])] = (params, span, _content_hash(hash_fields))
 
         def _out(n: int) -> Any:
             if not with_outcome:
@@ -11243,7 +11269,13 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
         for params, span, h in pending:
             if redact is not None:
                 try:
-                    params = _span_row(redact(span))
+                    redacted_span = redact(span)
+                    if params[29] is not None:
+                        # Identifiers follow session_id's structural policy;
+                        # scrubbed display attributes must not collapse IDs.
+                        redacted_span["conversation_id"] = params[29]
+                        redacted_span["conversation_source"] = params[30]
+                    params = _span_row(redacted_span)
                 except ValueError:
                     # Redaction left the span unstorable. Never fall back to
                     # the unredacted row: refuse it instead.
@@ -11290,9 +11322,13 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
         ``_write_lock``). Raises with the transaction rolled back."""
         with _txn(self._conn):
             ids = [p[0] for p in to_write]
+            affected = {(p[3], p[1]) for p in to_write}
             for off in range(0, len(ids), 500):
                 chunk = ids[off:off + 500]
                 ph = ",".join("?" * len(chunk))
+                affected.update(self._conn.execute(
+                    f"SELECT DISTINCT agent_type, trace_id FROM spans WHERE span_id IN ({ph})", chunk
+                ).fetchall())  # nosec B608 - placeholder count only
                 self._conn.execute(
                     f"DELETE FROM spans WHERE span_id IN ({ph})", chunk  # nosec B608 - the only interpolation is {ph}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
                 )
@@ -11305,7 +11341,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                     model, tool_name, cost_usd, token_count,
                     tokens_input, tokens_output,
                     input, output, attributes, events, links,
-                    ts, created_at, content_hash
+                    ts, conversation_id, conversation_source, created_at, content_hash
                 ) VALUES (?, ?, ?, ?, ?,
                           ?, ?, ?, ?, ?,
                           ?, ?, ?,
@@ -11313,8 +11349,29 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                           ?, ?, ?, ?,
                           ?, ?,
                           ?, ?, ?, ?, ?,
-                          ?, ?, ?)
+                          ?, ?, ?, ?, ?)
             """, to_write)
+            self._refresh_history_traces_locked(affected)
+
+    def _refresh_history_traces_locked(self, affected):
+        """Replace complete summaries for affected trace identities, in the write transaction."""
+        from clawmetry.application_history import TRACE_AGGREGATE
+        pairs = sorted(set(affected))
+        for off in range(0, len(pairs), 64):
+            chunk = pairs[off:off + 64]
+            values = ",".join("(?, ?)" for _ in chunk)
+            params = [part for pair in chunk for part in pair]
+            scope = " (agent_type, trace_id) IN (VALUES " + values + ")"
+            self._conn.execute("DELETE FROM application_history_traces WHERE" + scope, params)  # nosec B608 - placeholders only
+            trace_ids = sorted({pair[1] for pair in chunk})
+            trace_ph = ",".join("?" for _ in trace_ids)
+            # The OFFSET barrier keeps app/pair predicates outside the single-
+            # column ART lookup. DuckDB otherwise turns even one trace update
+            # into a full span scan. Small chunks stay below its index threshold.
+            aggregate = TRACE_AGGREGATE.replace("FROM spans", "FROM (SELECT * FROM spans WHERE trace_id IN (" + trace_ph + ") OFFSET 0) candidates")
+            self._conn.execute(
+                "INSERT INTO application_history_traces " + aggregate +
+                " WHERE" + scope + " GROUP BY agent_type, trace_id", [time.time_ns()] + trace_ids + params)  # nosec B608 - literal aggregate and placeholders only
 
     def _span_hashes_locked(self) -> dict[str, str] | None:
         """The span content-hash map (caller holds ``_write_lock``). ``None``
@@ -12029,6 +12086,81 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                     d[c] = None
             out.append(d)
         return out
+
+    def initialize_application_history(self):
+        """One writer-owned bootstrap, not a scan on every historical read."""
+        if self._read_only:
+            return
+        from clawmetry.application_history import TRACE_AGGREGATE
+        with self._write_lock:
+            done = self._conn.execute(
+                "SELECT value FROM application_history_state WHERE key='trace_index_complete'").fetchone()
+            if done and done[0] == "1":
+                return
+            with _txn(self._conn):
+                self._conn.execute("DELETE FROM application_history_traces")
+                self._conn.execute(
+                    "INSERT INTO application_history_traces " + TRACE_AGGREGATE +
+                    " GROUP BY agent_type, trace_id", [time.time_ns()])  # nosec B608 - constant SQL only
+                self._conn.execute("INSERT OR REPLACE INTO application_history_state VALUES ('trace_index_complete','1')")
+
+    def backfill_span_conversations(self, limit=100):
+        """One bounded writer maintenance batch; never invoked by a read handler.
+
+        Only IDs recoverable from existing redacted span attributes can be
+        normalized. Resource-only legacy evidence was not persisted and is
+        intentionally left ungrouped. Checkpoints survive daemon restarts.
+        """
+        if self._read_only:
+            return 0
+        from clawmetry.application_history import explicit_conversation
+        with self._write_lock:
+            state = dict(self._conn.execute(
+                "SELECT key, value FROM application_history_state").fetchall())
+            if state.get("conversation_backfill_complete") == "1":
+                return 0
+            rows = self._conn.execute(
+                "SELECT span_id, conversation_id, attributes FROM spans "
+                "WHERE span_id > ? ORDER BY span_id LIMIT ?",
+                [state.get("conversation_backfill_after", ""), max(1, min(500, int(limit)))],
+            ).fetchall()
+            updates = []
+            for sid, cid, attrs in rows:
+                if cid is not None:
+                    continue
+                raw = _ccr.maybe_decompress(attrs, max_bytes=65536)
+                try:
+                    decoded = json.loads(raw) if raw else {}
+                    value, source = explicit_conversation({"attributes": decoded})
+                    if value:
+                        updates.append([value, "legacy:" + source, sid])
+                except (ValueError, TypeError, UnicodeError):
+                    continue
+            with _txn(self._conn):
+                if updates:
+                    self._conn.executemany(
+                        "UPDATE spans SET conversation_id = ?, conversation_source = ? WHERE span_id = ?",
+                        updates)
+                    ids = [u[2] for u in updates]
+                    ph = ",".join("?" for _ in ids)
+                    affected = self._conn.execute(
+                        "SELECT DISTINCT agent_type, trace_id FROM spans WHERE span_id IN (" + ph + ")", ids
+                    ).fetchall()  # nosec B608 - placeholder count only
+                    self._refresh_history_traces_locked(affected)
+                if rows:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO application_history_state VALUES (?, ?)",
+                        ["conversation_backfill_after", rows[-1][0]])
+                else:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO application_history_state VALUES (?, ?)",
+                        ["conversation_backfill_complete", "1"])
+            return len(rows)
+
+    def query_application_history(self, **kwargs) -> dict:
+        """Bounded historical investigations on the daemon-owned store."""
+        from clawmetry.application_history import query_history
+        return query_history(self, **kwargs)
 
     def query_traces(
         self,
@@ -13047,8 +13179,12 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             self._flusher_stop.wait(FLUSH_INTERVAL_SECS)
             try:
                 self._flush_now()
+                if not self._history_maintenance_done and time.monotonic() - self._history_maintenance_at >= 5:
+                    self._history_maintenance_at = time.monotonic()
+                    self.initialize_application_history()
+                    self._history_maintenance_done = self.backfill_span_conversations(limit=500) == 0
             except Exception:
-                log.exception("local store: flush failed (will retry)")
+                log.exception("local store: flush/maintenance failed (will retry)")
 
     def _flush_now(self) -> int:
         """Drain the ring into DuckDB in one transaction. Returns rows written.
@@ -22072,8 +22208,14 @@ def _span_row(span: dict[str, Any]) -> list[Any]:
         _to_blob(span.get("events")),
         _to_blob(span.get("links")),
         start_ts_f,  # ts = canonical retention key, mirror of start_ts
+        *_span_conversation(span),
         int(time.time() * 1000),
     ]
+
+
+def _span_conversation(span):
+    from clawmetry.application_history import explicit_conversation
+    return explicit_conversation(span)
 
 
 def _row_to_event(row: tuple, cols: list[str]) -> dict[str, Any]:

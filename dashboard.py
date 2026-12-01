@@ -4791,6 +4791,10 @@ def _otel_to_row(span, resource_attrs):
     session_id = _pick("gen_ai.conversation.id",
                        "traceloop.association.properties.thread_id",
                        "session.id", "openclaw.session_id", "session_id")
+    # Preserve the explicit ID before compatibility prefixes / trace fallbacks.
+    from clawmetry.application_history import explicit_conversation
+    conversation_id, conversation_source = explicit_conversation(
+        {"attributes": attrs}, resource_attrs)
     agent_id = _pick("gen_ai.agent.id", "agent.id", "openclaw.agent_id", "agent_id") or "main"
     service_name = resource_attrs.get("service.name") or attrs.get("service.name")
     # Runtime identity. An explicit agent.type wins (OpenClaw / clawmetry-pro
@@ -4957,6 +4961,8 @@ def _otel_to_row(span, resource_attrs):
         "agent_id": agent_id,
         "node_id": node_id,
         "session_id": session_id,
+        "conversation_id": conversation_id,
+        "conversation_source": conversation_source,
         "service_name": service_name,
         "name": span.name,
         "kind": kind_name,
@@ -7678,6 +7684,8 @@ DASHBOARD_HTML = r"""
      window.cmMoney / cmProvBadge exist by the time a tab paints. -->
 <script src="{{ url_for('static', filename='js/provenance.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/trial-offer.js', v=asset_version|default(version, true)) }}"></script>
+<script src="{{ url_for('static', filename='js/history-protocol.js', v=asset_version|default(version, true)) }}"></script>
+<script src="{{ url_for('static', filename='js/application-history.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/app.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/guard-checks.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/activity-live.js', v=asset_version|default(version, true)) }}"></script>

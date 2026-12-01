@@ -284,6 +284,24 @@ QUERY_CONTRACT: dict = {
         "backing": "query_spans",
         "doc": "OTel span rows with full filters (trace/session/agent/time).",
     },
+    "application_history": {
+        "status": STATUS_LIVE,
+        "args": {
+            "agent_type": _arg(required=True),
+            "since_ms": _arg(required=True),
+            "until_ms": _arg(required=True),
+            "view": _arg(default="traces"),
+            "trace_id": _arg(),
+            "span_id": _arg(),
+            "conversation_id": _arg(),
+            "cursor": _arg(),
+            "limit": _arg(default=50, lo=1, hi=100),
+        },
+        "trust": TRUST_E2E,
+        "scope": SCOPE_TRACES,
+        "backing": "query_application_history",
+        "doc": "Versioned, immutable application history pages. Hosted arguments are sealed as well as results.",
+    },
     "traces": {
         "status": STATUS_LIVE,
         "args": {

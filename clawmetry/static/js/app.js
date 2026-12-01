@@ -12882,6 +12882,14 @@ function _cmApplyRuntimeTabVisibility() {
   }
   if (customApp) {
     if (!_CM_APP_TABS[_cmCurrentTab] && typeof switchTab === 'function') switchTab('tracing');
+    // Runtime discovery may finish after the initial trace list. Reload once
+    // when it reveals this custom workspace; avoid a second concurrent load.
+    var historyControls = document.getElementById('application-history-controls');
+    if (_cmCurrentTab === 'tracing' && historyControls && historyControls.hidden && window.cmApplicationHistory) {
+      Promise.resolve().then(function() {
+        if (_cmCurrentTab === 'tracing' && historyControls.hidden && _cmIsOtlpRuntime(_cmRuntimeFilter())) loadTracing();
+      });
+    }
     return;
   }
   // 'all' or an unknown/unmapped runtime => show everything (never silently drop).
@@ -16621,6 +16629,7 @@ function _taRenderTurn(t) {
 }
 
 async function loadTracing() {
+  if (window._traceDetailController) window._traceDetailController.abort();
   var requestRuntime = _cmRuntimeFilter();
   var requestGeneration = window._traceRequestGeneration = (window._traceRequestGeneration || 0) + 1;
   function staleTraceRequest() { return requestRuntime !== _cmRuntimeFilter() || requestGeneration !== window._traceRequestGeneration; }
@@ -16637,6 +16646,10 @@ async function loadTracing() {
     viewTrace(_pds);
     return;
   }
+  var customHistory = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(requestRuntime);
+  var historyControls = document.getElementById('application-history-controls');
+  if (historyControls) historyControls.hidden = !customHistory;
+  if (customHistory && window.cmApplicationHistory) return window.cmApplicationHistory.load();
   window._allTraces = [];
   tracingShowList();
   var el = document.getElementById('trace-list');
@@ -16770,6 +16783,8 @@ function tracingShowList() {
 }
 
 async function viewTrace(traceId) {
+  if (window._traceDetailController) window._traceDetailController.abort();
+  window._traceDetailController = new AbortController();
   var requestRuntime = _cmRuntimeFilter();
   var requestGeneration = window._traceRequestGeneration = (window._traceRequestGeneration || 0) + 1;
   function staleTraceDetail() { return requestRuntime !== _cmRuntimeFilter() || requestGeneration !== window._traceRequestGeneration; }
@@ -16789,10 +16804,14 @@ async function viewTrace(traceId) {
   if (oldMeta) oldMeta.innerHTML = '';
   window._traceActiveSpanId = null;
   window._traceSpanCache = {};
+  window._traceSpanPending = {};
   window._traceCollapsed = {};
   var data;
   try {
-    data = await fetch('/api/trace/' + encodeURIComponent(traceId) + '?runtime=' + encodeURIComponent(requestRuntime) + '&source=' + ((typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(requestRuntime)) ? 'application' : 'runtime')).then(function(r){ return r.json(); });
+    var traceUrl = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(requestRuntime) && window.cmApplicationHistory
+      ? window.cmApplicationHistory.detailUrl(traceId)
+      : '/api/trace/' + encodeURIComponent(traceId) + '?runtime=' + encodeURIComponent(requestRuntime) + '&source=runtime';
+    data = await fetch(traceUrl, {signal:window._traceDetailController.signal}).then(function(r){ return r.json(); });
   } catch (e) {
     if (staleTraceDetail()) return;
     if (tg) tg.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.could_not_load_trace", null, "Could not load trace.") + '</div>';
@@ -16840,6 +16859,13 @@ async function viewTrace(traceId) {
       + '</div>';
   }
 
+  if (meta && data.coverage && data.coverage.detail_is_current) {
+    var detailCoverage = document.createElement('p');
+    detailCoverage.style.cssText = 'font-size:12px;color:var(--text-muted);margin:10px 0 0;';
+    detailCoverage.textContent = (data.coverage.truncated ? 'Showing the first 2,000 operations. Totals cover the complete request. ' : '')
+      + 'Request details reflect the current retained data and may be newer than the list.';
+    meta.appendChild(detailCoverage);
+  }
   window._traceView = 'treegantt';
   tracingSwitchView('treegantt');
 }
@@ -17118,15 +17144,30 @@ function traceShowSpan(spanId) {
   // is instant.
   _traceSpanRenderActive(s);
   if (!window._traceSpanCache[spanId]) {
-    fetch('/api/local/spans/' + encodeURIComponent(spanId))
+    var spanPending = window._traceSpanPending || (window._traceSpanPending = {});
+    if (spanPending[spanId]) return;
+    spanPending[spanId] = true;
+    var spanUrl = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(_cmRuntimeFilter()) && window.cmApplicationHistory
+      ? window.cmApplicationHistory.detailUrl((window._traceData || {}).trace_id, spanId)
+      : '/api/local/spans/' + encodeURIComponent(spanId);
+    var spanData = window._traceData, spanRuntime = _cmRuntimeFilter();
+    var spanGeneration = window._traceRequestGeneration;
+    var spanNode = window.CLOUD_NODE_ID, spanAccount = window.CLOUD_TOKEN;
+    fetch(spanUrl, window._traceDetailController ? {signal:window._traceDetailController.signal} : undefined)
       .then(function(r) { return r.ok ? r.json() : null; })
       .then(function(data) {
+        if (spanData !== window._traceData || spanGeneration !== window._traceRequestGeneration
+            || spanRuntime !== _cmRuntimeFilter() || spanNode !== window.CLOUD_NODE_ID
+            || spanAccount !== window.CLOUD_TOKEN || _cmCurrentTab !== 'tracing') return;
         if (data && data.available && data.span) {
+          if (typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(spanRuntime)
+              && (data.span.agent_type !== spanRuntime || data.span.trace_id !== spanData.trace_id)) return;
           window._traceSpanCache[spanId] = data.span;
           if (window._traceActiveSpanId === spanId) _traceSpanRenderActive(s);
         }
       })
-      .catch(function() {});
+      .catch(function() {})
+      .finally(function() { delete spanPending[spanId]; });
   }
 }
 
@@ -17253,7 +17294,11 @@ function _traceExtractMessages(s, full) {
     })(s.span_id);
     if (out.length) return out;  // aggregated conversation wins for agent spans
   }
-  if (full) { walk(full.input, 'user'); walk(full.output, 'assistant'); }
+  var receivedSpans = window._traceData && window._traceData.source === 'spans';
+  if (full) { walk(full.input, receivedSpans ? 'input' : 'user'); walk(full.output, receivedSpans ? 'output' : 'assistant'); }
+  // An operation title is not a user message. Generic prediction inputs also
+  // have no implied chat role; explicit message roles above remain intact.
+  if (receivedSpans) return out;
   // Span-level captured detail + output (set by _build_spans). For tool
   // spans, detail is the tool input and output is the tool_result content.
   if (!out.length && s) {

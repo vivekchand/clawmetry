@@ -327,6 +327,34 @@ console.log(el.innerHTML);
 def test_custom_app_workspace_hides_late_native_alerts_without_mutating_them():
     import re
     source=(Path(__file__).parents[1] / 'clawmetry/static/css/dashboard.css').read_text()
-    for element in ('alert-banner','connector-down-banner','anomaly-engine-banner','alerts-bell-btn'):
+    for element in ('alert-banner','connector-down-banner','anomaly-engine-banner','alerts-bell-btn','cm-waiting-strip-bar'):
         pattern=r'html\.cm-app-workspace\s+#'+element+r'(?=[\s,{])[^}]*display:\s*none\s*!important'
         assert re.search(pattern,source,re.S),element
+
+
+def test_resource_conversations_reach_history_without_merging_applications(receiver):
+    import time
+    _, client, store = receiver
+    now=time.time_ns()
+    def resource(service,conversation,trace_seeds):
+        attrs=[{'key':'service.name','value':{'stringValue':service}}]
+        if conversation: attrs.append({'key':'gen_ai.conversation.id','value':{'stringValue':conversation}})
+        return {'resource':{'attributes':attrs},'scopeSpans':[{'spans':[
+            {'traceId':seed*32,'spanId':seed*16,'name':'handle request',
+             'startTimeUnixNano':str(now),'endTimeUnixNano':str(now+1000000)}
+            for seed in trace_seeds]}]}
+    response=client.post('/v1/traces',json={'resourceSpans':[
+        resource('assistant-a','thread-42',['1','2']),
+        resource('assistant-b','thread-42',['3']),
+        resource('assistant-a',None,['4']),
+    ]})
+    assert response.status_code==200
+    args=dict(since_ms=0,until_ms=2000000000000,view='sessions')
+    first=store.query_application_history(agent_type='assistant_a',**args)
+    second=store.query_application_history(agent_type='assistant_b',**args)
+    assert first['items'][0]['trace_count']==2
+    assert second['items'][0]['trace_count']==1
+    assert first['items'][0]['conversation_id']=='thread-42'
+    assert first['ungrouped_traces']==1
+    raw=store._fetch('SELECT conversation_source FROM spans WHERE span_id=?',['1'*16])
+    assert raw[0][0]=='resource:gen_ai.conversation.id'

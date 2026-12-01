@@ -70,10 +70,43 @@ python examples/otel/custom-app/http_app.py
 
 Open `http://127.0.0.1:8900`, select the application's service in the runtime
 switcher, and open **Tracing**. The starters print their trace ID. The trace
-contains `handle request` and its child `predict category`. A session is
-created from the trace even when no conversation ID is sent. To group several
-requests into a conversation, send `gen_ai.conversation.id` consistently on
-its spans.
+contains `handle request` and its child `predict category`. Each request stays
+visible in Traces without a conversation ID. To group requests in Sessions, send
+an opaque `gen_ai.conversation.id` or `session.id` as a span or resource attribute.
+Use the same value across the conversation's requests.
+
+## Investigate yesterday or last week
+
+Within **Tracing**, choose **Traces** for individual requests or **Sessions** for
+explicit conversations. The shared time picker offers **Now**, **Today**,
+**Yesterday**, **Last 7 days** and a custom start/end range. Calendar dates follow
+the displayed timezone, including daylight-saving changes. The end boundary is
+excluded; a request is selected by its start time and its totals include its full
+recorded trace.
+
+Open a session to see its requests in the selected period, then open a request's
+operation tree. **Open whole conversation** separately requests all retained
+requests up to now. Identical conversation IDs in different applications or
+connected machines remain separate. Requests without confirmed IDs stay visible
+in Traces. Existing redacted attributes are checked in the background on upgrade;
+resource-only conversation IDs from older versions cannot be recovered when that
+resource evidence was not stored.
+
+Use **Load more** to continue a stable result snapshot. Pages keep the same as-of
+point for up to five minutes. Expired pages ask for refresh. A query is limited to
+10,000 request summaries; narrower periods are required for complete results above
+that limit. The interface labels partial totals and conversation preparation.
+Trees show at most 2,000 operations; complete request totals remain separate.
+One selected operation's content is loaded on demand, with a 64 KiB limit per
+content field and an explicit marker for oversized content.
+
+Hosted historical queries require the source machine's collector to be running.
+Both query arguments and results are encrypted with its key. A cached answer is
+labeled with its as-of time; the short query cache is not durable offline history.
+If the machine is offline and no answer is cached, reconnect it to read more.
+This milestone does not promise an offline archive or recover pruned/uncaptured
+requests. Existing recent-snapshot viewing remains a separate bounded source.
+
 
 ## Instrument your own work
 

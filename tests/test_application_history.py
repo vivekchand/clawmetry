@@ -1,0 +1,253 @@
+"""History boundaries and continuation against isolated daemon-owned DuckDB."""
+import importlib
+
+import pytest
+
+from clawmetry.application_history import explicit_conversation
+
+
+@pytest.fixture(scope="session", autouse=True)
+def server():
+    """Isolated store/protocol checks never boot the installed gateway."""
+    yield None
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(tmp_path / "history.duckdb"))
+    import clawmetry.local_store as ls
+    importlib.reload(ls)
+    monkeypatch.setattr(ls, "_daemon_registered", lambda: False)
+    ls._reset_singleton_for_tests()
+    s = ls.get_store()
+    yield s
+    s.stop(flush=True)
+    ls._reset_singleton_for_tests()
+
+
+def span(sid, tid, ts, app="app", cid=None, **extra):
+    value = dict(span_id=sid, trace_id=tid, start_ts=ts, end_ts=ts + 1,
+                 name="answer", agent_type=app, session_id=cid or app + ":trace:" + tid)
+    if cid:
+        value["attributes"] = {"gen_ai.conversation.id": cid}
+    value.update(extra)
+    return value
+
+
+def query(store, **extra):
+    args = dict(agent_type="app", since_ms=100000, until_ms=200000, view="traces", limit=50)
+    args.update(extra)
+    return store.query_application_history(**args)
+
+
+def test_conversation_evidence_not_compatibility_id():
+    assert explicit_conversation({"session_id": "app:trace:abc"}) == (None, None)
+    assert explicit_conversation({"attributes": {"session.id": "thread"}}) == ("thread", "span:session.id")
+    assert explicit_conversation({}, {"gen_ai.conversation.id": "thread"}) == ("thread", "resource:gen_ai.conversation.id")
+    assert explicit_conversation({"attributes": {"session.id": "child"}},
+                                 {"gen_ai.conversation.id": "parent"}) == ("parent", "resource:gen_ai.conversation.id")
+
+
+def test_complete_trace_half_open_boundaries_and_nullable_usage(store):
+    store.ingest_spans_batch([
+        span("a", "selected", 100, cid="thread"),
+        span("b", "selected", 210, cost_usd=.03, token_count=12),
+        span("c", "before", 99), span("d", "before", 110),
+        span("e", "end", 200),
+    ])
+    result = query(store)
+    assert [r["trace_id"] for r in result["items"]] == ["selected"]
+    trace = result["items"][0]
+    assert trace["span_count"] == 2
+    assert trace["cost_usd"] == .03
+    assert trace["duration_ms"] == 111000
+    assert trace["conversation_id"] == "thread"
+    assert trace["cost_recorded_spans"] == 1
+    assert trace["tokens_input"] is None
+
+
+def test_sessions_separate_apps_and_use_period_membership(store):
+    store.ingest_spans_batch([
+        span("a", "first", 90, cid="same"),
+        span("b", "second", 110, cid="same"),
+        span("c", "third", 120, cid="same"),
+        span("d", "other", 130, app="other", cid="same"),
+        span("e", "ungrouped", 140),
+    ])
+    result = query(store, view="sessions")
+    assert len(result["items"]) == 1
+    assert result["items"][0]["trace_count"] == 2
+    assert result["items"][0]["cost_usd"] is None
+    assert result["ungrouped_traces"] == 1
+    assert result["totals_scope"] == "selected_period"
+    whole = query(store, since_ms=0, conversation_id="same")
+    assert len(whole["items"]) == 3
+
+
+def test_immutable_cursor_equal_times_late_updates_and_scope(store):
+    store.ingest_spans_batch([span(str(n), "t" + str(n), 110) for n in range(4)])
+    first = query(store, limit=2)
+    store.ingest_span(span("new", "new", 120))
+    store.ingest_span(span("3", "t3", 110, cost_usd=100))
+    second = query(store, limit=2, cursor=first["next_cursor"])
+    assert [r["trace_id"] for r in first["items"] + second["items"]] == ["t3", "t2", "t1", "t0"]
+    assert first["items"][0]["cost_usd"] is None
+    assert first["as_of_ms"] == second["as_of_ms"]
+    assert query(store, agent_type="other", limit=2, cursor=first["next_cursor"])["refresh_required"]
+    assert query(store, limit=2, cursor=first["next_cursor"] + "bad")["refresh_required"]
+    assert query(store, until_ms=190000, limit=2, cursor=first["next_cursor"])["refresh_required"]
+
+
+def test_expired_cursor_requires_refresh(store, monkeypatch):
+    import clawmetry.application_history as history
+    store.ingest_spans_batch([span(str(n), str(n), 110) for n in range(2)])
+    first = query(store, limit=1)
+    now = history.time.time()
+    monkeypatch.setattr(history.time, "time", lambda: now + history.SNAPSHOT_TTL + 1)
+    assert query(store, limit=1, cursor=first["next_cursor"])["refresh_required"]
+
+
+def test_conflicting_conversation_ids_do_not_join_arbitrary_session(store):
+    store.ingest_spans_batch([span("a", "t", 110, cid="one"), span("b", "t", 111, cid="two")])
+    result = query(store)
+    assert result["items"][0]["conversation_conflict"]
+    assert result["items"][0]["conversation_id"] is None
+    assert query(store, view="sessions")["items"] == []
+
+
+def test_no_conversation_span_retains_legacy_dedup_hash(store):
+    from clawmetry.local_store import _content_hash, _span_row
+    value = span("a", "t", 110)
+    legacy = _span_row(value)[:29]
+    assert store.ingest_spans_batch([value]) == 1
+    assert store._fetch("SELECT content_hash FROM spans WHERE span_id = 'a'", [])[0][0] == _content_hash(legacy)
+    assert store.ingest_spans_batch([value]) == 0
+
+
+@pytest.mark.parametrize("extra", [dict(since_ms="nan"), dict(until_ms=float("inf")),
+                                  dict(since_ms=True), dict(until_ms=1), dict(agent_type=""),
+                                  dict(view="invalid")])
+def test_invalid_query_is_rejected(store, extra):
+    with pytest.raises(ValueError):
+        query(store, **extra)
+
+
+def test_legacy_backfill_is_bounded_checkpointed_and_uses_retained_evidence(store):
+    import json
+    store.ingest_spans_batch([span(str(n), "t" + str(n), 110) for n in range(3)])
+    # Model an upgraded database: resource evidence was never in attributes.
+    store._conn.execute("DELETE FROM application_history_state WHERE key='conversation_backfill_complete'")
+    store._conn.execute("UPDATE spans SET attributes = ? WHERE span_id = '0'",
+                        [json.dumps({"session.id": "old-thread"}).encode()])
+    assert store.backfill_span_conversations(limit=1) == 1
+    assert store._fetch("SELECT conversation_id FROM spans WHERE span_id='0'", [])[0][0] == "old-thread"
+    assert not query(store)["conversation_backfill_complete"]
+    assert store.backfill_span_conversations(limit=1) == 1
+    assert store.backfill_span_conversations(limit=1) == 1
+    assert store.backfill_span_conversations(limit=1) == 0
+    assert query(store, limit=49)["conversation_backfill_complete"]
+    assert store.backfill_span_conversations() == 0
+
+
+def test_received_conversation_identity_is_not_collapsed_by_pii_redaction(store):
+    store.ingest_spans_batch([
+        span("a", "a", 110, conversation_id="first@example.com", conversation_source="resource:session.id"),
+        span("b", "b", 120, conversation_id="second@example.com", conversation_source="resource:session.id"),
+    ])
+    result = query(store, view="sessions")
+    assert len(result["items"]) == 2
+
+
+def test_index_late_update_and_span_moves_replace_old_contribution(store):
+    value = span('a', 'first', 110, cost_usd=1)
+    store.ingest_span(value)
+    value['cost_usd'] = 2
+    store.ingest_span(value)
+    assert query(store)['items'][0]['cost_usd'] == 2
+    value.update(agent_type='other', trace_id='second')
+    store.ingest_span(value)
+    assert query(store, limit=49)['items'] == []
+    assert query(store, agent_type='other')['items'][0]['cost_usd'] == 2
+
+
+def test_detail_is_scoped_complete_and_payload_is_bounded(store):
+    store.ingest_spans_batch([
+        span('a', 't', 110, cid='session', input={'text':'retained'}, cost_usd=.01),
+        span('b', 't', 210, output='x'*70000, attributes={'large_field':'x'*70000}),
+        span('c', 't', 130, app='other', input='other app content'),
+    ])
+    detail = query(store, view='trace_detail', trace_id='t')
+    assert detail['available']
+    assert detail['summary']['span_count'] == 2
+    assert detail['summary']['duration_ms'] == 101000
+    assert [s['span_id'] for s in detail['spans']] == ['a','b']
+    assert detail['spans'][0]['detail'] == ''  # Header query does not load bodies.
+    full = query(store, view='span_detail', trace_id='t', span_id='a')
+    assert full['span']['input'] == {'text':'retained'}
+    large = query(store, view='span_detail', trace_id='t', span_id='b')['span']
+    assert 'exceeds history content limit' in large['output']
+    assert large['attributes']['clawmetry.history.content_limited']
+    assert not query(store, view='span_detail', trace_id='t', span_id='c')['available']
+
+
+def test_index_bootstrap_is_idempotent_for_legacy_rows(store):
+    store.ingest_span(span('a','t',110))
+    store._conn.execute('DELETE FROM application_history_traces')
+    store._conn.execute("DELETE FROM application_history_state WHERE key='trace_index_complete'")
+    assert query(store)['items'] == []
+    store.initialize_application_history()
+    # Expire the deliberate short read cache to observe the new index.
+    from clawmetry.application_history import _cache
+    _cache(store).entries.clear()
+    assert len(query(store)['items']) == 1
+    assert query(store)['history_index_complete']
+    before = store._fetch('SELECT revision_ns FROM application_history_traces', [])
+    store.initialize_application_history()
+    assert before == store._fetch('SELECT revision_ns FROM application_history_traces', [])
+
+
+def test_legacy_redacted_identifiers_are_not_joined_into_one_session(store):
+    from clawmetry.redaction import redact_span
+    import json
+    store.ingest_spans_batch([span('a','a',110),span('b','b',120)])
+    store._conn.execute("DELETE FROM application_history_state WHERE key='conversation_backfill_complete'")
+    for sid, value in [('a','first@example.com'),('b','second@example.com')]:
+        attrs=redact_span({'attributes':{'session.id':value}})['attributes']
+        store._conn.execute('UPDATE spans SET attributes=? WHERE span_id=?',[json.dumps(attrs).encode(),sid])
+    store.backfill_span_conversations()
+    assert query(store,view='sessions')['items']==[]
+    assert query(store)['ungrouped_traces']==2
+
+
+def test_rescrub_replaces_summary_and_invalidates_retained_pages(store, monkeypatch):
+    monkeypatch.setenv('CLAWMETRY_REDACT','0')
+    store.ingest_spans_batch([span('a','a',110,name='Contact first@example.com'),span('b','b',120)])
+    before=query(store,limit=1)
+    assert before['next_cursor']
+    monkeypatch.delenv('CLAWMETRY_REDACT')
+    result=store.rescrub_spans(apply=True)
+    assert result['changed']>=1
+    refreshed=query(store,limit=2)
+    assert 'first@example.com' not in str(refreshed)
+    assert query(store,limit=1,cursor=before['next_cursor'])['refresh_required']
+    assert 'first@example.com' not in str(store._fetch('SELECT title FROM application_history_traces',[]))
+
+
+def test_conversation_preparation_completeness_is_conservative_and_frozen(store):
+    import json
+    store.ingest_spans_batch([span('a','a',110,cid='one'),span('b','b',120,cid='two'),span('c','c',130)])
+    store._conn.execute("DELETE FROM application_history_state WHERE key='conversation_backfill_complete'")
+    store._conn.execute("UPDATE spans SET attributes=? WHERE span_id='c'",[json.dumps({'session.id':'legacy'}).encode()])
+    first=query(store,view='sessions',limit=1)
+    assert first['total']==2
+    assert not first['total_is_complete']
+    assert not query(store,conversation_id='legacy')['total_is_complete']
+    assert query(store)['total_is_complete']  # Unfiltered trace membership needs no conversation.
+    while store.backfill_span_conversations(): pass
+    continued=query(store,view='sessions',limit=1,cursor=first['next_cursor'])
+    assert continued['total']==2
+    assert not continued['total_is_complete']
+    assert continued['as_of_ms']==first['as_of_ms']
+    fresh=query(store,view='sessions',limit=49)
+    assert fresh['total']==3
+    assert fresh['total_is_complete']

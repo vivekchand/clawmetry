@@ -288,6 +288,18 @@ def _coerce_args(shape: str, raw: dict) -> dict:
             "until":      raw.get("until"),
             "limit":      _safe_int(raw.get("limit"), default=200, lo=1, hi=2000),
         }
+    if shape == "application_history":
+        # The store validates semantic bounds. Keep coercion transport-neutral.
+        for required in ("agent_type", "since_ms", "until_ms"):
+            if raw.get(required) is None:
+                raise ValueError("Choose an application and date range.")
+        return {
+            "agent_type": raw.get("agent_type"), "since_ms": raw.get("since_ms"),
+            "until_ms": raw.get("until_ms"), "view": raw.get("view") or "traces",
+            "trace_id": raw.get("trace_id"), "span_id": raw.get("span_id"),
+            "conversation_id": raw.get("conversation_id"), "cursor": raw.get("cursor"),
+            "limit": _safe_int(raw.get("limit"), default=50, lo=1, hi=100),
+        }
     if shape == "traces":
         return {
             "session_id": raw.get("session_id"),
@@ -440,7 +452,7 @@ def _dispatch(shape: str, args: dict) -> dict:
     store = _store()
     if shape == "health":
         body = store.health()
-    elif shape in ("agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events"):
+    elif shape in ("application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events"):
         # These return a dict directly (nodes/edges/count for agent_graph,
         # rows/has_more/next_before_ts for transcript_page), not a list, so
         # pass them through like health rather than wrapping in {"rows": ...}.
@@ -628,6 +640,17 @@ def http_spans():
         return jsonify(_dispatch("spans", args))
     except Exception as e:
         return jsonify({"error": str(e)[:300]}), 500
+
+
+@bp_local_query.route("/api/local/application-history", methods=["GET"])
+def http_application_history():
+    try:
+        return jsonify(_dispatch("application_history", request.args.to_dict()))
+    except ValueError as exc:
+        return jsonify({"available": False, "message": str(exc)}), 400
+    except Exception:
+        log.warning("Application history is unavailable", exc_info=True)
+        return jsonify({"available": False, "message": "History could not be loaded. Check the collector and try again."}), 503
 
 
 @bp_local_query.route("/api/local/traces", methods=["GET"])
@@ -997,6 +1020,7 @@ _DAEMON_METHODS = frozenset({
     # Issue #1013: Trace 7 — one row per trace_id with aggregate stats.
     # Powers /api/local/traces + the cloud relay query.traces shape.
     "query_traces",
+    "query_application_history",
     # Foreign OTLP / OpenLLMetry apps (#2822 stamps agent_type from
     # service.name): a single GROUP BY agent_type rollup so the runtime
     # switcher + Agent Inventory surface a bring-your-own-agent app that only
