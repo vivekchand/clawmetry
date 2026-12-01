@@ -2,7 +2,7 @@
 
 **Built your own AI application?** Connect chatbots, predictive assistants and custom agents with [Python, Java or OpenTelemetry/HTTP](docs/AI_APPLICATIONS.md).
 
-<p align="center"><img src="clawmetry-logo.svg" width="160" height="160" alt="Little Clawbot, the ClawMetry mascot"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/vivekchand/clawmetry/main/clawmetry-logo.svg" width="160" height="160" alt="Little Clawbot, the ClawMetry mascot"></p>
 
 [![PyPI version](https://img.shields.io/pypi/v/clawmetry?color=E0462F&label=version)](https://pypi.org/project/clawmetry/)
 [![PyPI Downloads](https://static.pepy.tech/badge/clawmetry)](https://clickpy.clickhouse.com/dashboard/clawmetry)
