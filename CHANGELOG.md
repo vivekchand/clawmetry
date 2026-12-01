@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Added: custom application model usage and reported cost (#6815)
+
+- Inspect captured model calls, token/cache usage, models, providers and reported USD in the existing Costs workspace. Filter by period, model, provider or conversation and open the current request trace.
+- Opt new application instrumentation into the validated format with the resource string `clawmetry.application.version=1`. Existing unversioned integrations keep their session and tool ownership behavior. Python, Java and HTTP examples show the format.
+- Keep missing, invalid, conflicting and zero measurements distinct. Bounded immutable pages show coverage warnings; no model price estimate or invoice claim is added.
+- Verified the expanded receiver suite, actual provider work, all three runnable SDK starters, isolated upgrade/replay, volume fixtures, desktop/mobile rendering and independent review. Hosted Costs requires the matching connected, encrypted rollout.
+
 ### Fixed: restore the mascot on PyPI (#6813)
 
 - Fetch Little Clawbot from its public HTTPS image URL so PyPI can display it without repository-relative paths.
