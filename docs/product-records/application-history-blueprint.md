@@ -166,6 +166,18 @@ add a writer-maintained trace index only if those measurements require it. Query
 snapshot memory and archive batches stay bounded and expose unfinished coverage.
 Consequences: no speculative heavyweight dependency or unbounded background scan.
 
+The prepared index refresh materializes independent selective trace-ID equality
+lookups before app/pair filtering and aggregation. A combined IN expression or
+OFFSET barrier does not guarantee index access for multi-span traces. Project
+only scalar summary inputs, never payload BLOBs. Verify the executing writer
+INSERT at fixed affected sets across growing stores and skewed trace sizes.
+Reuse counts returned by the existing summary deletion plus incoming-row counts
+as conservative planning hints. Group known large trace IDs into one IN branch
+so high-fanout traces do not multiply retained-table scans. Unknown/stale sizes
+never change membership or complete totals; no separate count query is added.
+Retain DuckDB's default selectivity thresholds: a genuinely large affected trace
+can use a sequential scan; complete summaries must include all its operations.
+
 
 ### ADR-005: Fence ciphertext writes and publish a logged root
 

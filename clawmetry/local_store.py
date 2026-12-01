@@ -11353,9 +11353,12 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                           ?, ?, ?, ?, ?,
                           ?, ?, ?, ?, ?)
             """, to_write)
-            self._refresh_history_traces_locked(affected)
+            incoming_counts = {}
+            for row in to_write:
+                incoming_counts[row[1]] = incoming_counts.get(row[1], 0) + 1
+            self._refresh_history_traces_locked(affected, incoming_counts)
 
-    def _refresh_history_traces_locked(self, affected):
+    def _refresh_history_traces_locked(self, affected, incoming_counts=None):
         """Replace complete summaries for affected trace identities, in the write transaction."""
         from clawmetry.application_history import TRACE_AGGREGATE
         pairs = sorted(set(affected))
@@ -11364,16 +11367,41 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             values = ",".join("(?, ?)" for _ in chunk)
             params = [part for pair in chunk for part in pair]
             scope = " (agent_type, trace_id) IN (VALUES " + values + ")"
-            self._conn.execute("DELETE FROM application_history_traces WHERE" + scope, params)  # nosec B608 - placeholders only
+            previous = self._conn.execute(
+                "DELETE FROM application_history_traces WHERE" + scope +
+                " RETURNING trace_id, span_count", params).fetchall()  # nosec B608 - placeholders only
             trace_ids = sorted({pair[1] for pair in chunk})
-            trace_ph = ",".join("?" for _ in trace_ids)
-            # The OFFSET barrier keeps app/pair predicates outside the single-
-            # column ART lookup. DuckDB otherwise turns even one trace update
-            # into a full span scan. Small chunks stay below its index threshold.
-            aggregate = TRACE_AGGREGATE.replace("FROM spans", "FROM (SELECT * FROM spans WHERE trace_id IN (" + trace_ph + ") OFFSET 0) candidates")  # nosec B608 - literal aggregate with bound-placeholder count only
+            # Reuse the deletion's returned counts, never scan an index again to
+            # classify work. Incoming counts cover a first large write. These
+            # conservative hints affect the query plan, never result membership.
+            sizes = {tid: (incoming_counts or {}).get(tid, 0) for tid in trace_ids}
+            for tid, count in previous:
+                sizes[tid] += count or 0
+            # Half the default minimum ART threshold is a conservative hint;
+            # replacements can overestimate growth without changing correctness.
+            large_ids = [tid for tid in trace_ids if sizes[tid] >= 1024]
+            small_ids = [tid for tid in trace_ids if sizes[tid] < 1024]
+            # Materialize separate equality lookups before grouping/pair filters.
+            # A combined IN lookup exceeds DuckDB's ART threshold for ordinary
+            # multi-span traces; OFFSET 0 also permits a full-store scan. Keep
+            # payload BLOBs out of this relation, even without projection pruning.
+            columns = ("agent_type, trace_id, name, start_ts, end_ts, cost_usd, "
+                       "tokens_input, tokens_output, token_count, status, "
+                       "status_code, conversation_id, model")
+            branches = ["SELECT " + columns + " FROM spans WHERE trace_id = ?"
+                        for _ in small_ids]
+            if large_ids:
+                # Several high-fanout equality arms can each scan the same
+                # retained rows. Combine them into one scan with default ART
+                # thresholds; every operation still contributes to its summary.
+                branches.append("SELECT " + columns + " FROM spans WHERE trace_id IN (" +
+                                ",".join("?" for _ in large_ids) + ")")
+            candidates = " UNION ALL ".join(branches)
+            aggregate = TRACE_AGGREGATE.replace("FROM spans", "FROM candidates")
             self._conn.execute(
-                "INSERT INTO application_history_traces " + aggregate +
-                " WHERE" + scope + " GROUP BY agent_type, trace_id", [time.time_ns()] + trace_ids + params)  # nosec B608 - literal aggregate and placeholders only
+                "INSERT INTO application_history_traces "
+                "WITH candidates AS MATERIALIZED (" + candidates + ") " + aggregate +
+                " WHERE" + scope + " GROUP BY agent_type, trace_id", small_ids + large_ids + [time.time_ns()] + params)  # nosec B608 - literal aggregate and placeholders only
         self._record_application_archive_changes_locked(pairs)
 
     def _span_hashes_locked(self) -> dict[str, str] | None:
