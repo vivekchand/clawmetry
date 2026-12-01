@@ -1200,6 +1200,10 @@ _DAEMON_METHODS = frozenset({
     # than into a store the daemon never reads.
     "get_node_setting",
     "set_node_setting",
+    "archive_configure",
+    "archive_begin_setup",
+    "archive_pause",
+    "archive_status",
     "list_node_settings",
     "query_guard_checks",
     "set_guard_check",

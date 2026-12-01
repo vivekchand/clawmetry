@@ -32,11 +32,24 @@
 - [x] Implementation plan documented in `implementation-plan.md`
 - [x] Testing section documented in `implementation-plan.md`
 
+### Component milestones
+
+- [x] Connected query/session/date milestone reviewed, merged and published0.12.952.
+- [x] Installed real two-request session and recorded older native history verified.
+- [x] Hosted952promotion and actual encrypted history relay proof (PR2826merged aa1811f1ad, deploy46653052242success).
+- [ ] New actual hosted browser screenshot (native CUA window unavailable; extension requires desktop update).
+- [x] Durable journal/outbox foundation independently approved.
+- [x] Cross-runtime crypto foundation independently approved.
+- [x] Bounded capture/tree/builder foundation independently approved.
+- [x] Private provider/strict claim/lifecycle foundation independently approved.
+- [ ] Publisher/controller/retention/worker and offline browser integration.
+- [ ] Actual private provider and source-offline acknowledged-history proof.
+
 ### Implementation
 
-- [ ] Implemented changes are scoped to the Work Order
-- [ ] Tests added or updated for changed behavior
-- [ ] Documentation, generated files, fixtures, migrations, or config updated where relevant
+- [x] Implemented changes are scoped to the Work Order
+- [x] Tests added or updated for changed behavior
+- [x] Documentation, generated files, fixtures, migrations, or config updated where relevant
 
 - [ ] **Certification: Phase 2 complete. Proceeding to Phase 3.**
 

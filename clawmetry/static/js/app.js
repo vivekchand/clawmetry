@@ -1863,6 +1863,7 @@ async function loadContextEconomics() {
 
 
 function switchTab(name) {
+  if (window.CM_ARCHIVE_ONLY) name='tracing';
   if (typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(_cmRuntimeFilter())
       && !_CM_APP_TABS[name]) name = 'tracing';
   // The old "LLM Context" tab (mostly hardcoded estimates, node-wide) merged
@@ -3642,6 +3643,7 @@ async function _cmTileFetch(url) {
 // preview; the Logs tab draws the full stream), and let switchTab open them
 // when the user actually goes there.
 function _cmScreenWantsStreams(tab) {
+  if (window.CM_ARCHIVE_ONLY) return false;
   return !tab || tab === 'overview' || tab === 'logs';
 }
 function _cmStartScreenStreams() {
@@ -4931,6 +4933,7 @@ function _renderOverviewHero() {
 }
 
 async function loadAll() {
+  if (window.CM_ARCHIVE_ONLY) return;
   if (_loadAllInFlight) return _loadAllInFlight;
   if (Date.now() - _loadAllLastFinishedMs < _LOADALL_COALESCE_MS) return;
   _loadAllInFlight = (async function () {
@@ -12498,7 +12501,7 @@ function escAttr(s) { return escHtml(s).replace(/"/g,'&quot;').replace(/'/g,'&#3
 // the surrounding attribute and silently truncate the handler (the Context
 // usage session chips shipped broken exactly this way). &quot;-encode so the
 // HTML parser hands the handler a proper string literal.
-function attrJsStr(v) { return JSON.stringify(String(v == null ? '' : v)).replace(/"/g, '&quot;'); }
+function attrJsStr(v) { return escAttr(JSON.stringify(String(v == null ? '' : v))); }
 
 async function viewFile(path) {
   var viewer = document.getElementById('file-viewer');
@@ -12561,20 +12564,20 @@ var _CM_RT_PREFIXES = {
 // keyed by agent_type (e.g. 'my_app' from service.name) and scoped SERVER-SIDE
 // via ?runtime=<agent_type>; there is no session-id prefix to match client-side.
 // agentKey -> {label}. Populated by _cmRegisterOtlpRuntime as data arrives.
-var _CM_OTLP_RT = {};
+var _CM_OTLP_RT = Object.create(null);
 function _cmRegisterOtlpRuntime(key, label, observed) {
   if (!key) return;
   key = String(key);
-  if (_CM_RT_PREFIXES.hasOwnProperty(key.toLowerCase())) return; // never shadow a native runtime
+  if (!window.CM_ARCHIVE_ONLY && _CM_RT_PREFIXES.hasOwnProperty(key.toLowerCase())) return; // never shadow a native runtime
   _CM_OTLP_RT[key] = Object.assign(_CM_OTLP_RT[key] || {}, observed || {}, { label: label || key });
   // Surface the label so _cmRuntimeLabel / chips read 'My App (OTel)'.
-  if (!_CM_RT_LABEL.hasOwnProperty(key)) _CM_RT_LABEL[key] = label || key;
-  if (typeof _cmRuntimeFilter === 'function' && _cmRuntimeFilter() === key) {
+  if (!Object.prototype.hasOwnProperty.call(_CM_RT_LABEL,key)) Object.defineProperty(_CM_RT_LABEL,key,{value:label||key,writable:true,configurable:true,enumerable:true});
+  if (!(observed && observed.archiveOnly) && typeof _cmRuntimeFilter === 'function' && _cmRuntimeFilter() === key) {
     try { _cmApplyRuntimeTabVisibility(); } catch (e) {}
   }
 }
 // True iff `rt` is a foreign OTLP app (agent_type filter, not session prefix).
-function _cmIsOtlpRuntime(rt) { return !!(rt && _CM_OTLP_RT.hasOwnProperty(rt)); }
+function _cmIsOtlpRuntime(rt) { return !!(rt && Object.prototype.hasOwnProperty.call(_CM_OTLP_RT,rt)); }
 function _cmRuntimeOf(o) {
   var id = (o && (o.id || o.sessionId || o.session_id || o.key)) || '';
   var i = id.indexOf(':');
@@ -12598,7 +12601,7 @@ function _cmRuntimeOf(o) {
     var r = cands[ci];
     if (!r) continue;
     r = String(r).toLowerCase();
-    if (_CM_RT_PREFIXES.hasOwnProperty(r) || _CM_OTLP_RT.hasOwnProperty(r)) return r;
+    if (_CM_RT_PREFIXES.hasOwnProperty(r) || Object.prototype.hasOwnProperty.call(_CM_OTLP_RT,r)) return r;
   }
   return 'openclaw';
 }
@@ -12854,7 +12857,7 @@ function _cmApplyRuntimeTabVisibility() {
   Array.prototype.forEach.call(appNav, function (item) {
     if (customApp) {
       if (!item.hasAttribute('data-cm-app-display')) item.setAttribute('data-cm-app-display', item.style.display || '');
-      item.style.display = _CM_APP_TABS[item.getAttribute('data-tab')] ? '' : 'none';
+      item.style.display = (window.CM_ARCHIVE_ONLY ? item.getAttribute('data-tab')==='tracing' : _CM_APP_TABS[item.getAttribute('data-tab')]) ? '' : 'none';
     } else if (item.hasAttribute('data-cm-app-display')) {
       item.style.display = item.getAttribute('data-cm-app-display');
       item.removeAttribute('data-cm-app-display');
@@ -12881,6 +12884,7 @@ function _cmApplyRuntimeTabVisibility() {
     }
   }
   if (customApp) {
+    if (window.CM_ARCHIVE_ONLY) return;
     if (!_CM_APP_TABS[_cmCurrentTab] && typeof switchTab === 'function') switchTab('tracing');
     // Runtime discovery may finish after the initial trace list. Reload once
     // when it reveals this custom workspace; avoid a second concurrent load.
@@ -12999,6 +13003,7 @@ function _cmRenderRuntimeSwitcher(counts, anchor, reload) {
   var order = Object.keys(_CM_RT_LABEL).filter(function(k) { return counts[k]; });
   if (order.length < 2) { if (existing) existing.remove(); return; }
   var active = _cmRuntimeFilter();
+  if (window.CM_ARCHIVE_ONLY && order.indexOf(active)<0 && order.length) {active=order[0];_cmSetRuntimeFilter(active);}
   if (active !== 'all' && !counts[active]) active = 'all';
   var total = order.reduce(function(a, k) { return a + counts[k]; }, 0);
   function chip(val, label, n, on) {
@@ -13135,7 +13140,7 @@ function _cmPopulateGlobalRuntime(counts) {
   // locked-but-visible runtimes. Free runtimes render even at 0 sessions so
   // the 24h retention cap can't make OpenClaw vanish from its own switcher.
   var observedAll = Object.keys(_CM_RT_LABEL).filter(function(k) {
-    return counts[k] || _cmFreeRuntimes[k];
+    return window.CM_ARCHIVE_ONLY ? Object.prototype.hasOwnProperty.call(_CM_OTLP_RT,k) : counts[k] || _cmFreeRuntimes[k];
   });
   // Split native session-prefix runtimes from foreign OTLP apps: the OTLP apps
   // get their own optgroup and their count is traces, not sessions, so they
@@ -13187,7 +13192,7 @@ function _cmPopulateGlobalRuntime(counts) {
   function _opt(k) {
     var lbl = _CM_RT_LABEL[k] || k;
     if (_cmIsOtlpRuntime(k)) {
-      return '<option value="' + k + '">' + escHtml(lbl) + '</option>';
+      return '<option value="' + escAttr(k) + '">' + escHtml(lbl) + '</option>';
     }
     if (_cmLockedRuntimes[k]) {
       // A locked (Pro) runtime that is ACTUALLY DETECTED on this machine is the
@@ -13202,11 +13207,12 @@ function _cmPopulateGlobalRuntime(counts) {
       }
       return '<option value="' + k + '">🔒 ' + escHtml(lbl) + ' · Upgrade</option>';
     }
-    return '<option value="' + k + '">' + escHtml(lbl) + ' · ' + _sessLabel(counts[k] || 0) + '</option>';
+    return '<option value="' + escAttr(k) + '">' + escHtml(lbl) + ' · ' + _sessLabel(counts[k] || 0) + '</option>';
   }
   var lockedRunning = locked.filter(function(k) { return _cmRunningRuntimes[k]; });
   var lockedOther = locked.filter(function(k) { return !_cmRunningRuntimes[k]; });
   var html = '<option value="all">' + (otlpApps.length ? escHtml(t('runtime.all_sources', null, 'All sources')) : 'All runtimes · ' + _sessLabel(total)) + '</option>';
+  if (window.CM_ARCHIVE_ONLY) html='';
   observed.forEach(function(k) { html += _opt(k); });
   // Foreign OpenLLMetry / OTLP apps (bring your own agent): grouped on their own
   // so a LangChain / CrewAI / OpenAI-Agents app reads as distinct from a native
@@ -13265,6 +13271,7 @@ function _cmOnGlobalRuntimeChange(sel) {
 
 function _cmApplyRuntimeSelection(val) {
   _cmSetRuntimeFilter(val);
+  if(window.CM_ARCHIVE_ONLY) {_cmApplyRuntimeTabVisibility();switchTab('tracing');return;}
   // Hide OpenClaw-only tabs (Memory/Skills/Self-Evolve/Crons/Tool-Policy/NeMo)
   // for non-OpenClaw runtimes — they'd only show OpenClaw's data.
   try { _cmApplyRuntimeTabVisibility(); } catch (e) {}
@@ -14199,7 +14206,34 @@ async function _cmLoadRuntimeCatalog() {
   } catch (e) { /* non-fatal: keeps the previous behaviour */ }
 }
 
+var _cmArchiveBootstrapPromise=null;
+async function _cmBootstrapArchivedRuntime() {
+  if(_cmArchiveBootstrapPromise)return _cmArchiveBootstrapPromise;
+  _cmArchiveBootstrapPromise=(async function() {
+    if(typeof window.cmLoadArchivedApplications!=='function')throw new Error('Update this dashboard to read saved history.');
+    var data=await window.cmLoadArchivedApplications();
+    var counts=Object.create(null);
+    _cmGlobalRtCounts=Object.create(null);_cmLockedRuntimes=Object.create(null);_cmFreeRuntimes=Object.create(null);
+    (data.items||[]).forEach(function(row) {
+      var key=row.agent_type;
+      if(typeof key!=='string'||!key||Array.from(key).length>256)return;
+      var label=Object.prototype.hasOwnProperty.call(_CM_RT_LABEL,key)?_CM_RT_LABEL[key]:key;
+      _cmRegisterOtlpRuntime(key,label,{archiveOnly:true});counts[key]=1;
+    });
+    if(!Object.keys(counts).length)throw new Error('This archive has no saved applications yet. Keep publishing enabled until a request is acknowledged.');
+    if(!counts[_cmRuntimeFilter()])_cmSetRuntimeFilter(Object.keys(counts)[0]);
+    _cmPopulateGlobalRuntime(counts);
+    switchTab('tracing');
+    return data;
+  })();
+  _cmArchiveBootstrapPromise.catch(function(){_cmArchiveBootstrapPromise=null;});
+  return _cmArchiveBootstrapPromise;
+}
+
 async function _cmInitGlobalRuntimeSwitcher() {
+  if (window.CM_ARCHIVE_ONLY) {
+    try {return await _cmBootstrapArchivedRuntime();} catch (_) {return null;}
+  }
   // Derive the runtimes present from the session list (the session-id prefix is
   // the runtime discriminator — agent_type is always "openclaw"). One cheap
   // fetch on load; the Transcripts loader refreshes the counts as it runs.
@@ -16365,9 +16399,9 @@ window._traceData = null;
 window._traceView = 'waterfall';
 window._traceActiveSpanId = null;
 window._traceActiveTab = 'details';
-window._traceSpanCache = {};
+window._traceSpanCache = Object.create(null);
 window._traceSpanCopyBuf = '';
-window._traceCollapsed = {};
+window._traceCollapsed = Object.create(null);
 
 var _TRACE_KIND_COLORS = {
   agent: '#ec4899', prompt: '#3b82f6', llm: '#8b5cf6', reasoning: '#e879f9',
@@ -16646,6 +16680,7 @@ async function loadTracing() {
     viewTrace(_pds);
     return;
   }
+  if(window.CM_ARCHIVE_ONLY && !_cmIsOtlpRuntime(requestRuntime)) return;
   var customHistory = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(requestRuntime);
   var historyControls = document.getElementById('application-history-controls');
   if (historyControls) historyControls.hidden = !customHistory;
@@ -16751,7 +16786,7 @@ function _renderTraceRows() {
     var statusDot = t.status === 'error' ? '#ef4444' : '#22c55e';
     var cost = t.total_cost_usd || 0;
     var costStr = t.cost_recorded === false ? 'Not reported' : (cost || t.cost_recorded === true) ? '$' + (cost < 0.01 ? cost.toFixed(4) : cost.toFixed(3)) : '&mdash;';
-    html += '<div onclick="viewTrace(\'' + escHtml(t.trace_id) + '\')" '
+    html += '<div onclick="viewTrace(' + attrJsStr(t.trace_id) + ')" '
       + 'style="display:flex;gap:12px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border-secondary);cursor:pointer;" '
       + 'onmouseover="this.style.background=\'var(--bg-tertiary,#1e293b)\'" onmouseout="this.style.background=\'\'">'
       + '<span style="flex:1;min-width:0;">'
@@ -16803,9 +16838,9 @@ async function viewTrace(traceId) {
   var oldMeta = document.getElementById('trace-detail-meta');
   if (oldMeta) oldMeta.innerHTML = '';
   window._traceActiveSpanId = null;
-  window._traceSpanCache = {};
-  window._traceSpanPending = {};
-  window._traceCollapsed = {};
+  window._traceSpanCache = Object.create(null);
+  window._traceSpanPending = Object.create(null);
+  window._traceCollapsed = Object.create(null);
   var data;
   try {
     var traceUrl = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(requestRuntime) && window.cmApplicationHistory
@@ -16866,6 +16901,13 @@ async function viewTrace(traceId) {
       + 'Request details reflect the current retained data and may be newer than the list.';
     meta.appendChild(detailCoverage);
   }
+  if (meta && data.retrieval_source === 'encrypted_archive') {
+    var savedCoverage = document.createElement('p');
+    savedCoverage.style.cssText = 'font-size:12px;color:var(--text-muted);margin:10px 0 0;';
+    savedCoverage.textContent = 'Saved encrypted history. ' + (data.coverage && data.coverage.truncated ? 'Some operations were omitted by the archive size limit. ' : '')
+      + 'Showing the acknowledged request as of ' + new Date(data.as_of_ms).toLocaleString() + '. More recent operations may still be on the source machine.';
+    meta.appendChild(savedCoverage);
+  }
   window._traceView = 'treegantt';
   tracingSwitchView('treegantt');
 }
@@ -16911,8 +16953,8 @@ function _traceRenderTreeGantt(spans, roots) {
   if (!isFinite(t0)) t0 = 0;
   var total = Math.max(1, t1 - t0);
 
-  var byId = {}; spans.forEach(function(s){ byId[s.span_id] = s; });
-  var children = {};
+  var byId = Object.create(null); spans.forEach(function(s){ byId[s.span_id] = s; });
+  var children = Object.create(null);
   spans.forEach(function(s) {
     var p = s.parent_span_id;
     if (p && byId[p]) (children[p] = children[p] || []).push(s);
@@ -16969,9 +17011,9 @@ function _traceRenderTreeGantt(spans, roots) {
     var hasKids = !!(children[s.span_id] || []).length;
     var collapsed = !!window._traceCollapsed[s.span_id];
     var toggleBtn = hasKids
-      ? '<span onclick="_traceGanttToggle(\'' + escHtml(s.span_id) + '\',event)" data-toggle-for="' + escHtml(s.span_id) + '" style="width:14px;flex-shrink:0;text-align:center;cursor:pointer;color:var(--text-muted);user-select:none;" title="Toggle children">' + (collapsed ? '▶' : '▼') + '</span>'
+      ? '<span onclick="_traceGanttToggle(' + attrJsStr(s.span_id) + ',event)" data-toggle-for="' + escAttr(s.span_id) + '" style="width:14px;flex-shrink:0;text-align:center;cursor:pointer;color:var(--text-muted);user-select:none;" title="Toggle children">' + (collapsed ? '▶' : '▼') + '</span>'
       : '<span style="width:14px;flex-shrink:0;"></span>';
-    var h = '<div onclick="traceShowSpan(\'' + escHtml(s.span_id) + '\')" data-span-id="' + escHtml(s.span_id) + '" class="trace-row" '
+    var h = '<div onclick="traceShowSpan(' + attrJsStr(s.span_id) + ')" data-span-id="' + escAttr(s.span_id) + '" class="trace-row" '
       + 'style="display:flex;align-items:center;gap:8px;padding:5px 8px;cursor:pointer;border-radius:4px;background:' + bg + ';" '
       + 'onmouseover="if(!this.classList.contains(\'active\'))this.style.background=\'var(--bg-tertiary,#1e293b)\'" '
       + 'onmouseout="this.style.background=\'' + bg + '\'">'
@@ -16980,7 +17022,7 @@ function _traceRenderTreeGantt(spans, roots) {
         + toggleBtn
         + '<span style="width:9px;height:9px;border-radius:2px;background:' + color + ';flex-shrink:0;"></span>'
         + '<span style="flex-shrink:0;font-size:11px;width:14px;text-align:center;">' + _traceIcon(s) + '</span>'
-        + '<span style="flex:1;min-width:0;font-size:12px;color:' + (isErr ? '#f87171' : 'var(--text-primary)') + ';white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + escHtml(s.name) + '">' + escHtml(s.name) + (isErr ? ' ⚠' : '') + '</span>'
+        + '<span style="flex:1;min-width:0;font-size:12px;color:' + (isErr ? '#f87171' : 'var(--text-primary)') + ';white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + escAttr(s.name) + '">' + escHtml(s.name) + (isErr ? ' ⚠' : '') + '</span>'
       + '</span>'
       + '<span style="flex:1;position:relative;height:14px;background:var(--bg-primary);border-radius:3px;">'
         + '<span style="position:absolute;left:' + left.toFixed(2) + '%;width:' + width.toFixed(2) + '%;top:2px;height:10px;background:' + color + ';border-radius:3px;min-width:2px;" title="' + _traceFmtDur(s.duration_ms) + '"></span>'
@@ -16992,7 +17034,7 @@ function _traceRenderTreeGantt(spans, roots) {
     if (hasKids) {
       var kidHtml = '';
       (children[s.span_id] || []).forEach(function(c){ kidHtml += row(c, depth + 1); });
-      h += '<div data-children-of="' + escHtml(s.span_id) + '" style="display:' + (collapsed ? 'none' : '') + ';">' + kidHtml + '</div>';
+      h += '<div data-children-of="' + escAttr(s.span_id) + '" style="display:' + (collapsed ? 'none' : '') + ';">' + kidHtml + '</div>';
     }
     return h;
   }
@@ -17016,8 +17058,8 @@ function _traceRenderWaterfall(spans) {
     var width = Math.max(0.6, ((s.duration_ms || 0) / total) * 100);
     if (left + width > 100) width = Math.max(0.6, 100 - left);
     var color = _traceColor(s);
-    html += '<div onclick="traceShowSpan(\'' + escHtml(s.span_id) + '\')" style="display:flex;align-items:center;gap:8px;padding:3px 8px;cursor:pointer;border-radius:4px;" onmouseover="this.style.background=\'var(--bg-tertiary,#1e293b)\'" onmouseout="this.style.background=\'\'">'
-      + '<span style="width:230px;flex-shrink:0;font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' + (s.is_subagent ? 'padding-left:14px;' : '') + '" title="' + escHtml(s.name) + '">' + escHtml(s.name) + '</span>'
+    html += '<div onclick="traceShowSpan(' + attrJsStr(s.span_id) + ')" style="display:flex;align-items:center;gap:8px;padding:3px 8px;cursor:pointer;border-radius:4px;" onmouseover="this.style.background=\'var(--bg-tertiary,#1e293b)\'" onmouseout="this.style.background=\'\'">'
+      + '<span style="width:230px;flex-shrink:0;font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' + (s.is_subagent ? 'padding-left:14px;' : '') + '" title="' + escAttr(s.name) + '">' + escHtml(s.name) + '</span>'
       + '<span style="flex:1;position:relative;height:16px;background:var(--bg-primary);border-radius:3px;">'
         + '<span style="position:absolute;left:' + left.toFixed(2) + '%;width:' + width.toFixed(2) + '%;top:2px;height:12px;background:' + color + ';border-radius:3px;min-width:2px;" title="' + _traceFmtDur(s.duration_ms) + '"></span>'
       + '</span>'
@@ -17032,8 +17074,8 @@ function _traceRenderTree(spans, roots) {
   var el = document.getElementById('trace-tree');
   if (!el) return;
   if (!spans.length) { el.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.no_spans_in_this_trace", null, "No spans in this trace.") + '</div>'; return; }
-  var byId = {}; spans.forEach(function(s){ byId[s.span_id] = s; });
-  var children = {};
+  var byId = Object.create(null); spans.forEach(function(s){ byId[s.span_id] = s; });
+  var children = Object.create(null);
   spans.forEach(function(s) {
     var p = s.parent_span_id;
     if (p && byId[p]) { (children[p] = children[p] || []).push(s); }
@@ -17043,7 +17085,7 @@ function _traceRenderTree(spans, roots) {
     var isErr = s.status === 'error';
     var cost = _traceCost(s);
     var costStr = cost ? '$' + (cost < 0.01 ? cost.toFixed(4) : cost.toFixed(3)) : '';
-    var h = '<div onclick="traceShowSpan(\'' + escHtml(s.span_id) + '\')" style="display:flex;align-items:center;gap:8px;padding:4px 8px;cursor:pointer;border-radius:4px;' + (isErr ? 'background:rgba(239,68,68,0.08);' : '') + '" onmouseover="this.style.background=\'var(--bg-tertiary,#1e293b)\'" onmouseout="this.style.background=\'' + (isErr ? 'rgba(239,68,68,0.08)' : '') + '\'">'
+    var h = '<div onclick="traceShowSpan(' + attrJsStr(s.span_id) + ')" style="display:flex;align-items:center;gap:8px;padding:4px 8px;cursor:pointer;border-radius:4px;' + (isErr ? 'background:rgba(239,68,68,0.08);' : '') + '" onmouseover="this.style.background=\'var(--bg-tertiary,#1e293b)\'" onmouseout="this.style.background=\'' + (isErr ? 'rgba(239,68,68,0.08)' : '') + '\'">'
       + '<span style="padding-left:' + (depth * 16) + 'px;"></span>'
       + '<span style="width:9px;height:9px;border-radius:2px;background:' + color + ';flex-shrink:0;"></span>'
       + '<span style="flex-shrink:0;font-size:11px;width:14px;text-align:center;">' + _traceIcon(s) + '</span>'
@@ -17144,7 +17186,7 @@ function traceShowSpan(spanId) {
   // is instant.
   _traceSpanRenderActive(s);
   if (!window._traceSpanCache[spanId]) {
-    var spanPending = window._traceSpanPending || (window._traceSpanPending = {});
+    var spanPending = window._traceSpanPending || (window._traceSpanPending = Object.create(null));
     if (spanPending[spanId]) return;
     spanPending[spanId] = true;
     var spanUrl = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(_cmRuntimeFilter()) && window.cmApplicationHistory
@@ -17345,9 +17387,12 @@ function _traceSpanRenderBlob(blobKey) {
     }
   }
   if (val == null) {
+    window._traceSpanCopyBuf = '';
     var hint = blobKey === 'events'
       ? 'This span has no nested timeline events. Tool spans roll up here as children in the tree on the left.'
-      : 'No ' + escHtml(blobKey) + ' captured for this synthetic span. Try the <b>Chat</b> tab — it falls back to the span\'s detail when raw I/O isn\'t recorded.';
+      : (d && d.source === 'spans'
+        ? 'This trace did not include ' + escHtml(blobKey) + '. Your application controls the content it records.'
+        : 'This operation has no recorded ' + escHtml(blobKey) + '. The Chat tab may contain related messages.');
     content.innerHTML = '<div style="color:var(--text-muted);font-size:12px;line-height:1.45;">' + hint + '</div>';
     return;
   }
@@ -30187,6 +30232,14 @@ function _pingAuthFailFirstLoad() {
 }
 
 async function bootDashboard() {
+  if (window.CM_ARCHIVE_ONLY) {
+    try { await _cmBootstrapArchivedRuntime(); }
+    catch (error) {
+      var box=document.getElementById('trace-list');
+      if(box) {box.textContent=error.message || 'Unlock this archive to read its saved history.';}
+    } finally {_safeFinishBoot();}
+    return;
+  }
   // Hard floor: dismiss overlay after BOOT_HARD_TIMEOUT_MS no matter what.
   // The dashboard stays usable with partial data; individual panels show
   // their own empty / loading states while slower requests land.

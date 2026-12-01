@@ -293,25 +293,35 @@ def _detail(store, args):
                     row[key] = {"clawmetry.history.content_limited": True} if key == "attributes" else "[Unavailable: exceeds history content limit]"
         return dict(protocol=PROTOCOL, available=bool(rows), span=rows[0] if rows else None,
                     content_limit_bytes=65536, message="Large or withheld content may be unavailable.")
-    from routes.tracing import _build_spans_from_store, _summarize_spans, _build_agent_graph
-    truncated = len(rows) > 2000
-    spans, roots = _build_spans_from_store(rows[:2000])
-    summary_rows = store._fetch("SELECT " + ",".join(TRACE_COLUMNS) +  # nosec B608 - TRACE_COLUMNS is a module constant; request values bind below
+    summary_rows = store._fetch("SELECT " + ",".join(TRACE_COLUMNS) +  # nosec B608 - fixed constant columns
         " FROM application_history_traces WHERE agent_type=? AND trace_id=?", params[:2])
-    summary = _summarize_spans(args["trace_id"], spans)
-    if summary_rows:
-        full = dict(zip(TRACE_COLUMNS, summary_rows[0]))
+    full = dict(zip(TRACE_COLUMNS, summary_rows[0])) if summary_rows else None
+    return format_trace_detail(rows[:2000], full, args["trace_id"],
+                               coverage=dict(connected_node=True, truncated=len(rows)>2000, detail_is_current=True))
+
+
+def format_trace_detail(rows, full, trace_id, *, coverage, now=None):
+    """One renderer contract for connected reads and acknowledged archives.
+
+    Callers supply bounded header rows. Content is loaded only for a selected
+    operation, so normalized trees never duplicate captured request bodies.
+    """
+    from routes.tracing import _build_spans_from_store, _summarize_spans, _build_agent_graph
+    spans, roots = _build_spans_from_store(rows)
+    summary = _summarize_spans(trace_id, spans)
+    if full:
+        start = full["start_ts"]
+        end = full.get("end_ts")
         summary.update(title=full["title"], agent_type=full["agent_type"], span_count=full["span_count"],
                        total_tokens=full["token_count"], total_cost_usd=full["cost_usd"],
                        tokens_recorded=bool(full["tokens_recorded_spans"]), cost_recorded=bool(full["cost_recorded_spans"]),
                        model=full["model"], model_count=full["model_count"], error_count=full["error_count"],
-                       start_ms=round(full["start_ts"]*1000),
-                       duration_ms=max(0, round((full["end_ts"]-full["start_ts"])*1000)),
+                       start_ms=round(start*1000),
+                       duration_ms=max(0, round((end-start)*1000)) if end is not None else None,
                        status="error" if full["error_count"] else "ok")
-    return dict(protocol=PROTOCOL, available=bool(rows), trace_id=args["trace_id"], summary=summary,
+    return dict(protocol=PROTOCOL, available=bool(rows), trace_id=trace_id, summary=summary,
                 spans=spans, root_span_ids=roots, agent_graph=_build_agent_graph(spans), source="spans",
-                coverage=dict(connected_node=True, truncated=truncated, detail_is_current=True),
-                as_of_ms=round(time.time()*1000))
+                coverage=dict(coverage), as_of_ms=round((time.time() if now is None else now)*1000))
 
 
 def invalidate_history(store):

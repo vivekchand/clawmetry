@@ -49,3 +49,160 @@ Archive publisher prepares durable ciphertext before upload, acknowledges every 
 A million-span/high-cardinality fixture used 609 MB of DuckDB memory for a one-day grouped query. Implement the blueprint's measured fallback: `application_history_traces` is updated inside span write transactions for old and new trace identities, bootstrapped once on the daemon writer. Reads use that prepared index. Existing IDs recoverable from redacted attributes are normalized in bounded checkpointed writer batches; missing legacy resource evidence remains ungrouped.
 
 Reuse ClawMetry's existing dark surfaces, Inter/body typography and semantic text/border variables. A compact Sessions/Traces control sits beside the existing time picker; its opt-in Today/Yesterday choices use local calendar boundaries. One request row leads with its operation and time, with aligned duration/token/cost details. Mobile rows stack those details. No new top-level tab or background poller. Whole-conversation scope and partial results are visible next to dates. Trace trees load bounded headers first, then one selected operation's bounded payload.
+
+## Archive storage implementation detail
+
+The archive companion uses a dedicated private GCS bucket in the existing Cloud
+Run region. `requests` and a cached metadata-server OAuth access token provide the
+JSON API adapter; no new runtime dependency or static credential. Immutable PUT
+first reserves a fixed content-free marker using `ifGenerationMatch=0`; every
+ciphertext write uses its durably acknowledged nonzero generation. Generations stay strings. A create conflict is idempotent only
+when stored ciphertext hash and length match. Provider errors return typed bounded
+failures without logging response bodies or tokens.
+
+Each object is bounded and stores opaque owner/node/epoch/object routing plus
+lifecycle expiry. Content, application identity, dates, conversation IDs and index
+contents remain encrypted. Metadata reads validate size/expiry before downloading
+a generation-pinned object. No presigned/direct uploads bypass cloud ownership.
+
+Ordinary logged PostgreSQL archive-scope rows fence mutations and revocation:
+admission and ready phases revalidate the scope under its row lock; provider I/O
+happens between committed phases. Deletion takes that scope lock,
+revokes the epoch and records an independent durable cleanup job before removing
+account/node rows. Cleanup jobs/tombstones survive generic account purge. A dedicated
+bucket has public access prevention and uniform access; soft delete/versioning and
+object lifecycle behavior must be explicitly tested before any live guarantee.
+
+Publication is child pages first, encrypted head CAS last. Exact prepared ciphertext
+and acknowledgements are persisted in the daemon-owned outbox. Discovery uses a
+fixed catalog/application/UTC-day index layout, with bounded immutable continuation
+pages and trace details. A writer-owned dirty trace sequence covers corrections,
+clock changes, deletions/moves and old/new date partitions. Published reference state
+is retained locally so index compaction can reuse acknowledged details without
+rereading payloads or extending expiry. Publication checkpoints advance only after
+verified head acknowledgement. Network work never holds a DuckDB transaction.
+
+### Interrupted-upload deletion fence
+
+A provider timeout is ambiguous and a grace period is not proof of cancellation.
+Before network activity, commit each opaque admitted target in logged metadata.
+Reserve its key using only a fixed content-free marker with generation precondition
+zero. Persist the acknowledged reservation generation in a separate committed phase.
+Reacquire/revalidate the scope lock before sending any ciphertext; every ciphertext
+write, including initial heads, requires a nonzero generation precondition.
+
+Revocation blocks further admissions/retries. Cleanup deletes the current generation
+of every admitted target and retries generation conflicts. Deleting a generation
+permanently invalidates all older admitted ciphertext CAS writes. A delayed zero-
+precondition request can create only a content-free reservation under a new generation,
+which cannot satisfy a stale ciphertext precondition. Report ciphertext removal and
+marker cleanup separately; a single empty listing is not proof of future absence.
+
+This design follows Google's unique-generation and conditional-write contracts:
+https://docs.cloud.google.com/storage/docs/request-preconditions and
+https://docs.cloud.google.com/storage/docs/metadata. Provider checksum validation is
+transport integrity, distinct from authenticated archive encryption:
+https://docs.cloud.google.com/storage/docs/data-validation.
+
+### Durable catalog pointer refinement
+
+Use immutable ciphertext objects for catalogs as well as child pages. The logged
+scope row owns an opaque root object ID and monotonic publication revision.
+Publishing checks that the referenced object is acknowledged ready, then performs
+an expected-revision update under the same scope lock. This replaces a mutable
+GCS head with PostgreSQL CAS; no plaintext index is introduced. An ambiguous
+publication response can be reconciled against the exact opaque root ID/revision.
+Provider generation fencing still applies to every ciphertext object.
+
+### Publisher journal and bounded object preparation
+
+Reuse the activity/security worker patterns, not `sync_dlq`: the latter retains
+plaintext payloads, re-encrypts on retry and eventually drops failures. Archive
+objects retain exact ciphertext and original expiry until acknowledgement.
+
+A transactional counter plus store epoch records changed app/trace identities
+inside `_refresh_history_traces_locked`. Coalesce to the latest revision per
+identity; explicit disappearing identities remain tombstones. Bounded bootstrap
+walks the prepared trace index by application/start/trace and never uses a wall
+clock as the source checkpoint. One explicit publishing binding is resumed; a
+revoked binding never auto-enables a new epoch.
+
+Immutable discovery partitions are catalog -> application -> UTC day -> UTC
+minute -> bounded chronological index pages -> bounded trace objects. Rebuilding
+only affected minutes avoids repeatedly rewriting a high-cardinality day. Page
+size, payload totals and trace operation counts remain bounded and coverage says
+when content was omitted. A local published-reference table permits later index
+rebuilds without extending object expiry or rereading old trace payloads.
+
+Commit each prepared publication's exact ciphertext, object hashes, expiry,
+source cutoff and proposed reference/directory changes together. Upload children
+before the root; validate every ready receipt. Only a matching committed remote
+root revision permits the local reference/checkpoint transaction. A newer source
+revision remains pending after an older publication acknowledges. Privacy
+rewrites and superseded objects require durable retirement after replacement
+publication; old ciphertext must not remain fetchable merely because its hash is
+known. Every network operation honors the existing cloud/content egress gates.
+
+
+Bounded directory trees refine the initial flat minute plan (ADR-006). Each page
+has128leaf records or64ordered child references; changed paths split as needed.
+This prevents a high-volume minute from making every subsequent publication
+unpublishable. Protocol normalization is frozen across Python3.12/3.14 (ADR-007).
+
+
+Retention follows ADR-008admission cohorts. Move current-cap enforcement inside
+the authenticated new-admission transaction, after existing-target lookup. Rebuild
+only unadmitted incompatible prepared graphs, keeping published reference baseline.
+Expose current admission cap in scope metadata. Browser accumulates minimum
+expiry across every opened directory/detail path. Reuse existing internal cron
+authentication for one scheduled bounded cleanup drain; background kicks and the
+existing six-hour thread are opportunistic because Cloud Run request-based CPU
+does not guarantee background progress.
+
+
+ADR-009fixes the reviewed cohort-discoverability issue: persist local parent
+edges atomically with acknowledged directory changes, select two expiring paths
+under the capture boundary, renew only those paths and ancestors, reuse immutable
+detail receipts, and prune expired index entries. Trigger preparation on due
+renewal even with no source changes. Add source head/cutoff coverage and actual
+90-to7day clock-advance tests. No server plaintext graph or date index is added.
+
+
+### Saved-view and delivery verification increment
+
+- Reuse the existing tracer, OTLP mapper, writer and tree renderer in a separate
+  private read-only saved-history page. Do not fabricate a live-node row or empty
+  health snapshot for a TTL-removed source. App discovery decrypts the catalog.
+- Preserve raw-token and cookie/session fleet flows with a same-origin POST body
+  credential handoff; chosen actor and fresh view ACL must agree. Keep credentials
+  out of navigation/referrer URLs and never replace another cookie account.
+- Enforce exact floating timestamp membership/order, full Unicode ID bounds,
+  decoded/result budgets, unique immutable cursors and final async lease checks.
+  Carry omission/conversation preparation coverage honestly across root splits.
+- Runtime setup has writer-owned intent CAS before network, per-send intent and
+  source/account/key/endpoint checks, resumable local pause, explicit restart and
+  strict status errors. Old workers cannot overwrite a newer setup status.
+- Verify archive bytes/generation deletion on the actual private regional provider.
+  Extend the existing owned candidate-account browser gate with an actual local
+  classifier export and publication, source exit, saved sessions/requests/detail,
+  responsive screenshots, no source subscription and raw-token fleet handoff.
+  Use the published pinned wheel; transfer no customer key to CI.
+
+
+ADR-011 adds explicit fresh-receipt resume after authentication-key rotation,
+preserving the acknowledged head and exact pending graph. After first opt-in,
+continue local coalesced identity journaling during revoked upload intervals so
+updates and deletions cannot be skipped on resume. Never-configured installs
+remain free of archive journaling. Regression checks cover warm and reinitialized
+process caches, changed payloads, deleted traces, and conflicting remote receipts.
+
+
+ADR-012 adds plan-neutral account-wide archive admission safety limits before
+writes are activated. Reuse authoritative opaque target size/stage/admitted_at
+metadata rather than introduce a second counter ledger. Serialize new admissions
+under a canonical-account advisory lock across nodes and linked credentials. Indexed,
+bounded retained and UTC-day sums/counts include pending and unconfirmed removals;
+exact retries bypass new-admission checks. Confirmed removal automatically releases
+retained capacity; daily intake is not refunded. Measure the bounded query at the
+configured object ceiling before accepting the source cost. Capacity429preserves
+local outbox, baseline, consent, reads and cleanup. No commercial-tier changes.

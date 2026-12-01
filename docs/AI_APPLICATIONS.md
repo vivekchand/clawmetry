@@ -100,12 +100,55 @@ Trees show at most 2,000 operations; complete request totals remain separate.
 One selected operation's content is loaded on demand, with a 64 KiB limit per
 content field and an explicit marker for oversized content.
 
-Hosted historical queries require the source machine's collector to be running.
-Both query arguments and results are encrypted with its key. A cached answer is
-labeled with its as-of time; the short query cache is not durable offline history.
-If the machine is offline and no answer is cached, reconnect it to read more.
-This milestone does not promise an offline archive or recover pruned/uncaptured
-requests. Existing recent-snapshot viewing remains a separate bounded source.
+Hosted connected queries encrypt both their arguments and results with the
+machine key. A cached answer has its own as-of label and is distinct from a
+saved archive. Without an acknowledged archive or cached answer, the collector
+must be online to answer historical queries.
+
+### Save encrypted history for offline viewing
+
+On a connected machine, enable publishing explicitly:
+
+```sh
+clawmetry history enable
+clawmetry history status
+```
+
+The hosted deployment must support encrypted archives. A self-hosted cloud
+requires its private archive storage and maintenance service to be configured.
+The ordinary local dashboard keeps working without cloud publishing.
+
+Open **Saved history** in the hosted fleet to choose an acknowledged machine
+archive. It remains separate from live health and controls, including when a
+quiet machine no longer appears in the live fleet. Unlock it with the key that
+published it, choose an application, then use Sessions, Traces and the shared
+date controls. Current activity uses the connected collector; historical ranges
+can use an acknowledged archive. Source and as-of labels distinguish them.
+
+The publisher captures bounded batches, uploads encrypted immutable pages, and
+advances coverage only after acknowledgement. Recorded content stays encrypted
+along with application names, dates, conversation IDs and indexes. Preparation
+and upload lag are visible; an archive does not recover pruned or uncaptured
+requests. Archive details keep at most 128 operations with 32 KiB per content
+field, plus byte limits and explicit omission markers. Connected detail limits
+above are separate.
+
+New uploads use the workspace's current retention cap. Existing admissions keep
+their original absolute expiry, including after a plan change. Repeated uploads
+and directory renewal do not extend a trace's expiry. The saved view reports
+the earliest expiry on its required lookup path; source machines renew directory
+paths while online. A key, account or destination change pauses publishing until
+explicit setup. A fresh setup never silently changes an archive generation.
+
+```sh
+clawmetry history pause
+```
+
+Pause stops new publishing and preserves already uploaded pages until their
+original expiry or explicit account/source data removal. Normal enable resumes
+the acknowledged binding. The explicit `enable --restart` recovery option replaces
+the archive and queues removal of its previous uploaded pages; use it only when
+that reset is intended. Lost encryption keys cannot be recovered by the cloud.
 
 
 ## Instrument your own work

@@ -90,13 +90,17 @@
     }
     var coverage = document.getElementById('trace-coverage');
     coverage.hidden=false;
-    var text = (data.retrieval_source === 'query_cache' ? 'Cached answer from the machine · As of ' : (window.CLOUD_MODE ? 'From the connected machine · As of ' : 'From this machine · As of ')) + new Date(data.as_of_ms).toLocaleString() + '. ';
+    var text = (data.retrieval_source === 'encrypted_archive' ? 'Saved encrypted history · As of ' : data.retrieval_source === 'query_cache' ? 'Cached answer from the machine · As of ' : (window.CLOUD_MODE ? 'From the connected machine · As of ' : 'From this machine · As of ')) + new Date(data.as_of_ms).toLocaleString() + '. ';
     text += new Date(data.period.since_ms).toLocaleString() + ' to ' + new Date(data.period.until_ms).toLocaleString() + ' (end excluded). ';
     text += state.whole ? 'Whole retained conversation. ' : 'Totals cover the selected period. ';
     if (data.truncated) text += 'Partial results: narrow the date range for complete totals. ';
     if (!data.history_index_complete) text += 'Older trace summaries are still being prepared. ';
     if (!data.conversation_backfill_complete) text += 'Older conversation IDs are still being checked. ';
     if (data.ungrouped_traces) text += data.ungrouped_traces + ' requests have no confirmed conversation ID. ';
+    if (data.retrieval_source === 'encrypted_archive') {
+      text += data.message + ' ';
+      if (data.archive_expires_at) text += 'This lookup path is available until ' + new Date(data.archive_expires_at*1000).toLocaleString() + ' unless removed earlier. ';
+    }
     text += 'Earlier or uncaptured data may be unavailable. Refresh to check for new activity.';
     coverage.textContent=text;
   }
@@ -106,7 +110,7 @@
     if (window._traceDetailController) window._traceDetailController.abort();
     window._traceRequestGeneration = (window._traceRequestGeneration || 0) + 1;
     window._traceData = null;
-    window._traceSpanCache = {};
+    window._traceSpanCache = Object.create(null);
     var app = _cmRuntimeFilter();
     if (state.app !== app) { state.app=app; state.view='traces'; state.conversation=null; state.whole=false; }
     var generation=++state.generation;
@@ -117,7 +121,7 @@
     if (!box) return;
     var oldCoverage=document.getElementById('trace-coverage');
     if (oldCoverage) { oldCoverage.hidden=true; oldCoverage.textContent=''; }
-    box.replaceChildren(element('p', window.CLOUD_MODE ? 'Requesting retained history from your machine. Keep sync running; this can take up to a minute.' : 'Loading retained history…', 'app-history-empty'));
+    box.replaceChildren(element('p', window.CLOUD_MODE ? 'Loading saved history or requesting the connected machine. This can take up to a minute.' : 'Loading retained history…', 'app-history-empty'));
     if (!more) {
       state.items=[];
       state.args=Object.assign({agent_type:app, view:state.view, conversation_id:state.conversation, limit:50}, period());
@@ -140,7 +144,9 @@
     }
   }
   window.cmApplicationHistory = {load:load, detailUrl:function(traceId,spanId) {
+    var row=state.items.find(function(item){return item.trace_id===traceId;});
+    var start=row && Number.isSafeInteger(row.start_ms) ? row.start_ms : null;
     return endpoint({agent_type:_cmRuntimeFilter(), view:spanId ? 'span_detail' : 'trace_detail', trace_id:traceId,
-      span_id:spanId || null, since_ms:0, until_ms:8640000000000000, limit:50});
+      span_id:spanId || null, since_ms:start===null?0:Math.max(0,start-1), until_ms:start===null?8640000000000000:start+1, limit:50});
   }};
 })();

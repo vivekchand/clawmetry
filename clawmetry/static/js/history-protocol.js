@@ -17,8 +17,7 @@
     return btoa(String.fromCharCode.apply(null, value)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
   async function keyBytes(value) {
-    try { var raw = bytes(value); if ([16,24,32].indexOf(raw.length) >= 0) return raw; } catch (_) {}
-    return new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+    return root.CMNodeKey.normalize(value);
   }
   async function seal(args, secret, node, nonce) {
     var raw = await keyBytes(secret);

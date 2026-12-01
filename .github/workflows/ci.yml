@@ -1748,7 +1748,9 @@ jobs:
           "
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "20"
+          # Node 20 accepts concatenated gzip, unlike browsers and WHATWG.
+          # Fixed upstream: nodejs/node#58247; test the browser contract.
+          node-version: "24.22.2"
       - name: Run the OTLP receiver suite
         run: |
           python3 -m pytest \
@@ -1772,6 +1774,12 @@ jobs:
             tests/test_application_history.py \
             tests/test_application_history_dates.py \
             tests/test_history_protocol.py \
+            tests/test_application_archive_store.py \
+            tests/test_application_archive_protocol.py \
+            tests/test_application_archive_index.py \
+            tests/test_application_archive_builder.py \
+            tests/test_application_archive_transport.py tests/test_application_archive_service.py tests/test_application_archive_reader.py tests/test_trace_renderer_untrusted_text.py tests/test_application_archive_workspace.py \
+            tests/test_application_archive_publisher.py \
             -q
           # NOT listed: tests/test_e2e_otlp_ingest.py -- it drives a LIVE
           # dashboard over HTTP (BASE_URL), which this job does not boot. It
@@ -2071,6 +2079,7 @@ jobs:
           python3 -m pytest \
             tests/test_e2e.py::TestTabsLoad \
             tests/test_e2e_oss_all_tabs.py \
+            tests/test_archive_compression_browser.py \
             tests/test_assistant_evidence_browser.py \
             tests/test_node_activity_browser.py \
             tests/test_trial_offer_browser.py \

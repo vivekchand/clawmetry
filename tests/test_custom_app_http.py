@@ -251,6 +251,11 @@ def test_generic_app_inventory_has_unknown_usage_and_observed_status(tmp_path, m
     assert 'not whether' in state['tip']
 
 
+def _trace_encoding_helpers(source):
+    return '\n'.join(line for line in source.splitlines()
+                     if any(line.startswith('function '+name+'(') for name in ('escHtml','escAttr','attrJsStr')))
+
+
 @pytest.mark.parametrize('known,total,expected',[(False,0,'Not reported'),(True,0,'>0</span>'),(True,46,'>46</span>'),(True,1500,'1.5K')])
 def test_trace_list_distinguishes_missing_usage_from_explicit_zero(known,total,expected):
     source=(Path(__file__).parents[1]/'clawmetry/static/js/app.js').read_text()
@@ -258,10 +263,10 @@ def test_trace_list_distinguishes_missing_usage_from_explicit_zero(known,total,e
     row={'trace_id':'a','tokens_recorded':known,'total_tokens':total,'cost_recorded':False}
     script='''
 const window=global,box={innerHTML:''};window._allTraces=[ROW];
-const document={getElementById:()=>box},escHtml=value=>value,_traceFmtDur=()=>'';
+const document={getElementById:()=>box},_traceFmtDur=()=>'';
 FUNCTION
 _renderTraceRows();console.log(JSON.stringify(box.innerHTML));
-'''.replace('ROW',json.dumps(row)).replace('FUNCTION',function)
+'''.replace('ROW',json.dumps(row)).replace('FUNCTION',_trace_encoding_helpers(source)+'\n'+function)
     result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
     html=json.loads(result.stdout)
     assert expected in html
@@ -313,11 +318,12 @@ def test_trace_span_renders_small_positive_usage_without_rounding_to_zero():
 const window={_traceCollapsed:{}},el={innerHTML:''};
 const document={getElementById:()=>el};
 const _traceColor=()=>'',_traceCost=s=>s.cost||0,_traceTokens=s=>s.tokens||0;
-const _traceIcon=()=>'',_traceFmtDur=()=>'',escHtml=s=>s;
+const _traceIcon=()=>'',_traceFmtDur=()=>'';
+HELPERS
 function _traceRenderTreeGantt(spans, roots)FUNCTION
 _traceRenderTreeGantt([{span_id:'a',name:'generate answer',start_ms:0,duration_ms:2,tokens:46}],['a']);
 console.log(el.innerHTML);
-""".replace('FUNCTION',function)
+""".replace('FUNCTION',function).replace('HELPERS',_trace_encoding_helpers(source))
     result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
     assert '>46</span>' in result.stdout
     assert '0.0K' not in result.stdout

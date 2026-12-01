@@ -12802,7 +12802,13 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
                 payload = _render_transcript_page(_local_dispatch(shape, args), args)
             else:
                 payload = _local_dispatch(shape, args)
-            blob = encrypt_payload(payload, enc_key)
+            # History has a versioned cross-runtime normalization contract.
+            if shape == "application_history":
+                from clawmetry.history_protocol import result_key
+                response_key = result_key(enc_key)
+            else:
+                response_key = enc_key
+            blob = encrypt_payload(payload, response_key)
             _post("/ingest/cache", {
                 "node_id": node_id,
                 "id": qid,
@@ -26379,6 +26385,13 @@ def run_daemon() -> None:
             log.info("local query server: listening on 127.0.0.1:%d", _ls_port)
     except Exception as _e:
         log.warning("local query server: failed to start: %s", _e)
+
+    # Archive publishing is independent of collection and disabled until explicit setup.
+    try:
+        from clawmetry.application_archive_service import start as _start_application_archive
+        _start_application_archive(_startup_store,load_config)
+    except Exception:
+        log.warning("Encrypted history publisher could not start. Collection continues.")
 
     # Node metrics must not wait for cloud I/O or a long session backfill.
     try:

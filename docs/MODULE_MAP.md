@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-352 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+361 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -161,6 +161,15 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/alert_evaluator.py` | large | Local alert-rule evaluator — pure logic, no I/O (PRD #779 PR-D part 2). |
 | `clawmetry/apikeys.py` | medium | scoped, revocable read keys for custom UIs. |
 | `clawmetry/apikeys_public.py` | small | read-side helpers for the keyed public API. |
+| `clawmetry/application_archive_builder.py` | small | Prepare immutable encrypted pages from one coherent writer capture. |
+| `clawmetry/application_archive_capture.py` | small | Bounded raw capture on the daemon writer, decoding after its lock is released. |
+| `clawmetry/application_archive_index.py` | small | Bounded copy-on-write ordered archive directories; no network or SQL here. |
+| `clawmetry/application_archive_limits.py` | small | Archive preparation budgets, distinct from invalid identities or source races. |
+| `clawmetry/application_archive_protocol.py` | small | Bounded encrypted archive pages shared with the browser reader. |
+| `clawmetry/application_archive_publisher.py` | small | One bounded archive advance; the daemon worker owns scheduling and opt-in. |
+| `clawmetry/application_archive_service.py` | small | Explicit archive setup and a bounded daemon publisher, using its one writer. |
+| `clawmetry/application_archive_store.py` | medium | Writer-owned archive journal and exact-ciphertext publication outbox. |
+| `clawmetry/application_archive_transport.py` | small | Bounded archive HTTP transport; explicit opt-in is enforced by its caller. |
 | `clawmetry/application_history.py` | medium | Bounded application history projections, independent of legacy sessions. |
 | `clawmetry/approval_binding.py` | small | Strict invocation identity shared by approval readers and writers. |
 | `clawmetry/approval_events.py` | small | The public seam between approvals and whoever delivers them. |
