@@ -37,13 +37,13 @@
 - [x] Connected query/session/date milestone reviewed, merged and published0.12.952.
 - [x] Installed real two-request session and recorded older native history verified.
 - [x] Hosted952promotion and actual encrypted history relay proof (PR2826merged aa1811f1ad, deploy46653052242success).
-- [ ] New actual hosted browser screenshot (native CUA window unavailable; extension requires desktop update).
+- [x] Actual production browser screenshots: source-offline classifier, desktop/mobile and fleet handoff; zero console errors. Native CUA remains unavailable, so the repository acceptance uses a fresh owned unbilled account.
 - [x] Durable journal/outbox foundation independently approved.
 - [x] Cross-runtime crypto foundation independently approved.
 - [x] Bounded capture/tree/builder foundation independently approved.
 - [x] Private provider/strict claim/lifecycle foundation independently approved.
-- [ ] Publisher/controller/retention/worker and offline browser integration.
-- [ ] Actual private provider and source-offline acknowledged-history proof.
+- [x] Publisher/controller/retention/worker and offline browser integration; deployed953 browser path verified. Installed stale-discovery startup follow-up is under release acceptance.
+- [x] Actual private provider and source-offline acknowledged-history proof; real Scheduler completedHTTP200 and owned provider object returned404 after expiry.
 
 ### Implementation
 
@@ -51,13 +51,13 @@
 - [x] Tests added or updated for changed behavior
 - [x] Documentation, generated files, fixtures, migrations, or config updated where relevant
 
-- [ ] **Certification: Phase 2 complete. Proceeding to Phase 3.**
+- [x] **Certification: Phase 2 complete. Proceeding to Phase 3.**
 
 ## Phase 3: Review And Verification
 
 ### Review
 
-- [ ] Review subagent spawned per `execution/review-phase.md` and returned a verdict
+- [x] Review subagent spawned per `execution/review-phase.md` and returned a verdict; latest writer-startup source APPROVED with33 independent checks.
 - [ ] All acceptance criteria from the Work Order and linked requirements are satisfied
 - [ ] Architecture is aligned with linked blueprints, or documented drift is accepted
 - [ ] Exploratory pass on user-visible or external behavior — not only automated tests; for browser apps, use browser-based testing if available. Brief notes in `review-log.md` or evidence.
