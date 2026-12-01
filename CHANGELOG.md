@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Added: application sessions and historical tracing (#6788)
+
+- Browse requests by Now, Today, Yesterday, rolling periods or an exact date range. Explicit conversation identifiers group related requests into Sessions without treating generated request identifiers as conversations.
+- Open a session, request and operation with complete trace boundaries, nullable usage and clear preparation, truncation and freshness coverage. Late responses cannot replace a newer selection.
+- Hosted history requests and results are encrypted with the node key. Connected history needs the source machine online; a recent query cache is not an offline archive.
+- Prepared writer-owned indexes keep historical reads bounded. Storage, migration, privacy, query, cryptographic interoperability and browser regressions passed, alongside all required feature CI checks.
+
 ### Fixed: discover custom applications in installed dashboards (#6784)
 
 - Custom application discovery now crosses the daemon JSON transport correctly, preserving the application label, trace count and reported usage in the runtime dropdown and inventory.
