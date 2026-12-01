@@ -13998,7 +13998,9 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             LEFT JOIN team_mapping tm
                 ON tm.key_type = 'runtime' AND tm.key_value = rs.runtime
             WHERE COALESCE(rs.last_activity, rs.started_at) >= ?
-              AND (rs.runtime IS NULL OR rs.runtime NOT LIKE 'gateway:%')
+              AND (rs.runtime IS NULL
+                   OR (rs.runtime NOT LIKE 'gateway:%'
+                       AND rs.runtime != 'litellm_gateway'))
             GROUP BY 1, 2
             ORDER BY cost_usd DESC
             """,
