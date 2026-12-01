@@ -209,7 +209,7 @@ def _generate(mode, credential, system, prompt):
           data=json.dumps(payload).encode(), method="POST",
           headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": credential})
     try:
-        with urllib.request.urlopen(req, timeout=65) as response:
+        with urllib.request.urlopen(req, timeout=65) as response:  # nosec B310 - https literal
             result = json.load(response)
         content = "".join(b.get("text", "") for b in result.get("content", []) if b.get("type") == "text")
         if not content:

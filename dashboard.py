@@ -3139,7 +3139,7 @@ def _send_telegram_alert(message):
             data=payload,
             headers={"Content-Type": "application/json"},
         )
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=10)  # nosec B310 - https literal
     except Exception as e:
         print(f"Warning: Direct Telegram alert failed: {e}")
 
@@ -7139,7 +7139,7 @@ def get_public_ip():
         return None
     try:
         import urllib.request
-        return urllib.request.urlopen("https://api.ipify.org", timeout=2).read().decode().strip()
+        return urllib.request.urlopen("https://api.ipify.org", timeout=2).read().decode().strip()  # nosec B310 - https literal
     except Exception:
         return None
 
@@ -10378,7 +10378,7 @@ def _detect_channel_status():
                         f"https://api.telegram.org/bot{tg_token}/getMe", method="GET"
                     )
                     req.add_header("User-Agent", "ClawMetry/1.0")
-                    with _ur.urlopen(req, timeout=4) as resp:
+                    with _ur.urlopen(req, timeout=4) as resp:  # nosec B310 - https literal
                         data = json.loads(resp.read())
                     if data.get("ok"):
                         bot_name = data.get("result", {}).get("username", "")
@@ -11622,7 +11622,7 @@ def _detect_ollama():
         import urllib.request
 
         req = urllib.request.Request("http://localhost:11434/api/version", method="GET")
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        with urllib.request.urlopen(req, timeout=2) as resp:  # nosec B310 - loopback literal
             if resp.status == 200:
                 return True
     except Exception:

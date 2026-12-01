@@ -7613,7 +7613,7 @@ def _detect_ollama_for_heartbeat():
         import json as _json
 
         req = urllib.request.Request("http://localhost:11434/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=3) as resp:  # nosec B310 - loopback literal
             if resp.status == 200:
                 result["running"] = True
                 data = _json.loads(resp.read())
@@ -9394,7 +9394,7 @@ def _probe_claude_limits():
                 "Authorization": "Bearer " + token,
             })
         try:
-            resp = _ur.urlopen(req, timeout=_LIMITS_TIMEOUT_S)
+            resp = _ur.urlopen(req, timeout=_LIMITS_TIMEOUT_S)  # nosec B310 - https literal
             hs = {k.lower(): v for k, v in dict(resp.headers).items()}
         except Exception as e:
             # Rate-limited (429) STILL carries the headers -- that's the

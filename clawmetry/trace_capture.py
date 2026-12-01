@@ -415,7 +415,7 @@ def infer_pr(repo: str, timeout: int = 15) -> str | None:
             "Accept": "application/vnd.github+json",
             "User-Agent": "clawmetry-trace",
         })
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - https literal
             rows = _json.loads(resp.read().decode("utf-8", "replace"))
         if isinstance(rows, list) and rows:
             return str(rows[0].get("number") or "") or None

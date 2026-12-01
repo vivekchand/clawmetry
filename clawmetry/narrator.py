@@ -174,7 +174,7 @@ def narrate(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:  # nosec B310 - https literal
             data = json.loads(resp.read().decode())
         blocks = data.get("content") or []
         text = "".join(

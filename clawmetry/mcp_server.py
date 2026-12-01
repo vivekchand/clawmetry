@@ -79,7 +79,7 @@ def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT_SECS) as resp:
+        with urllib.request.urlopen(req, timeout=_TIMEOUT_SECS) as resp:  # nosec B310 - loopback literal
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         try:

@@ -611,7 +611,7 @@ def _synthesize_via_anthropic(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=SYNTHESIS_TIMEOUT_SECS) as resp:
+    with urllib.request.urlopen(req, timeout=SYNTHESIS_TIMEOUT_SECS) as resp:  # nosec B310 - https literal
         data = json.loads(resp.read().decode("utf-8"))
     blocks = data.get("content") or []
     parts = [b.get("text", "") for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
