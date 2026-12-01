@@ -208,3 +208,23 @@ requests, operation content, mobile layout and raw-token fleet handoff. It uses
 fresh test keys in memory and the exact published wheel. Customer keys stay local.
 The current desktop browser control remains unavailable; do not manufacture a
 hosted screenshot or mark overall WO acceptance complete from component tests.
+
+
+## Follow-up recovery and required-gate fixes
+
+The new fresh-resume regression failed twice before the journal fix: both warm
+and reinitialized process caches omitted an updated trace and a deleted trace
+after local revocation. ADR-011 retains coalesced local journal tracking after
+first explicit opt-in and requires a fresh authorized active-scope receipt to
+resume the exact baseline/pending head. Direct/conflicting resume stays rejected.
+All195focused history/archive/custom-application/cold-boot checks now pass.
+
+Initial PR6795required CI found an old boot harness without browser `window` and
+two Bandit constant-identifier SQL annotations attached to closing rather than
+opening source lines. The harness now declares its browser context; parameterized
+SQL remains unchanged, with the fixed-column explanation on the analyzed lines.
+CodeQL treated local SHA256API-token identity binding as password hashing. Use
+a domain-separated HKDF-SHA256API-token fingerprint, separate from encryption or
+remote account identity; invalid/missing credentials are rejected. Local Bandit
+reports no medium/high findings in the three changed implementation files.
+Fresh independent recovery-component review remains pending at this checkpoint.

@@ -187,3 +187,11 @@ renewal even with no source changes. Add source head/cutoff coverage and actual
   classifier export and publication, source exit, saved sessions/requests/detail,
   responsive screenshots, no source subscription and raw-token fleet handoff.
   Use the published pinned wheel; transfer no customer key to CI.
+
+
+ADR-011 adds explicit fresh-receipt resume after authentication-key rotation,
+preserving the acknowledged head and exact pending graph. After first opt-in,
+continue local coalesced identity journaling during revoked upload intervals so
+updates and deletions cannot be skipped on resume. Never-configured installs
+remain free of archive journaling. Regression checks cover warm and reinitialized
+process caches, changed payloads, deleted traces, and conflicting remote receipts.

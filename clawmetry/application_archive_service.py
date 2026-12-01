@@ -19,6 +19,16 @@ _started=False
 _start_lock=threading.Lock()
 
 
+def account_fingerprint(token):
+    """Domain-separated local identity for a high-entropy API token, not a password verifier."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    if not isinstance(token,str) or not token or len(token)>4096:
+        raise ValueError('Reconnect this machine before enabling history.')
+    return HKDF(algorithm=hashes.SHA256(),length=32,salt=None,
+                info=b'clawmetry/archive/auth-binding/v1').derive(token.encode()).hex()
+
+
 def namespace(binding):
     return hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
@@ -29,21 +39,21 @@ def configure(store,config_provider,*,restart=False):
     setup=store.archive_begin_setup()
     if not isinstance(setup,dict) or not setup.get('intent'):raise ValueError('The collector did not acknowledge a fresh setup intent.')
     initial=config_provider()
-    account=hashlib.sha256(initial.get('api_key','').encode()).hexdigest()
+    account=account_fingerprint(initial.get('api_key'))
     node=initial.get('node_id');version=key_version(initial.get('encryption_key'),node)
     endpoint=ingest_url()
     def current():
         if store.get_node_setting(INTENT)!=setup['intent']:raise ArchiveTransportError(reason='local_pause')
         value=config_provider()
-        if (hashlib.sha256(value.get('api_key','').encode()).hexdigest()!=account or value.get('node_id')!=node
+        if (account_fingerprint(value.get('api_key'))!=account or value.get('node_id')!=node
                 or key_version(value.get('encryption_key'),node)!=version):raise ArchiveTransportError(409)
         return value
     client=ArchiveClient(current,endpoint)
     previous=store.get_node_setting(SETTING) or store.get_node_setting(LAST)
     old=json.loads(previous) if previous else None
     epoch=old['binding']['epoch'] if restart and old else None
-    if old and restart and (old['account_hash']!=account or old['binding']['node_id']!=node or old['binding']['endpoint']!=endpoint):
-        raise ValueError('This restart belongs to another machine, account or destination. Reconnect its original account first.')
+    if old and restart and (old['binding']['node_id']!=node or old['binding']['endpoint']!=endpoint):
+        raise ValueError('This restart belongs to another machine or destination. Reconnect its original destination first.')
     consent=client.consent()
     receipt=client.enable(node,version,consent_version=consent,restart=restart,expected_epoch=epoch)
     current()
@@ -51,7 +61,7 @@ def configure(store,config_provider,*,restart=False):
     binding.update(node_id=node,endpoint=endpoint)
     if binding['key_version']!=version:raise ValueError('The archive destination did not acknowledge this machine key.')
     connection={'binding':binding,'namespace':namespace(binding),'account_hash':account}
-    result=store.archive_configure(connection,setup['intent'])
+    result=store.archive_configure(connection,setup['intent'],receipt=receipt)
     if result!={'configured':True,'namespace':connection['namespace']}:
         raise ValueError('The collector did not acknowledge archive setup. Start or update it, then enable history again.')
     return {'state':'enabled','message':'Encrypted history publishing is enabled. Coverage appears after upload acknowledgement.',
@@ -71,7 +81,7 @@ def tick(store,config_provider):
             active=store.archive_changes(selected,limit=1)
             if active['binding']!=binding:raise ArchiveTransportError(409)
             value=config_provider()
-            if hashlib.sha256(value.get('api_key','').encode()).hexdigest()!=connection['account_hash']:
+            if account_fingerprint(value.get('api_key'))!=connection['account_hash']:
                 raise ArchiveTransportError(409)
             return value
         from clawmetry.application_archive_publisher import advance
@@ -104,7 +114,7 @@ def _command(args):
     class Writer:
         def get_node_setting(self,key):return local_store_via_daemon('get_node_setting',key=key)
         def archive_begin_setup(self):return local_store_via_daemon('archive_begin_setup')
-        def archive_configure(self,connection,intent):return local_store_via_daemon('archive_configure',connection=connection,intent=intent)
+        def archive_configure(self,connection,intent,receipt=None):return local_store_via_daemon('archive_configure',connection=connection,intent=intent,receipt=receipt)
         def pause(self):return local_store_via_daemon('archive_pause')
         def status(self):return local_store_via_daemon('archive_status')
     writer=Writer()

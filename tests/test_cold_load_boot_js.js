@@ -74,6 +74,7 @@ function fakeElement() {
 async function bootWith(currentTab) {
   const { c, bump } = counters();
   const sandbox = {
+    window: {},
     console,
     Promise,
     Date,

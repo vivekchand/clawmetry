@@ -285,3 +285,21 @@ credential URL or cookie-account replacement. Archive page API access remains GE
 only and fresh ACLs govern each object fetch. A repeatable candidate acceptance
 check uses an owned unbilled account and a real classifier/OTLP receiver, then
 closes the actual source before browser reads. Customer keys stay on their machine.
+
+
+### ADR-011: Fresh authorized resume preserves the source journal
+
+Authentication-key rotation can stop uploads without changing the encryption key
+or remote archive epoch. Resume requires a new explicit setup intent and a fresh
+authorized active-scope receipt. The acknowledged head must match the local
+baseline or the exact fully uploaded pending publication. Direct binding calls,
+stale intents, revoked remote scopes and conflicting heads cannot resume it.
+An explicit replacement remains a separate destructive restart action.
+
+Once an installation explicitly enables history, retain the coalesced local
+identity journal while uploads are paused or revoked, including across process
+restarts. Updates and disappearing identities stay transactional with source
+changes. This prevents a resumed baseline from overlooking updates or deletions
+during the upload gap. Never-configured installations do no journal maintenance.
+This local bookkeeping neither grants upload consent nor creates network traffic;
+every send still checks current intent, account, node, key and destination.

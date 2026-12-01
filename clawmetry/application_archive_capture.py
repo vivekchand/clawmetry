@@ -28,13 +28,13 @@ def capture_locked(conn, changes):
     content=','.join('CASE WHEN OCTET_LENGTH('+key+')<=32768 AND consumed<=524288 THEN '+key+' ELSE NULL END AS '+key for key in BLOBS)
     limited=','.join('(OCTET_LENGTH('+key+')>32768 OR (consumed>524288 AND '+key+' IS NOT NULL)) AS '+key+'_limited' for key in BLOBS)
     # Fixed local identifiers only; values and limits are bound parameters.
-    sql=('WITH chosen AS (SELECT * FROM spans WHERE agent_type=? AND trace_id=? '
+    sql=('WITH chosen AS (SELECT * FROM spans WHERE agent_type=? AND trace_id=? '  # nosec B608 - fixed local columns; all external values bind
          'ORDER BY start_ts,span_id LIMIT ?), bounded AS (SELECT *,SUM('+sizes+') '
          'OVER (ORDER BY start_ts,span_id ROWS UNBOUNDED PRECEDING) AS consumed FROM chosen) '
          'SELECT '+columns+','+content+','+limited+' FROM bounded ORDER BY start_ts,span_id')  # nosec B608 - fixed local columns; request values bind below
     for change in changes:
         args=[change['agent_type'],change['trace_id']]
-        summary=conn.execute('SELECT '+','.join(TRACE_COLUMNS)+' FROM application_history_traces '
+        summary=conn.execute('SELECT '+','.join(TRACE_COLUMNS)+' FROM application_history_traces '  # nosec B608 - constant column tuple, no external identifiers
                              'WHERE agent_type=? AND trace_id=?',args).fetchone()  # nosec B608 - constant column tuple
         rows=conn.execute(sql,args+[MAX_SPANS+1]).fetchall() if summary else []
         captures.append({'change':dict(change),'summary':dict(zip(TRACE_COLUMNS,summary)) if summary else None,

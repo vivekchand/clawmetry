@@ -114,9 +114,12 @@ def _binding(value):
 class ApplicationArchiveStoreMixin:
     def _record_application_archive_changes_locked(self,pairs,*,force=False):
         """Caller holds the source write transaction and lock. No wall clock."""
+        # After explicit opt-in, keep the coalesced local journal even while
+        # uploads are revoked. Fresh authorized resume needs updates/tombstones.
+        # Never-configured stores still incur no journal work or network.
         if not force:
             if not hasattr(self,'_archive_tracking'):
-                self._archive_tracking=bool(self._conn.execute("SELECT 1 FROM application_archive_bindings WHERE status<>'revoked' LIMIT 1").fetchone())
+                self._archive_tracking=bool(self._conn.execute("SELECT 1 FROM application_archive_bindings LIMIT 1").fetchone())
             if not self._archive_tracking:return
         pairs=sorted(set(pairs))
         if not pairs:
@@ -158,12 +161,12 @@ class ApplicationArchiveStoreMixin:
             self._archive_bind_locked(namespace,encoded)
         self.archive_seed(limit=500)
 
-    def _archive_bind_locked(self,namespace,encoded):
-        was_tracking=bool(self._conn.execute("SELECT 1 FROM application_archive_bindings WHERE status<>'revoked' LIMIT 1").fetchone())
+    def _archive_bind_locked(self,namespace,encoded,*,allow_resume=False):
+        was_tracking=bool(self._conn.execute("SELECT 1 FROM application_archive_bindings LIMIT 1").fetchone())
         epoch=self._conn.execute('SELECT store_epoch FROM application_archive_head WHERE singleton=1').fetchone()[0]
         old=self._conn.execute('SELECT binding_json,status,store_epoch FROM application_archive_bindings WHERE namespace=?',[namespace]).fetchone()
         if old:
-            if old[0]!=encoded or old[1]=='revoked' or old[2]!=epoch:
+            if old[0]!=encoded or (old[1]=='revoked' and not allow_resume) or old[2]!=epoch:
                 raise ValueError('This archive binding changed or was revoked. Enable it again explicitly.')
             if old[1]=='active':
                 self._archive_tracking=True
@@ -183,7 +186,7 @@ class ApplicationArchiveStoreMixin:
         self.set_node_setting(INTENT,intent)
         return {'intent':intent}
 
-    def archive_configure(self,connection,intent):
+    def archive_configure(self,connection,intent,receipt=None):
         """Explicit local setup receipt, exposed only through authenticated RPC."""
         from clawmetry.application_archive_service import namespace,SETTING,INTENT,STATUS,LAST
         from clawmetry.local_store import _txn
@@ -195,7 +198,18 @@ class ApplicationArchiveStoreMixin:
         with self._write_lock, _txn(self._conn):
             row=self._conn.execute('SELECT value FROM node_settings WHERE key=?',[INTENT]).fetchone()
             if not row or row[0]!=intent:raise ValueError('History setup was superseded by a newer choice. Enable it again explicitly.')
-            self._archive_bind_locked(connection['namespace'],_binding(connection['binding']))
+            old=self._conn.execute('SELECT status,root_id,remote_revision FROM application_archive_bindings WHERE namespace=?',[connection['namespace']]).fetchone()
+            resume=bool(old and old[0]=='revoked')
+            if resume:
+                bound=connection['binding']
+                if not isinstance(receipt,dict) or receipt.get('status')!='active' or any(receipt.get(key)!=bound[key] for key in ('scope_id','epoch','key_version')):
+                    raise ValueError('Fresh setup must acknowledge the original active archive before it can resume.')
+                matches=(receipt.get('head_id')==old[1] and receipt.get('revision')==old[2])
+                pending=self._conn.execute('SELECT root_id,expected_revision FROM application_archive_publications WHERE namespace=?',[connection['namespace']]).fetchone()
+                if pending and receipt.get('head_id')==pending[0] and receipt.get('revision')==str(int(pending[1])+1):
+                    matches=not self._conn.execute("SELECT 1 FROM application_archive_outbox WHERE namespace=? AND stage<>'ready' LIMIT 1",[connection['namespace']]).fetchone()
+                if not matches:raise ValueError('The remote archive changed. Inspect it before explicitly replacing it.')
+            self._archive_bind_locked(connection['namespace'],_binding(connection['binding']),allow_resume=resume)
             self._conn.execute('INSERT INTO node_settings VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at',[SETTING,_json(connection),round(time.time()*1000)])
             self._conn.execute('INSERT INTO node_settings VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at',[LAST,_json(connection),round(time.time()*1000)])
             self._conn.execute('INSERT INTO node_settings VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at',[STATUS,_json({'state':'preparing','message':'Encrypted history is preparing its first acknowledged publication.','checked_at_ms':round(time.time()*1000)}),round(time.time()*1000)])
@@ -598,4 +612,4 @@ class ApplicationArchiveStoreMixin:
     def archive_revoke_binding(self,namespace):
         with self._write_lock:
             self._conn.execute("UPDATE application_archive_bindings SET status='revoked' WHERE namespace=?",[_hash(namespace)])
-            self._archive_tracking=bool(self._conn.execute("SELECT 1 FROM application_archive_bindings WHERE status<>'revoked' LIMIT 1").fetchone())
+            self._archive_tracking=bool(self._conn.execute("SELECT 1 FROM application_archive_bindings LIMIT 1").fetchone())

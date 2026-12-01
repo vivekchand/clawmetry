@@ -332,7 +332,7 @@ def test_wide_unicode_headers_cannot_block_a_trace_publication(store):
     assert len(json.dumps(captured,ensure_ascii=True).encode())<MAX_JSON_BYTES
 
 
-def test_unconfigured_installs_do_not_maintain_an_archive_journal(store):
+def test_journal_starts_only_after_opt_in_and_continues_locally_while_revoked(store):
     store.ingest_span(span('a','before-opt-in',100))
     assert store._fetch('SELECT COUNT(*) FROM application_archive_dirty',[])[0][0]==0
     assert store._fetch('SELECT position FROM application_archive_head WHERE singleton=1',[])[0][0]==0
@@ -343,7 +343,8 @@ def test_unconfigured_installs_do_not_maintain_an_archive_journal(store):
     store.archive_revoke_binding(NS)
     position=store._fetch('SELECT position FROM application_archive_head WHERE singleton=1',[])[0][0]
     store.ingest_span(span('c','after-revocation',300))
-    assert store._fetch('SELECT position FROM application_archive_head WHERE singleton=1',[])[0][0]==position
+    assert store._fetch('SELECT position FROM application_archive_head WHERE singleton=1',[])[0][0]>position
+    with pytest.raises(ValueError):store.archive_changes(NS)
 
 
 def test_new_binding_rescans_activity_recorded_while_last_archive_was_revoked(store):

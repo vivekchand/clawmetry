@@ -1,5 +1,5 @@
 """Explicit activation and fresh per-send consent, using isolated writer state."""
-import hashlib,json
+import json
 import pytest
 from clawmetry import application_archive_service as service
 from tests.test_application_history import store,span  # noqa:F401
@@ -11,7 +11,7 @@ def server():yield None
 
 
 def connection():
-    return {'namespace':service.namespace(BINDING),'binding':BINDING,'account_hash':hashlib.sha256(b'cm_test').hexdigest()}
+    return {'namespace':service.namespace(BINDING),'binding':BINDING,'account_hash':service.account_fingerprint('cm_test')}
 
 
 def test_untouched_and_paused_nodes_never_create_network_clients(store,monkeypatch):
@@ -172,3 +172,86 @@ def test_pause_preserves_the_acknowledged_epoch_for_a_fresh_explicit_restart(sto
     current=json.loads(store.get_node_setting(service.SETTING))
     assert current['binding']['epoch']!=BINDING['epoch']
     assert store.archive_status()['enabled']
+
+
+def test_fresh_authorized_setup_resumes_after_auth_key_rotation_without_deleting_history(store,monkeypatch):
+    from clawmetry import endpoints
+    item=connection();store.archive_configure(item,store.archive_begin_setup()['intent'])
+    store.archive_revoke_binding(item['namespace'])
+    config={'node_id':'test-node','api_key':'cm_rotated_same_account','encryption_key':SECRET}
+    monkeypatch.setattr(endpoints,'ingest_url',lambda:BINDING['endpoint'])
+    class AuthorizedSetup:
+        def __init__(self,provider,*args):self.provider=provider
+        def consent(self):return 'fresh-owner-consent'
+        def enable(self,*args,**kwargs):
+            self.provider()
+            assert kwargs['restart'] is False
+            return {**BINDING,'status':'active','head_id':None,'revision':'0','retention_days':7}
+    monkeypatch.setattr(service,'ArchiveClient',AuthorizedSetup)
+    assert service.configure(store,lambda:config)['state']=='enabled'
+    assert store.archive_changes(item['namespace'])['remote_revision']=='0'
+    assert json.loads(store.get_node_setting(service.SETTING))['account_hash']==service.account_fingerprint(config['api_key'])
+    assert not store._fetch('SELECT object_id FROM application_archive_retirements',[])
+
+
+def test_direct_or_conflicting_resume_cannot_revive_a_locally_revoked_binding(store):
+    item=connection();store.archive_configure(item,store.archive_begin_setup()['intent'])
+    store.archive_revoke_binding(item['namespace'])
+    intent=store.archive_begin_setup()['intent']
+    with pytest.raises(ValueError,match='Fresh setup'):store.archive_configure(item,intent)
+    with pytest.raises(ValueError,match='remote archive changed'):
+        store.archive_configure(item,intent,receipt={**BINDING,'status':'active','head_id':'b'*64,'revision':'1'})
+    with pytest.raises(ValueError):store.archive_changes(item['namespace'])
+
+
+@pytest.mark.parametrize('restart_store',[False,True])
+def test_fresh_resume_republishes_changes_and_deletions_during_local_revocation(store,monkeypatch,restart_store):
+    from clawmetry.application_archive_publisher import advance
+    from clawmetry.application_archive_protocol import ArchiveCipher
+    from clawmetry.local_store import _txn
+    from clawmetry import endpoints
+    item=connection();selected=item['namespace']
+    store.archive_configure(item,store.archive_begin_setup()['intent'])
+    store.ingest_spans_batch([span('a','updated',100,output={'text':'before'}),span('b','deleted',101)])
+    cloud=Cloud()
+    for _ in range(10):
+        if advance(store,selected,SECRET,cloud,retention_days=7,now=200)['state']=='idle':break
+    old=store.archive_changes(selected)['source_position']
+    store.archive_revoke_binding(selected)
+    if restart_store:
+        # Reinitialize the process-local cache from persisted bindings.
+        del store._archive_tracking
+    store.ingest_span(span('a','updated',100,output={'text':'after'}))
+    with store._write_lock,_txn(store._conn):
+        store._conn.execute('DELETE FROM spans WHERE span_id=?',['b'])
+        store._refresh_history_traces_locked([('app','deleted')])
+    dirty=store._fetch('SELECT trace_id,position FROM application_archive_dirty',[])
+    assert {tid for tid,pos in dirty if pos>old}=={'updated','deleted'}
+    config={'node_id':'test-node','api_key':'cm_rotated_same_account','encryption_key':SECRET}
+    monkeypatch.setattr(endpoints,'ingest_url',lambda:BINDING['endpoint'])
+    class AuthorizedSetup:
+        def __init__(self,provider,*args):self.provider=provider
+        def consent(self):return 'fresh-owner-consent'
+        def enable(self,*args,**kwargs):
+            self.provider();assert not kwargs['restart']
+            return cloud.scope()
+    monkeypatch.setattr(service,'ArchiveClient',AuthorizedSetup)
+    service.configure(store,lambda:config)
+    for _ in range(10):
+        if advance(store,selected,SECRET,cloud,retention_days=7,now=200)['state']=='idle':break
+    assert not store.archive_changes(selected)['changes']
+    assert store.archive_record(selected,'app','deleted') is None
+    record=store.archive_record(selected,'app','updated')
+    obj=cloud.objects[record['object_id']]
+    decoded=ArchiveCipher(SECRET,'test-node',BINDING).open('trace',record['object_id'],obj['ciphertext'],now=200)['data']
+    assert decoded['spans'][0]['output']=={'text':'after'}
+    assert store.archive_changes(selected)['source_position']>old
+
+
+def test_auth_fingerprint_is_domain_separated_and_rejects_missing_credentials():
+    import hashlib
+    assert service.account_fingerprint('cm_test')==service.account_fingerprint('cm_test')
+    assert service.account_fingerprint('cm_test')!=service.account_fingerprint('cm_rotated')
+    assert service.account_fingerprint('cm_test')!=hashlib.sha256(b'cm_test').hexdigest()
+    for value in (None,'',{},'x'*4097):
+        with pytest.raises(ValueError):service.account_fingerprint(value)
