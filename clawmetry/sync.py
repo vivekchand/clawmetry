@@ -26343,6 +26343,10 @@ def run_daemon() -> None:
     try:
         from clawmetry import local_store as _ls_warmup
         global _startup_store
+        # The daemon PID lock is held. A previous process may have left its
+        # discovery file behind; claim ownership before get_store can proxy to
+        # it. Background services must retain this same real writer handle.
+        _ls_warmup.mark_writer_owner()
         _startup_store = _ls_warmup.get_store(read_only=False)
         _record_sync_progress("discovering", 0)
         log.info("local_store writer warm-up: owned (intra-process RO upgrades will share this handle)")

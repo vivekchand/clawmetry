@@ -311,3 +311,72 @@ This is implementation-component approval, not full-WO completion. Separate
 release, actual wheel inspection, cloud pin/candidate acceptance/traffic promotion,
 scheduled removal and installed/deployed archive evidence remain required.
 Costs, evaluations, alerts and usage billing remain subsequent work orders.
+
+
+## Published archive and candidate follow-up checkpoint
+
+Separate release PR6797 merged at871cc1e71c35405cfce634233873adb726c63bfb.
+Publish46689173804 succeeded. The actual0.12.953 wheel matches19 reviewed
+source/assets; SHA25615d8dedb9ceabb7ecf4c3ef710344b67867742124f3d5c7d9a7a9c124c8053c3.
+GitHub build attestation was verified. Both installed processes now run953;
+actual custom and older native connected queries passed after restart. The
+hosted encrypted relay again returned the actual two-request conversation.
+
+Private feature PR2833 merged after all16 required checks succeeded. Its first
+candidate held production traffic: actual source-offline request/session/tree/
+output checks passed, but the fleet form handoff returned403. A fresh owned
+unbilled account reproduced the failure and was removed. Cloud Run terminates
+TLS before WSGI; the exact candidate host now admits its HTTPS browser origin
+without trusting forwarding headers. Foreign candidates, HTTP browser origins
+and cross-site requests remain rejected. The new regression fails against the
+previous guard and passes after the fix.
+
+Private follow-up PR2837 atc984838617dc4d86d68ee0dc666c192df057bcd2 preserves
+human main5c37dce566ca682eb9a00b688f9de3b1315f7fae. Root185 focused route,
+real-PostgreSQL, relay, inline-JS and deploy-policy checks passed after rebase.
+Independent follow-up source review is APPROVED. The saved workspace removes
+irrelevant live controls/undefined version and empty navigation. Actual browser
+acceptance now chooses Reject all, requires the fleet POST response to be200,
+and retains its three screenshots before promotion. No gate was bypassed.
+
+Full Work Order acceptance remains OPEN: new-head CI, complete candidate gate,
+production traffic promotion, inspected production screenshots, authenticated
+scheduled removal, and the installed application's acknowledged archive still
+need verification. Costs/evaluations/alerts/billing implementation has not begun.
+
+
+## Production archive accepted; installed writer-startup source approved
+
+Cloud PR2837 merged atab81278219dfab3a701645c936c4fe712751b4c1 after15 successful
+checks plus the existing intentional visual-diff skip. Deployment46706928340
+passed all candidate gates and promoted100% traffic to04172-juq. Three actual
+candidate screenshots and three production screenshots were inspected. The
+production classifier exported2 requests,1 conversation and4 operations; its
+source exited before archive reads. Output inspection and safe fleet POST passed
+with zero browser console/page errors. The test account was verified unbilled
+and removed. Four served production assets match the inspected953 wheel.
+
+The authenticated production drain rejected unauthenticated requests. The
+reviewed private bucket and enabled five-minute Scheduler configuration were
+verified. A separate63-byte owned ciphertext existed after its application
+expiry with independent lifecycle deferred; actual Scheduler completed its
+attempt with targetHTTP200, then provider metadata returned404. Its verified
+unbilled probe account was removed. The first probe omitted a normal source
+heartbeat and correctly failed admission; only the corrected execution counts.
+
+Installed explicit enable retained30-day admission and existing consent. Status
+stalled because a previous process's discovery file made daemon writer warm-up
+retain a self-proxy before local-server ownership setup. The new isolated real-
+DuckDB regression fails against old source; after a narrow pre-warm-up writer
+claim, root65 archive/startup and58 history/relay/reader/plugin checks pass.
+Independent reviewer approved all dimensions and ran33 focused checks. No new
+RPC methods or writer handles were introduced. A recorded local development
+patch on installed953, followed by daemon restart, now publishes acknowledged
+heads. This is local development evidence, not a released patch claim.
+
+Source review verdict: APPROVED. Complete-WO acceptance remains open pending
+this follow-up's green feature PR, separate release, actual wheel verification,
+cloud promotion and installed released-source acknowledgement of the real
+custom application requests. Short classifier timings round to0ms and the
+inherited narrow Gantt axis has overlapping ticks; this presentation issue is
+recorded for the next shared tracing UI change, without inventing timing data.

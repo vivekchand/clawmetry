@@ -206,3 +206,52 @@ exact retries bypass new-admission checks. Confirmed removal automatically relea
 retained capacity; daily intake is not refunded. Measure the bounded query at the
 configured object ceiling before accepting the source cost. Capacity429preserves
 local outbox, baseline, consent, reads and cleanup. No commercial-tier changes.
+
+
+## Candidate acceptance follow-up, 2026-12-01
+
+Public953 is published and private2833merged8f79589b. Deployment46697152879
+held traffic after the final owned-account browser test timed out. Its retained
+screens show the actual SDK source exited and saved request/session/output reads
+worked; fleet/token handoff remains unaccepted. Reproduce the exact candidate
+flow with a fresh unbilled account, preserve credential secrecy and mandatory
+cleanup, then fix the cause without weakening assertions.
+
+Visual review additionally found a version badge showingundefined, a live-sync
+CTA and unrelated physical-AI announcement on the saved-only page, plus cookie
+consent covering screenshots. Keep existing dark palette (#09090B canvas,
+#F1F5F9 text, #9CA3AF muted, #E5443A actions, #282B33 borders) and inheritedInter
+typography. Remove unrelated live controls/promotion from this read-only context
+and keep the existing trace renderer. The owned acceptance test should explicitly
+reject optional cookies through its real button before inspection. Recheck desktop
+and390px screenshots, saved-fleet handoff, zero browser errors and GET-only archive
+reads. Preserve scopes/keys/ACLs and source-offline assertions. Private follow-up
+uses branchfix/application-history-saved-workspace in the existing isolatedWT.
+Ship its own green PR/candidate gate; do not activate Scheduler or production
+archive uploads until promotion succeeds. Live artifact/evidence remain pending.
+
+
+## Installed publisher startup follow-up
+
+Cloud follow-up2837 merged, deployment46706928340 passed every gate and promoted
+revision04172-juq. Actual production browser requests/session/output and fleet
+handoff passed with zero console errors. The real Scheduler worker removed an
+expired owned ciphertext whose independent lifecycle clock was deferred; its
+completed attempt returnedHTTP200 and provider metadata returned404.
+
+Installed953 explicit enable succeeded but status never advances. Investigation
+found startup warms `_startup_store` before `local_server.start()` marks writer
+ownership. A stale discovery file from the previous process makes get_store
+return `_ProxyStore`; local server then opens the real writer, but background
+archive work keeps the earlier proxy. Its private writer methods are intentionally
+not RPC-allowlisted. Do not expand that allowlist or open another writer.
+
+Mark this daemon as writer owner immediately before its writer warm-up, inside
+the already-held daemon PID lock. Test the actual startup blocks against a
+throwaway DuckDB and simulated previous-process discovery: the warm-up object,
+local-query writer and archive worker must be the same real LocalStore. Add an
+ordering guard that ownership is not acquired before the daemon PID lock.
+Prove old source fails and fixed source passes. Re-review, green feature PR,
+separate release and exact wheel inspection, cloud pin/promotion, installed
+restart and acknowledged actual application archive are still required.
+No additional content, credentials, capabilities or archive consent are added.

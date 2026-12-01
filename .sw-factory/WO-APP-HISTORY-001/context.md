@@ -73,3 +73,10 @@ before candidate browser verification, using only a fresh owned account/key.
 Required release remains public CI/merge, separate release, inspected wheel,
 private exact pin/candidate gates, promotion and real installed/deployed proof.
 Keep the rest of the observability/cost/eval/alert/pricing queue separate.
+
+
+Writer-startup follow-up branch:fix/application-history-writer-startup in the
+isolated application-history-writer-startup worktree. Production953 archive is
+verified on04172-juq (deploy46706928340); original connected952 remains valid.
+Actual Scheduler/provider removal is verified. Full acceptance is waiting for
+the narrow stale-discovery daemon startup fix to publish and roll forward.
