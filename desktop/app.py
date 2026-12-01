@@ -577,6 +577,16 @@ def _post_open_ping(payload: dict, base: str, api_key: str) -> None:
             # Attribution only: lets the account page show this machine
             # under "Desktop apps". Anonymous when the app isn't paired.
             headers["Authorization"] = f"Bearer {api_key}"
+        # `_app_base` returns CLAWMETRY_DESKTOP_PING_URL verbatim when it is
+        # set, so the scheme of `base` is configuration rather than a
+        # literal -- and `urlopen` serves a `file://` URL even when the
+        # Request carries a `data=` body, so this ping would read a local
+        # file (with the cm_ key in an Authorization header on the request)
+        # instead of posting. Screened through the same predicate the
+        # onboarding pane uses; a refusal takes this function's documented
+        # swallow-everything path, so a launch is never slowed or blocked.
+        if not onboarding._is_http_url(base):
+            return
         req = urllib.request.Request(
             base + "/api/desktop/open",
             data=json.dumps(payload).encode("utf-8"),
@@ -593,7 +603,9 @@ def _post_open_ping(payload: dict, base: str, api_key: str) -> None:
         # the shell-stage ping fails silently in exactly the builds it
         # exists to report on.
         ctx = onboarding._ssl_context() if base.lower().startswith("https://") else None
-        with urllib.request.urlopen(req, timeout=OPEN_PING_TIMEOUT_SECS, context=ctx) as r:
+        with urllib.request.urlopen(  # nosec B310 - onboarding._is_http_url
+            req, timeout=OPEN_PING_TIMEOUT_SECS, context=ctx
+        ) as r:
             r.read()
     except Exception:
         pass
