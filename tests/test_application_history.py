@@ -260,3 +260,105 @@ def test_history_scope_values_are_bound_not_sql_fragments(store):
     assert not query(store,view='trace_detail',trace_id="a' OR 1=1 --")['available']
     assert not query(store,view='span_detail',trace_id='a',span_id="a' OR 1=1 --")['available']
     assert query(store)['items'][0]['trace_id']=='a'
+
+
+def _profile_history_write(store, tmp_path, rows):
+    """Capture the executing aggregate, across both supported profile layouts."""
+    import json
+
+    raw_connection = store._conn
+    profiles = []
+
+    class ProfileWriter:
+        def __getattr__(self, name):
+            return getattr(raw_connection, name)
+
+        def execute(self, sql, params=None):
+            if sql.lstrip().startswith('INSERT INTO application_history_traces'):
+                path = tmp_path / ('refresh-' + str(len(profiles)) + '.json')
+                raw_connection.execute("PRAGMA enable_profiling='json'")
+                raw_connection.execute("SET profiling_output = ?", [str(path)])
+                try:
+                    result = raw_connection.execute(sql, params or [])
+                    result.fetchall()  # Finish the actual INSERT profile.
+                finally:
+                    raw_connection.execute('PRAGMA disable_profiling')
+                profiles.append(json.loads(path.read_text()))
+                return result
+            return raw_connection.execute(sql, params or [])
+
+    store._conn = ProfileWriter()
+    try:
+        written = store.ingest_spans_batch(rows)
+    finally:
+        store._conn = raw_connection
+    assert profiles, 'The regression must exercise the real writer aggregate.'
+    scans = []
+
+    def visit(node):
+        if node.get('extra_info', {}).get('Table', '').split('.')[-1] == 'spans':
+            scans.append(node)
+        for child in node.get('children', []):
+            visit(child)
+
+    for profile in profiles:
+        visit(profile)
+        for operator in profile.get('operator', []):
+            visit(operator)
+    assert scans, 'Actual physical raw-span scans must be inspected.'
+    return written, scans
+
+
+@pytest.mark.parametrize("members", [100, 4096])
+def test_selective_writer_refresh_does_not_scan_unrelated_history(store, tmp_path, members):
+    """Profile the executed writer INSERT, with enough matches to defeat IN scans."""
+    total = 250000 + 64 * members
+    store._conn.execute("""
+        INSERT INTO spans(span_id, trace_id, agent_type, name, start_ts, end_ts,
+                          cost_usd, token_count, status, model, ts, created_at)
+        SELECT 'history-perf-span-' || i, 'history-perf-trace-' || (i // ?),
+               'app', 'answer', 110.0 + i * 0.00001, 111.0 + i * 0.00001,
+               0.01, 2, 'ok', 'fixture-model', 110.0 + i * 0.00001, 0
+        FROM range(?) r(i)
+    """, [members, total])
+    if members > 1024:
+        # A normal upgraded store already has complete summaries. Rebuild that
+        # fixture once before profiling mutations, not during the measured write.
+        store._conn.execute("DELETE FROM application_history_state WHERE key='trace_index_complete'")
+        store.initialize_application_history()
+    written, scans = _profile_history_write(store, tmp_path, [
+        span('history-perf-span-' + str(i * members),
+             'history-perf-trace-' + str(i), 110, cost_usd=1, token_count=4)
+        for i in range(64)
+    ])
+    assert written == 64
+    visited = sum(node.get('operator_rows_scanned', node.get('rows_scanned', 0)) for node in scans)
+    if members == 100:
+        # ART may also visit the64replacedMVCCslots, but no unrelated history.
+        assert visited <= 64 * (members + 1)
+        assert all(node['extra_info'].get('Type') == 'Index Scan' for node in scans)
+    else:
+        # High-fanout traces share one scan, never64scans of retained history.
+        assert visited <= total + 64
+        assert sum(node['extra_info'].get('Type') == 'Sequential Scan' for node in scans) <= 1
+    for node in scans:
+        assert not set(node['extra_info'].get('Projections', [])) & {
+            'input', 'output', 'attributes', 'events', 'links'}
+    ids = ['history-perf-trace-' + str(i) for i in range(64)]
+    rows = store._fetch('SELECT span_count, token_count, cost_usd FROM application_history_traces WHERE trace_id IN (' + ','.join('?' for _ in ids) + ')', ids)
+    assert len(rows) == 64
+    for count, tokens, cost in rows:
+        assert count == members
+        assert tokens == members * 2 + 2
+        assert cost == pytest.approx(1 + .01 * (members - 1))
+
+
+def test_first_large_batch_groups_without_existing_summary(store, tmp_path):
+    rows = [span('first-large-' + str(i), 'first-trace-' + str(i // 1024),
+                 110 + i * .00001, token_count=1, cost_usd=0)
+            for i in range(2048)]
+    written, scans = _profile_history_write(store, tmp_path, rows)
+    assert written == 2048
+    assert len(scans) == 1, 'First large traces should share one complete source scan.'
+    assert store._fetch('SELECT span_count, token_count, cost_usd FROM application_history_traces ORDER BY trace_id', []) == [
+        (1024, 1024, 0), (1024, 1024, 0)]

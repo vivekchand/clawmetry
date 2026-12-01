@@ -380,3 +380,80 @@ cloud promotion and installed released-source acknowledgement of the real
 custom application requests. Short classifier timings round to0ms and the
 inherited narrow Gantt axis has overlapping ticks; this presentation issue is
 recorded for the next shared tracing UI change, without inventing timing data.
+
+
+## Published954 functional acceptance and performance changes requested
+
+Actual PyPI954 inspected/attested; installed publisher and older/native/custom
+archives passed with published source equality and caught_up=true. Cloud2838
+merged, deploy46723741819 passed and promoted production04174-mel. Candidate
+and production classifier source-offline browser requests/session/output and
+fleet handoff passed with zero errors; all6desktop/mobile images inspected.
+The saved runtime chip/menu is hidden; app selector retained. Four served
+JavaScript assets match954 wheel. Scheduler remains enabled and private bucket
+policy unchanged. Prior actual scheduled expiry proof remains valid.
+
+Blocking performance finding (architecture/performance verification): the
+published954 affected-trace INSERT aggregation scans the entire raw table for
+selective1–64trace changes on the wide1M-span fixture, despite existing ART.
+The earlier narrow-fixture bounded-maintenance assessment is superseded.
+Independent review CHANGES_REQUESTED forAC004.1/ADR004. No functional history
+correctness or privacy gap identified. KeepWOopen.
+
+Root correction plan precedes code in application-history-refresh. Executing
+250k-row physical-INSERT regression is red on954 (250000raw rows scanned) and
+green with materialized independent equality lookups (6464visits including
+replacedMVCCslots for6400live members).44 focused history/archive/startup checks
+pass onDuckDB2.0.1. Large/skewed and independent final source review pending.
+Natural sequential fallback for genuinely large affected traces is acceptable;
+never claim constant cost independent of affected span volume. No optimizer
+threshold/configuration changes, additional DB handles or payload expansion.
+
+Current full-WO verdict: CHANGES_REQUESTED.
+
+
+## Heavy trace refinement and verification
+
+An adversarial committed/interleaved1.3M-row fixture exposed64independent heavy
+lookups taking846–1075ms and1.67–2.14CPU-seconds versus one grouped read49–90ms.
+Root reused DELETE RETURNING span_count (no extra lookup) plus incoming-row hints
+to combine known large traces. Planning hints never exclude operations.
+Executing regressions cover selective ordinary updates,64high-fanout traces
+and a first large batch without summaries. Small old query fails full-table
+cardinality; disabling grouping fails32.8Mversus512kvisit bound. Fixed tests pass.
+
+Root116focused history/archive/startup/protobuf cases passDuckDB2.0.1 with no
+skips. Published-wheel baseline usedDuckDB1.5.5; actual installed/testvenv2.0.1
+was separately measured. With prepared summaries seeded before mutations,
+normal64×100ingest91/90/86ms across100k/1M/2Mretained spans,6464raw visits.
+Known64×4096fanout: one scan262144members,33msINSERT/88mswholeingest;
+cumulative process peak335MiBincluding fixture bootstrap, no per-query memory
+claim. One100kand mixedhuge+small also retain complete totals. Full profiles
+and reproduction are in output/history-refresh-grouped-2x.
+Independent final source/high-fanout review remains pending.
+
+
+## Independent final correction review: APPROVED
+
+Reviewer approved exacte4afce4ca3 across correctness, architecture, privacy,
+concurrency, performance, test health and records. Independent46focused2.0.1
+cases and mixed-app shared-trace/move/replay oracle passed. Cost delegate
+independently ran25history cases on1.5.5 and executed unchanged candidate writer
+on committed/interleaved1,300,500rows. Known64×4096/10000each usesONESEQ,
+1,300,500visits and74.55/106.40msaggregate. Firstlarge2048rows usesoneIN
+indexedlookup, explicitzero preserved. Exact replay0writes. No payload BLOBs,
+newquery/index/handle, altered optimizer settings or weakened transaction scope.
+
+Wholefirst-ingest timings927/951ms include initializing1.3Mdedupentries; the
+2048rowfirstbatch~902ms includes insertion, versus~2msaggregate. Fullprocess
+RSS1.5–1.6GiBincludesfixture seed/index/hashmap/buffers, not perquery memory.
+Unknown/underestimatedsize or cross-app trace-ID reuse may still cause
+lessselective extraction; completeness remains intact. No universal ART claim.
+
+A static scanner identified three literal-SQL construction sites (static column
+names and placeholder counts; all data bound). Scoped B608 annotations explain
+those exact sites, as with the existing query, without blanket suppression or
+changing security gates. Executable source unchanged by these comments.
+
+Source/performance verdict: APPROVED. RequiredCI and full release/roll remain
+open. Current implementationPR: https://github.com/vivekchand/clawmetry/pull/6806.

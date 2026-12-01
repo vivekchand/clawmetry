@@ -255,3 +255,49 @@ Prove old source fails and fixed source passes. Re-review, green feature PR,
 separate release and exact wheel inspection, cloud pin/promotion, installed
 restart and acknowledged actual application archive are still required.
 No additional content, credentials, capabilities or archive consent are added.
+
+
+## Final saved-workspace scope check
+
+Inspected production screenshots reveal the inherited bottom-right runtime chip
+still shows a green indicator and a menu with native/all-runtime choices. A saved
+archive has no live health verdict. Hide #cm-runtime-chip and its menu only under
+cm-archive-only; retain the existing header application selector and all normal
+live dashboards. Keep the existing dark palette, Inter type and spacing. Add
+both selectors to the actual source-offline browser gate, prove the old style
+leaves the dynamically inserted chip visible in Chromium, then verify the scoped
+style hides it without hiding the application selector. Ship this narrow private
+view correction with the inspected writer-release wheel pin, not a new public
+frontend release. Recheck actual candidate/production desktop and mobile images.
+
+
+## Final writer maintenance performance correction
+
+Published954 functional delivery is verified on production revision04174-mel,
+deploy46723741819, including actual source-offline desktop/mobile/fleet browser
+reads with zero errors and matching served assets. A larger published-wheel
+benchmark invalidates the earlier assumption that OFFSET0 plus64trace-ID chunks
+forces ART lookup: actual aggregate refresh scans the entire million-row span
+table even for one affected trace. Independent review requests changes for
+AC004.1/ADR004. Keep this work order open.
+
+Before changing code, measure candidate physically separated indexed extraction
+and aggregation on the same writer connection/transaction. Do not fetch payload
+BLOBs or cap a trace and silently lose completeness. Preserve exact app/trace
+pairs, old/new identity replacement, null usage, and archive journal atomicity.
+Choose the smallest query shape whose actual plan/cardinality avoids unrelated
+rows across growing tables and realistic multi-span/skewed traces. No global
+optimizer settings or new writer handles. Add an executing regression which
+fails on the shipped aggregate; profile the real INSERT path and compare bounded
+affected sets at growing retained sizes. Require independent source and profile
+review, green feature CI, separate release, exact wheel inspection, cloud roll
+and real installed/production proof before acceptance.
+
+Heavy-batch adaptation, if the interleaved profile requires it: reuse the existing
+summary DELETE with RETURNING agent_type,trace_id,span_count. This adds no count
+query or prepared-index scan. Combine large known trace IDs into one materialized
+IN branch; retain selective equality branches for small traces. Include incoming
+row counts for first large batches, deduplicate trace IDs across app pairs, and
+never use this performance hint to exclude operations. Unknown/stale sizes must
+retain complete results. Cover first ingestion, corrections/moves, mixed apps and
+multiple high-fanout traces with the executing physical-INSERT regression.
