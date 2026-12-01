@@ -27,6 +27,9 @@ Blueprints reached through `@…` mentions and links while reading linked bluepr
 
 - Connected branch: feat/application-history
 - Archive branch: feat/application-history-archive
+- Archive implementation: https://github.com/vivekchand/clawmetry/pull/6795 (merged bf791ec159 on2026-12-01T15:59:41Z)
+- Archive cloud companion: https://github.com/vivekchand/clawmetry-cloud/pull/2833 (draft, inspected-wheel pin and candidate acceptance pending)
+- Archive release branch: release/application-history-archive
 - Connected PR: https://github.com/vivekchand/clawmetry/pull/6788
 - Release PR: https://github.com/vivekchand/clawmetry/pull/6789
 - Cloud promotion: https://github.com/vivekchand/clawmetry-cloud/pull/2826

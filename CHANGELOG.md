@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Added: retained encrypted application history (#6795)
+
+- Publish bounded, encrypted history pages explicitly from the collector and browse acknowledged sessions, requests and operations when the source is offline through the matching hosted workspace.
+- Preserve exact upload retries, original expiry, scoped cursors and coverage. Pause keeps existing expiry; fresh authorized setup can resume after an authentication-key change without overlooking intervening updates or deletions.
+- Bound historical reads, page renewal and content capture. Escape recorded names and identifiers in the shared trace renderer, and explain when an application did not record output.
+- Verified focused history, archive, integration and browser checks, independent security and lifecycle reviews, and actual encrypted storage roundtrips. Hosted activation requires the matching cloud deployment and candidate source-offline acceptance gate.
+
 ### Added: application sessions and historical tracing (#6788)
 
 - Browse requests by Now, Today, Yesterday, rolling periods or an exact date range. Explicit conversation identifiers group related requests into Sessions without treating generated request identifiers as conversations.
