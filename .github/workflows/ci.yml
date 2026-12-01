@@ -1780,6 +1780,7 @@ jobs:
             tests/test_application_archive_builder.py \
             tests/test_application_archive_transport.py tests/test_application_archive_service.py tests/test_application_archive_reader.py tests/test_trace_renderer_untrusted_text.py tests/test_application_archive_workspace.py \
             tests/test_application_archive_publisher.py \
+            tests/test_archive_daemon_writer_startup.py \
             -q
           # NOT listed: tests/test_e2e_otlp_ingest.py -- it drives a LIVE
           # dashboard over HTTP (BASE_URL), which this job does not boot. It
