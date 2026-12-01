@@ -215,6 +215,9 @@ def drive(args):
     _check(teams["team-alpha"]["cache_replays"] == 1, "the cached replay is counted once")
     _check(teams["team-beta"]["failed"] == 1 and teams["team-alpha"]["failed"] == 0,
            "the failed request is counted against team-beta only")
+    _correlated = gw["totals"].get("correlated", "MISSING")
+    _uncorrelated = gw["totals"].get("uncorrelated", "MISSING")
+    print(f"  trace correlation: correlated={_correlated} uncorrelated={_uncorrelated} (expected 1 and {EXPECTED_REQUESTS - 1})")
     _check(gw["totals"]["correlated"] == 1 and gw["totals"]["uncorrelated"] == EXPECTED_REQUESTS - 1,
            "one request shares a trace with the agent span; the rest are reported uncorrelated")
     _check(all("litellm" not in " ".join(r.get("runtimes") or []) for r in d.get("teams") or []),
