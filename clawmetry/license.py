@@ -405,6 +405,25 @@ def _cloud_base() -> str:
         return _DEFAULT_CLOUD_BASE
 
 
+def _is_http_base(base) -> bool:
+    """True only for an ``http://`` / ``https://`` base URL naming a host.
+
+    Thin wrapper over :func:`clawmetry.url_guard.is_http_url`, which carries the
+    scheme half of the outbound-URL policy for callers that must not import
+    Flask. It is wrapped rather than called directly so the import failing can
+    never make activation raise: this module's contract is "never raises", and a
+    guard that cannot load must not be the thing that breaks ``clawmetry
+    activate``. An unavailable guard FAILS OPEN on the literal-default base --
+    the previous behaviour -- rather than refusing a working install.
+    """
+    try:
+        from clawmetry import url_guard as _url_guard
+
+        return bool(_url_guard.is_http_url(base))
+    except Exception:
+        return True
+
+
 def _offline_mode() -> bool:
     """True when ``CLAWMETRY_OFFLINE`` is truthy ("1"/"true"/"yes") — the
     explicit opt-out that keeps ``clawmetry activate`` fully local (no node
@@ -654,7 +673,11 @@ def _download_wheel(url: str, headers: dict | None = None) -> str | None:
             logger.warning("license: refusing non-HTTPS wheel URL %r", url)
             return None
         req = urllib.request.Request(url, headers=headers or {}, method="GET")
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        # Scheme already screened above: this function refuses any URL that is
+        # not `https://` (or an explicit localhost test override), which is
+        # STRICTER than url_guard.is_http_url -- plaintext http:// to a remote
+        # host is rejected here too, because the reply is installed as code.
+        with urllib.request.urlopen(req, timeout=60) as resp:  # nosec B310 - non-HTTPS refused above
             # 2xx only; redirects are followed by urlopen, 402/403/503 raise HTTPError.
             data = resp.read()
             cdisp = resp.headers.get("Content-Disposition", "") or ""
@@ -980,6 +1003,21 @@ def _download_and_install_pro(payload: dict) -> str:
         )
     base = _cloud_base()
     node_id = _node_id() or "unknown"
+    # `base` is configuration: CLAWMETRY_LICENSE_SERVER is returned verbatim by
+    # `_cloud_base`, and CLAWMETRY_INGEST_URL reaches it the same way. `urlopen`
+    # also opens `file://` and `ftp://`, and it serves a `file://` URL EVEN WHEN
+    # the Request carries a `data=` body -- so a non-HTTP base would make the
+    # activate POST below read a local file and report success, with the raw
+    # license token in the body it thought it was sending to a server. Screen the
+    # scheme once, here, because `base` is used twice: for the activate POST and
+    # for the `base + rel` wheel URL built from its reply. See
+    # clawmetry/url_guard.py; same control as #6741 / #6743 / #6744 / #6747.
+    if not _is_http_base(base):
+        logger.warning("license: refusing non-HTTP license server base %r", base)
+        return (
+            "clawmetry-pro install deferred (license server base is not an "
+            "http:// or https:// URL)"
+        )
     try:
         import urllib.request
 
@@ -1006,7 +1044,7 @@ def _download_and_install_pro(payload: dict) -> str:
             base + "/api/license/activate", data=body,
             headers={"Content-Type": "application/json"}, method="POST",
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310 - license._is_http_base
             data = json.loads(resp.read().decode("utf-8") or "{}")
         if not data.get("ok"):
             return f"node registration declined: {data.get('error', 'unknown')}"
@@ -1107,6 +1145,18 @@ def auto_provision_pro(api_key: str, node_id: str | None = None, *, background: 
             )
         base = _cloud_base()
         headers = {"X-Api-Key": key}
+        # `base` is configuration (see `_is_http_base`). This probe carries the
+        # account's `cm_` key in an X-Api-Key header, and `urlopen` serves a
+        # `file://` URL, so a non-HTTP base would turn an entitlement check into
+        # a local file read whose contents then decide `ent.get("entitled")`.
+        # Refuse before the request is built, on the same path the probe's own
+        # `except` already takes, so connect is never blocked by it.
+        if not _is_http_base(base):
+            logger.warning("license: refusing non-HTTP license server base %r", base)
+            return False, (
+                "clawmetry-pro auto-provision skipped (license server base is "
+                "not an http:// or https:// URL)"
+            )
         # 1) Probe entitlement WITHOUT downloading the wheel.
         try:
             import urllib.request
@@ -1114,7 +1164,7 @@ def auto_provision_pro(api_key: str, node_id: str | None = None, *, background: 
             req = urllib.request.Request(
                 base + "/api/license/entitlement", headers=headers, method="GET",
             )
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=20) as resp:  # nosec B310 - license._is_http_base
                 ent = json.loads(resp.read().decode("utf-8") or "{}")
         except Exception as exc:
             logger.warning("license: entitlement probe failed: %s", exc)
