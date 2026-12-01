@@ -11368,8 +11368,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             params = [part for pair in chunk for part in pair]
             scope = " (agent_type, trace_id) IN (VALUES " + values + ")"
             previous = self._conn.execute(
-                "DELETE FROM application_history_traces WHERE" + scope +
-                " RETURNING trace_id, span_count", params).fetchall()  # nosec B608 - placeholders only
+                "DELETE FROM application_history_traces WHERE" + scope +  # nosec B608 - scope contains only literal column names and bound placeholders
+                " RETURNING trace_id, span_count", params).fetchall()
             trace_ids = sorted({pair[1] for pair in chunk})
             # Reuse the deletion's returned counts, never scan an index again to
             # classify work. Incoming counts cover a first large write. These
@@ -11388,13 +11388,13 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             columns = ("agent_type, trace_id, name, start_ts, end_ts, cost_usd, "
                        "tokens_input, tokens_output, token_count, status, "
                        "status_code, conversation_id, model")
-            branches = ["SELECT " + columns + " FROM spans WHERE trace_id = ?"
+            branches = ["SELECT " + columns + " FROM spans WHERE trace_id = ?"  # nosec B608 - columns is an in-file literal; trace values bind separately
                         for _ in small_ids]
             if large_ids:
                 # Several high-fanout equality arms can each scan the same
                 # retained rows. Combine them into one scan with default ART
                 # thresholds; every operation still contributes to its summary.
-                branches.append("SELECT " + columns + " FROM spans WHERE trace_id IN (" +
+                branches.append("SELECT " + columns + " FROM spans WHERE trace_id IN (" +  # nosec B608 - literal columns and placeholder count only; all trace values bind
                                 ",".join("?" for _ in large_ids) + ")")
             candidates = " UNION ALL ".join(branches)
             aggregate = TRACE_AGGREGATE.replace("FROM spans", "FROM candidates")

@@ -431,3 +431,29 @@ cumulative process peak335MiBincluding fixture bootstrap, no per-query memory
 claim. One100kand mixedhuge+small also retain complete totals. Full profiles
 and reproduction are in output/history-refresh-grouped-2x.
 Independent final source/high-fanout review remains pending.
+
+
+## Independent final correction review: APPROVED
+
+Reviewer approved exacte4afce4ca3 across correctness, architecture, privacy,
+concurrency, performance, test health and records. Independent46focused2.0.1
+cases and mixed-app shared-trace/move/replay oracle passed. Cost delegate
+independently ran25history cases on1.5.5 and executed unchanged candidate writer
+on committed/interleaved1,300,500rows. Known64×4096/10000each usesONESEQ,
+1,300,500visits and74.55/106.40msaggregate. Firstlarge2048rows usesoneIN
+indexedlookup, explicitzero preserved. Exact replay0writes. No payload BLOBs,
+newquery/index/handle, altered optimizer settings or weakened transaction scope.
+
+Wholefirst-ingest timings927/951ms include initializing1.3Mdedupentries; the
+2048rowfirstbatch~902ms includes insertion, versus~2msaggregate. Fullprocess
+RSS1.5–1.6GiBincludesfixture seed/index/hashmap/buffers, not perquery memory.
+Unknown/underestimatedsize or cross-app trace-ID reuse may still cause
+lessselective extraction; completeness remains intact. No universal ART claim.
+
+A static scanner identified three literal-SQL construction sites (static column
+names and placeholder counts; all data bound). Scoped B608 annotations explain
+those exact sites, as with the existing query, without blanket suppression or
+changing security gates. Executable source unchanged by these comments.
+
+Source/performance verdict: APPROVED. RequiredCI and full release/roll remain
+open. Current implementationPR: https://github.com/vivekchand/clawmetry/pull/6806.

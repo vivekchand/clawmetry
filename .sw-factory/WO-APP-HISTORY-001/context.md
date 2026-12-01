@@ -39,7 +39,7 @@ actual affected-trace aggregate scans all raw rows even for one affected trace.
 Independent review CHANGES_REQUESTED forAC004.1/ADR004; no functional correctness
 regression found. Root correction branchfix/application-history-refresh, isolated
 WTapplication-history-refresh, basef8c3a2a1bf. Plan updated before implementation.
-Read-only delegate investigates actual plan/cardinality, materialization and skew.
+Root correction independently APPROVED after selective and committed interleaved high-fanout executing INSERT profiles onDuckDB1.5.5/2.0.1. PR6806awaitinggreenCI/release/roll.
 No tariff, cost/eval/alert implementation starts before thisWOacceptance.
 
 ## Related requested work
