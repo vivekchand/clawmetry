@@ -1,0 +1,249 @@
+"""APP-2/3: actual local application work -> HTTP receiver -> DuckDB -> trace API.
+
+The sample is a deterministic classifier, not a model-provider integration.
+"""
+import importlib.util
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+from flask import Flask
+from werkzeug.serving import make_server
+
+
+@pytest.fixture(scope="session", autouse=True)
+def server():
+    """These tests own their receiver and never boot the installed dashboard."""
+    yield None
+
+
+@pytest.fixture
+def receiver(tmp_path, monkeypatch):
+    import dashboard as d
+    import routes.local_query as lq
+    from clawmetry import local_store as ls
+    from routes.meta import bp_otel
+    from routes.tracing import bp_tracing
+
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(tmp_path / "app.duckdb"))
+    monkeypatch.setenv("CLAWMETRY_OTLP_CONTENT", "metadata")
+    monkeypatch.setattr(ls, "DB_PATH", tmp_path / "app.duckdb")
+    monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
+    monkeypatch.setattr(lq, "_read_discovery", lambda: None)
+    store = ls.LocalStore()
+    monkeypatch.setattr(ls, "get_store", lambda read_only=False: store)
+    d._otlp_seen_ids.clear()
+    d._otlp_seen_order.clear()
+    app = Flask(__name__)
+    app.register_blueprint(bp_otel)
+    app.register_blueprint(bp_tracing)
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", app.test_client(), store
+    finally:
+        server.shutdown()
+        thread.join(timeout=3)
+        store.stop(flush=True)
+        d._otlp_seen_ids.clear()
+        d._otlp_seen_order.clear()
+
+
+def assert_trace(client, store, result, runtime):
+    assert result["category"] == "billing"
+    trace_id = result["trace_id"]
+    rows = store.query_spans(trace_id=trace_id)
+    assert len(rows) == 2
+    assert {r["agent_type"] for r in rows} == {runtime}
+    assert all(not r.get("model") and not r.get("tokens_input") for r in rows)
+    sessions = store._fetch("SELECT session_id FROM sessions WHERE agent_type = ?", [runtime])
+    assert len(sessions) == 1
+    response = client.get("/api/trace/" + trace_id)
+    assert response.status_code == 200
+    detail = response.get_json()
+    assert detail["source"] == "spans"
+    assert len(detail["root_span_ids"]) == 1
+    root = detail["root_span_ids"][0]
+    child = next(s for s in detail["spans"] if s["name"] == "predict category")
+    assert child["parent_span_id"] == root
+    listing = client.get("/api/traces?runtime=" + runtime).get_json()
+    assert any(t["trace_id"] == trace_id for t in listing["traces"])
+    summary=next(t for t in listing["traces"] if t["trace_id"] == trace_id)
+    assert summary["tokens_recorded"] is False
+    assert summary["cost_recorded"] is False
+    assert client.get("/api/traces?runtime=absent_app").get_json()["traces"] == []
+
+
+def test_http_starter_runs_and_is_queryable(receiver):
+    url, client, store = receiver
+    path = Path(__file__).parents[1] / "examples/otel/custom-app/http_app.py"
+    result = subprocess.run([sys.executable, str(path), "--endpoint", url + "/v1/traces"],
+                            capture_output=True, text=True, timeout=15, check=True)
+    assert_trace(client, store, json.loads(result.stdout), "support_classifier_http")
+
+
+def test_lightweight_python_sdk_reaches_trace_api(receiver):
+    url, client, store = receiver
+    path = Path(__file__).parents[1] / "clawmetry/trace.py"
+    spec = importlib.util.spec_from_file_location("live_custom_tracer", path)
+    ct = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ct)
+    ct.init(app="support-classifier-sdk", endpoint=url + "/v1/traces")
+    with ct.span("handle request") as root:
+        with ct.span("predict category"):
+            message = "My invoice failed"
+            category = "billing" if "invoice" in message else "general"
+    assert ct.flush(5)
+    assert_trace(client, store, {"category": category, "trace_id": root._trace_id}, "support_classifier_sdk")
+
+
+def test_http_starter_through_wsgi_and_duckdb(tmp_path, monkeypatch):
+    """Hermetic transport check; socket-level starter tests above run in CI."""
+    import io
+
+    import dashboard as d
+    import routes.local_query as lq
+    from clawmetry import local_store as ls
+    from routes.meta import bp_otel
+    from routes.tracing import bp_tracing
+    path = Path(__file__).parents[1] / "examples/otel/custom-app/http_app.py"
+    spec = importlib.util.spec_from_file_location("custom_http_app", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(ls, "DB_PATH", tmp_path / "hermetic.duckdb")
+    monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
+    monkeypatch.setattr(lq, "_read_discovery", lambda: None)
+    store = ls.LocalStore()
+    monkeypatch.setattr(ls, "get_store", lambda read_only=False: store)
+    app = Flask(__name__)
+    app.register_blueprint(bp_otel)
+    app.register_blueprint(bp_tracing)
+    def transport(request, timeout):
+        response = app.test_client().post("/v1/traces", data=request.data, content_type="application/json")
+        assert response.status_code == 200, response.get_json()
+        return io.BytesIO(response.data)
+    monkeypatch.setattr(module.urllib.request, "urlopen", transport)
+    d._otlp_seen_ids.clear()
+    d._otlp_seen_order.clear()
+    try:
+        result = module.run("http://receiver/v1/traces", "support-classifier-http", "My invoice failed")
+        assert_trace(app.test_client(), store, result, "support_classifier_http")
+    finally:
+        store.stop(flush=True)
+        d._otlp_seen_ids.clear()
+        d._otlp_seen_order.clear()
+
+
+def test_event_summaries_expose_identity_for_hosted_scope():
+    from routes.tracing import _summarize_trace
+    assert _summarize_trace('claude_code:request', [])['agent_type'] == 'claude_code'
+    assert _summarize_trace('bare-session', [])['agent_type'] == 'openclaw'
+
+
+def test_hosted_trace_card_explains_the_bounded_sync_window():
+    source=(Path(__file__).parents[1] / 'clawmetry/static/js/app.js').read_text()
+    function=source.split('async function loadTracing()',1)[1].split('\nfunction traceListFilter',1)[0]
+    body={'available':True,'traces':[],'coverage':{'snapshot_window':True}}
+    script='''
+const window=global; let nodes={'trace-list':{style:{},innerHTML:''},'trace-coverage':{hidden:true,textContent:''}};
+const document={getElementById:id=>nodes[id]};
+const tracingShowList=()=>{},_cmRuntimeFilter=()=> 'custom_app';
+const t=(key,args,fallback)=>fallback,escHtml=value=>value;
+const fetch=async()=>({json:async()=>(BODY)});
+async function loadTracing()FUNCTION
+loadTracing().then(()=>console.log(JSON.stringify(nodes)));
+'''.replace('BODY',json.dumps(body)).replace('FUNCTION',function)
+    result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
+    nodes=json.loads(result.stdout)
+    assert nodes['trace-coverage']['hidden'] is False
+    assert 'recently synced' in nodes['trace-coverage']['textContent']
+    assert 'recent sync' in nodes['trace-list']['innerHTML']
+    assert 'once your agent runs' not in nodes['trace-list']['innerHTML']
+
+
+def test_custom_app_navigation_is_restricted_and_restores_native_visibility():
+    source=(Path(__file__).parents[1] / 'clawmetry/static/js/app.js').read_text()
+    block=source.split('var _CM_RT_CAPS =',1)[1].split('// Called from _cmApplyRuntimeScopeNote.',1)[0]
+    script='''
+const window=global; let selected='app_a',_cmCurrentTab='overview';
+const _cmRuntimeFilter=()=>selected,_cmIsOtlpRuntime=rt=>rt.startsWith('app_');
+const switchTab=name=>{_cmCurrentTab=name;};
+function item(tab,display='') { let attributes={'data-tab':tab};return {style:{display},
+ getAttribute:key=>attributes[key],hasAttribute:key=>key in attributes,
+ setAttribute:(key,value)=>{attributes[key]=value},removeAttribute:key=>{delete attributes[key]}}; }
+let nodes=['tracing','inventory','overview','setup','memory','guard','future-native-tab'].map(name=>item(name));
+let gated=item('plan-feature','none');nodes.push(gated);
+const document={querySelectorAll:query=>query.includes('[data-tab]')?nodes:nodes.filter(node=>query.includes('data-tab="'+node.getAttribute('data-tab')+'"'))};
+var _CM_RT_CAPS =BLOCK
+_cmApplyRuntimeTabVisibility();
+const custom=nodes.filter(n=>n.style.display!=='none').map(n=>n.getAttribute('data-tab'));
+const firstTab=_cmCurrentTab;
+selected='openclaw';_cmApplyRuntimeTabVisibility();
+console.log(JSON.stringify({custom,firstTab,restored:nodes.find(n=>n.getAttribute('data-tab')==='setup').style.display,gated:gated.style.display}));
+'''.replace('BLOCK',block)
+    result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
+    state=json.loads(result.stdout)
+    assert state['custom']==['tracing','inventory']
+    assert state['firstTab']=='tracing'
+    assert state['restored']=='' and state['gated']=='none'
+
+
+@pytest.mark.parametrize('detail',[False,True])
+def test_late_trace_response_cannot_overwrite_another_application(detail):
+    source=(Path(__file__).parents[1] / 'clawmetry/static/js/app.js').read_text()
+    if detail:
+        function='async function viewTrace'+source.split('async function viewTrace',1)[1].split('\nfunction tracingSwitchView',1)[0]
+        invocation="viewTrace('a')"
+        second="viewTrace('b')"
+    else:
+        function='async function loadTracing()'+source.split('async function loadTracing()',1)[1].split('\nfunction traceListFilter',1)[0]
+        invocation='loadTracing()'
+        second=invocation
+    script='''
+const window=global; let selected='app_a',pending=[];
+const _cmRuntimeFilter=()=>selected;
+const document={getElementById:id=>id==='trace-detail-meta'?null:({style:{},innerHTML:'',hidden:true,textContent:''})};
+const tracingShowList=()=>{},tracingSwitchView=()=>{},_renderTraceRows=()=>{},t=(key,args,fallback)=>fallback,escHtml=value=>value;
+const fetch=()=>new Promise(resolve=>pending.push(resolve));
+FUNCTION
+(async()=>{
+const a=FIRST; selected='app_b';const b=SECOND;
+const body=id=>({available:true,trace_id:id,summary:{},traces:[{trace_id:id}]});
+pending[1]({json:async()=>body('b')});await b;
+pending[0]({json:async()=>body('a')});await a;
+console.log(JSON.stringify({list:window._allTraces,detail:window._traceData}));
+})();
+'''.replace('FUNCTION',function).replace('FIRST',invocation).replace('SECOND',second)
+    result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
+    state=json.loads(result.stdout)
+    assert (state['detail']['trace_id'] if detail else state['list'][0]['trace_id'])=='b'
+
+
+def test_generic_app_inventory_has_unknown_usage_and_observed_status(tmp_path, monkeypatch):
+    from clawmetry import local_store as ls
+    from clawmetry import sync
+    monkeypatch.setattr(ls,'DB_PATH',tmp_path/'usage.duckdb')
+    store=ls.LocalStore()
+    try:
+        store.put_span(span={'span_id':'a'*16,'trace_id':'b'*32,'agent_type':'generic_app',
+                             'service_name':'generic-app','name':'predict','start_ts':1,'end_ts':2})
+        summary={}
+        sync._merge_otlp_apps_into_summary(summary,store)
+        assert summary['generic_app']['tokens_recorded'] is False
+        assert summary['generic_app']['cost_recorded'] is False
+        inventory,_=sync._build_agent_inventory(summary,{}, {}, {}, {}, [], {}, 'test-node')
+        [app]=inventory['agents']
+        assert app['tokensKnown'] is False and app['costKnown'] is False
+    finally:
+        store.stop(flush=True)
+    source=(Path(__file__).parents[1]/'clawmetry/static/js/app.js').read_text()
+    live='function _invLive(a)'+source.split('function _invLive(a)',1)[1].split('\nasync function _invFetchData',1)[0]
+    script=live+"\nconsole.log(JSON.stringify(_invLive({otlp:true,liveKnown:true,liveWorking:10})));"
+    result=subprocess.run(['node','-e',script],capture_output=True,text=True,check=True,timeout=10)
+    state=json.loads(result.stdout)
+    assert state['key']=='observed' and state['sessions']==0
+    assert 'not whether' in state['tip']

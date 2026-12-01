@@ -78,3 +78,6 @@ desktop/assets/version.txt
 nem_stats.c
 *.exp
 *.lib
+
+# Maven build output for the custom application recipe
+examples/otel/custom-app/java/target/

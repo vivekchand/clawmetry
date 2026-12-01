@@ -355,6 +355,7 @@ def _summarize_trace(session_id, rows):
     title = _derive_trace_title(rows)
     return {
         "trace_id": session_id,
+        "agent_type": _session_runtime(session_id),
         "name": session_id[:40],
         # First-user-prompt title for the MLflow-style trace header.
         # Empty string when no prompt is recoverable; the UI falls back
@@ -434,6 +435,9 @@ def _summarize_span_trace(row):
     """
     start_ts = row.get("start_ts") or 0
     tokens = int(row.get("tokens_input") or 0) + int(row.get("tokens_output") or 0)
+    if not tokens:
+        tokens = int(row.get("token_count") or 0)
+    tokens_recorded = any(row.get(key) is not None for key in ("tokens_input", "tokens_output", "token_count"))
     service = (row.get("service_name") or "").strip()
     root = (row.get("root_name") or "").strip()
     trace_id = row.get("trace_id") or ""
@@ -455,6 +459,8 @@ def _summarize_span_trace(row):
         "span_count": int(row.get("span_count") or 0),
         "model": row.get("model") or "",
         "total_tokens": tokens,
+        "tokens_recorded": tokens_recorded,
+        "cost_recorded": row.get("cost_usd") is not None,
         "total_cost_usd": round(float(row.get("cost_usd") or 0.0), 6),
         "error_count": 1 if has_error else 0,
         "has_subagents": False,
@@ -527,6 +533,8 @@ def _build_spans_from_store(rows):
             "duration_ms": float(r.get("duration_ms") or 0),
             "model": r.get("model") or "",
             "tokens": tokens,
+            "tokens_recorded": any(r.get(key) is not None for key in ("tokens_input", "tokens_output", "token_count")),
+            "cost_recorded": r.get("cost_usd") is not None,
             "cost": round(float(r.get("cost_usd") or 0.0), 6),
             "status": status,
             "is_subagent": False,

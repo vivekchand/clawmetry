@@ -1252,7 +1252,7 @@
   "tracing.reasoning_none_recorded": "No reasoning was recorded for this session. {runtime} exposes it only under some settings",
   "tracing.reasoning_not_exposed": "Reasoning is not exposed by {runtime}",
   "tracing.span_tree": "Span tree",
-  "tracing.subtitle": "Every session as a trace. Open one for the span waterfall, the span tree, and the agent graph.",
+  "tracing.subtitle": "Follow each request or session through the operations recorded by your application.",
   "tracing.thinking": "Thinking",
   "tracing.title": "Tracing",
   "tracing.tree_gantt": "Tree + Gantt",
@@ -2038,5 +2038,12 @@
   "delivery.soft_match": "Part of this link was inferred rather than read directly, so it may be wrong.",
   "delivery.no_cost": "No model spend fell inside the stretch that touched this.",
   "delivery.not_measured": "not measured",
-  "delivery.failed": "Delivery could not be loaded just now. It is usually the sync daemon restarting."
+  "delivery.failed": "Delivery could not be loaded just now. It is usually the sync daemon restarting.",
+  "tracing.synced_window": "Only recently synced traces are shown. Open the dashboard on the connected machine for full history.",
+  "tracing.sync_unavailable": "This trace data is not included in the recent sync. Check that the connected machine is online, then refresh.",
+  "tracing.synced_empty": "No matching traces are included in the recent sync. This does not mean the application has no recorded traces.",
+  "tracing.application_scope": "Showing this application’s recorded requests. Model usage appears only when supplied. Process controls and runtime files need a separate integration.",
+  "runtime.your_applications": "Your applications",
+  "tracing.detail_unavailable": "This trace is not available for the selected application or recent sync. Refresh the trace list to choose an available request.",
+  "runtime.all_sources": "All sources"
 }

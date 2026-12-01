@@ -1863,6 +1863,8 @@ async function loadContextEconomics() {
 
 
 function switchTab(name) {
+  if (typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(_cmRuntimeFilter())
+      && !_CM_APP_TABS[name]) name = 'tracing';
   // The old "LLM Context" tab (mostly hardcoded estimates, node-wide) merged
   // into Context usage (real per-turn readings, session + runtime scoped).
   // Alias so deep links and old bookmarks keep working.
@@ -12560,13 +12562,16 @@ var _CM_RT_PREFIXES = {
 // via ?runtime=<agent_type>; there is no session-id prefix to match client-side.
 // agentKey -> {label}. Populated by _cmRegisterOtlpRuntime as data arrives.
 var _CM_OTLP_RT = {};
-function _cmRegisterOtlpRuntime(key, label) {
+function _cmRegisterOtlpRuntime(key, label, observed) {
   if (!key) return;
   key = String(key);
   if (_CM_RT_PREFIXES.hasOwnProperty(key.toLowerCase())) return; // never shadow a native runtime
-  _CM_OTLP_RT[key] = { label: label || key };
+  _CM_OTLP_RT[key] = Object.assign(_CM_OTLP_RT[key] || {}, observed || {}, { label: label || key });
   // Surface the label so _cmRuntimeLabel / chips read 'My App (OTel)'.
   if (!_CM_RT_LABEL.hasOwnProperty(key)) _CM_RT_LABEL[key] = label || key;
+  if (typeof _cmRuntimeFilter === 'function' && _cmRuntimeFilter() === key) {
+    try { _cmApplyRuntimeTabVisibility(); } catch (e) {}
+  }
 }
 // True iff `rt` is a foreign OTLP app (agent_type filter, not session prefix).
 function _cmIsOtlpRuntime(rt) { return !!(rt && _CM_OTLP_RT.hasOwnProperty(rt)); }
@@ -12718,8 +12723,8 @@ var _CM_RT_NODEWIDE = {
 // Verify/regenerate: grep `Capability.` in each adapter. Guarded by
 // tests/test_runtime_tab_capability_parity.py (OSS) against openclaw.
 var _CM_RT_CAPS = {
-  openclaw:    ['SESSIONS','EVENTS','COST','SUBAGENTS','CRONS','SKILLS','MEMORY','BRAIN','LOGS','GATEWAY_RPC','CHANNELS'],
-  nemoclaw:    ['SESSIONS','EVENTS','COST','SUBAGENTS','CRONS','SKILLS','MEMORY','BRAIN','LOGS','GATEWAY_RPC','CHANNELS'], // sandboxed OpenClaw
+  openclaw:    ['SESSIONS','EVENTS','COST','SUBAGENTS','CRONS','SKILLS','MEMORY','BRAIN','LOGS','GATEWAY_RPC','CHANNELS','INPUTS','REASONING'],
+  nemoclaw:    ['SESSIONS','EVENTS','COST','SUBAGENTS','CRONS','SKILLS','MEMORY','BRAIN','LOGS','GATEWAY_RPC','CHANNELS','INPUTS','REASONING'], // sandboxed OpenClaw
   claude_code: ['SESSIONS','EVENTS','COST','SUBAGENTS'],
   // SUBAGENTS on every entry below mirrors the adapter's _base_capabilities()
   // as shipped in clawmetry-pro 0.7.28 (checked 2026-09-15). A local install
@@ -12774,6 +12779,10 @@ var _CM_RT_CAPS = {
 // Capability -> the sidebar tabs it enables. A tab shows iff the runtime
 // declares (at least) one capability that enables it.
 var _CM_CAP_TABS = {
+  TRACES:      ['tracing'],
+  INPUTS:      ['tracing'],
+  REASONING:   ['tracing'],
+  SUBAGENTS:   ['agents'],
   SESSIONS:    ['overview'],
   // context-economics moved COST → EVENTS with the LLM Context merge: the
   // utilization gauge reads per-turn usage tokens (an EVENTS concern), so
@@ -12818,16 +12827,17 @@ var _CM_RT_ALL_TABS = ['node-activity','flow','brain','models','tracing','turn-a
   'context-economics','approvals','guard','signals','compliance','alerts','usage','crons','memory',
   'notifications','security','policy','skills','selfevolve',
   'nemoclaw','logs','version-impact','agents'];
-// Foreign OTLP apps only emit spans/traces (events + maybe cost). They get the
-// EVENTS + COST tabs (Brain/Tracing/Models/Context/Turn-anatomy/Cost), plus the
-// roster; OpenClaw-only concepts (Crons/Memory/Skills/Channels/Subagents) do not
-// apply and stay hidden. Honest scope notes still cover any aggregate tab.
-var _CM_OTLP_CAPS = ['EVENTS', 'COST'];
+// A custom application's guaranteed capability is request tracing. Rich
+// model/tool/usage metadata stays in those traces; native-runtime screens
+// require a separately verified integration and are not implied by OTLP.
+var _CM_OTLP_CAPS = ['TRACES'];
+var _CM_APP_TABS = {tracing:1, inventory:1};
 function _cmCapsForRuntime(rt) {
   if (_cmIsOtlpRuntime(rt)) return _CM_OTLP_CAPS;
   return _CM_RT_CAPS[rt];
 }
 function _cmShownTabsForRuntime(rt) {
+  if (_cmIsOtlpRuntime(rt)) return _CM_APP_TABS;
   var show = {};
   _CM_NODE_TABS.forEach(function (t) { show[t] = 1; });
   (_cmCapsForRuntime(rt) || []).forEach(function (cap) {
@@ -12838,6 +12848,21 @@ function _cmShownTabsForRuntime(rt) {
 }
 function _cmApplyRuntimeTabVisibility() {
   var rt = (typeof _cmRuntimeFilter === 'function') ? _cmRuntimeFilter() : 'all';
+  var customApp = _cmIsOtlpRuntime(rt);
+  var appNav = document.querySelectorAll('.left-nav-item[data-tab], .nav-tab[data-tab]');
+  Array.prototype.forEach.call(appNav, function (item) {
+    if (customApp) {
+      if (!item.hasAttribute('data-cm-app-display')) item.setAttribute('data-cm-app-display', item.style.display || '');
+      item.style.display = _CM_APP_TABS[item.getAttribute('data-tab')] ? '' : 'none';
+    } else if (item.hasAttribute('data-cm-app-display')) {
+      item.style.display = item.getAttribute('data-cm-app-display');
+      item.removeAttribute('data-cm-app-display');
+    }
+  });
+  if (customApp) {
+    if (!_CM_APP_TABS[_cmCurrentTab] && typeof switchTab === 'function') switchTab('tracing');
+    return;
+  }
   // 'all' or an unknown/unmapped runtime => show everything (never silently drop).
   var showAll = !rt || rt === 'all' || !_cmCapsForRuntime(rt);
   var shown = showAll ? null : _cmShownTabsForRuntime(rt);
@@ -12880,23 +12905,12 @@ function _cmApplyRuntimeScopeNote(name) {
   var noteId = 'cm-rt-scope-note';
   var existing = page.querySelector('#' + noteId);
   var rt = _cmRuntimeFilter();
-  // Foreign OTLP / OpenLLMetry app selected. These have no session-id prefix, so
-  // the session/event tabs that filter client-side by prefix cannot scope to
-  // them honestly. Rather than silently empty (or worse, show node-wide and call
-  // it the app's data), state plainly that this app is observed via OTLP traces
-  // and its scoped views live where the data actually is (the Inventory roster
-  // row + cost/tokens). The Inventory tab keeps its own roster note below.
-  // 'inventory' has its own roster note; transcripts has its own
-  // scoped empty-state (_cmRuntimeEmptyMsg), so skip both
-  // to avoid a conflicting double-note.
-  if (_cmIsOtlpRuntime(rt) && name !== 'inventory') {
-    var _otl = _cmRuntimeLabel(rt);
-    var _otmsg = '<strong>' + escHtml(_otl) + '</strong> is observed via OpenLLMetry / OTLP traces. '
-      + 'This view shows <strong>all runtimes</strong>; its scoped tokens, cost and sessions are on the '
-      + '<strong>Agent Inventory</strong> roster.';
-    var _othtml = '<div id="' + noteId + '" style="display:flex;align-items:center;gap:8px;margin:0 0 14px;padding:9px 13px;border-radius:8px;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.35);font-size:12px;color:var(--text-secondary);line-height:1.4;"><span style="color:#d97706;font-size:13px;flex-shrink:0;">&#9888;</span><span>' + _otmsg + '</span></div>';
-    if (existing) existing.outerHTML = _othtml;
-    else page.insertAdjacentHTML('afterbegin', _othtml);
+  if (_cmIsOtlpRuntime(rt)) {
+    if (name !== 'tracing') { if (existing) existing.remove(); return; }
+    var message = t('tracing.application_scope', null, 'Showing this application’s recorded requests. Model usage appears only when supplied. Process controls and runtime files need a separate integration.');
+    var appNote = '<div id="' + noteId + '" style="margin:0 0 14px;padding:9px 13px;border-radius:8px;background:var(--bg-secondary);font-size:12px;color:var(--text-secondary);line-height:1.5;">' + escHtml(message) + '</div>';
+    if (existing) existing.outerHTML = appNote;
+    else page.insertAdjacentHTML('afterbegin', appNote);
     return;
   }
   // Overview is a MIX: some cards re-scope with the runtime switcher (today's
@@ -13121,6 +13135,10 @@ function _cmPopulateGlobalRuntime(counts) {
     try { _neverChosen = localStorage.getItem('cm-runtime-filter') === null; } catch (e) {}
     if (_neverChosen) {
       var _nonzero = observed.filter(function(k) { return (counts[k] || 0) > 0; });
+      if (_nonzero.length === 0 && otlpApps.length === 1) {
+        _cmSetRuntimeFilter(otlpApps[0]);
+        try { _cmApplyRuntimeTabVisibility(); } catch (e) {}
+      }
       if (_nonzero.length === 1 && !otlpApps.length) {
         _cmSetRuntimeFilter(_nonzero[0]);
         try { _cmApplyRuntimeTabVisibility(); } catch (e) {}
@@ -13129,7 +13147,7 @@ function _cmPopulateGlobalRuntime(counts) {
   }
   var gate = observed.filter(function(k) { return counts[k]; }).length +
     otlpApps.length + locked.length;
-  if (gate < 2) { wrap.style.display = 'none'; return; }
+  if (gate < 2 && !otlpApps.length) { wrap.style.display = 'none'; return; }
   var active = _cmRuntimeFilter();
   if (active !== 'all' && !counts[active] && !_cmLockedRuntimes[active] && !_cmFreeRuntimes[active]) active = 'all';
   var total = observed.reduce(function(a, k) { return a + (counts[k] || 0); }, 0);
@@ -13140,11 +13158,7 @@ function _cmPopulateGlobalRuntime(counts) {
   function _opt(k) {
     var lbl = _CM_RT_LABEL[k] || k;
     if (_cmIsOtlpRuntime(k)) {
-      // Foreign OTLP/OpenLLMetry app: count is sessions or traces; keep the
-      // wording neutral ("activity") since a pure-trace app has no sessions.
-      var on = counts[k] || 0;
-      var act = on ? (' · ' + on + (on === 1 ? ' trace' : ' traces')) : '';
-      return '<option value="' + k + '">' + escHtml(lbl) + act + '</option>';
+      return '<option value="' + k + '">' + escHtml(lbl) + '</option>';
     }
     if (_cmLockedRuntimes[k]) {
       // A locked (Pro) runtime that is ACTUALLY DETECTED on this machine is the
@@ -13163,13 +13177,13 @@ function _cmPopulateGlobalRuntime(counts) {
   }
   var lockedRunning = locked.filter(function(k) { return _cmRunningRuntimes[k]; });
   var lockedOther = locked.filter(function(k) { return !_cmRunningRuntimes[k]; });
-  var html = '<option value="all">All runtimes · ' + _sessLabel(total) + '</option>';
+  var html = '<option value="all">' + (otlpApps.length ? escHtml(t('runtime.all_sources', null, 'All sources')) : 'All runtimes · ' + _sessLabel(total)) + '</option>';
   observed.forEach(function(k) { html += _opt(k); });
   // Foreign OpenLLMetry / OTLP apps (bring your own agent): grouped on their own
   // so a LangChain / CrewAI / OpenAI-Agents app reads as distinct from a native
   // runtime. Selecting one scopes server-side by agent_type.
   if (otlpApps.length) {
-    html += '<optgroup label="OpenLLMetry / OTLP apps">';
+    html += '<optgroup label="' + escHtml(t('runtime.your_applications', null, 'Your applications')) + '">';
     otlpApps.forEach(function(k) { html += _opt(k); });
     html += '</optgroup>';
   }
@@ -13269,7 +13283,10 @@ function _invHasCost(rt) {
   // Foreign OTLP apps report cost from their spans (when the instrumentation
   // emits it); treat them as cost-capable so the roster shows their $ instead
   // of "--".
-  if (_cmIsOtlpRuntime(rt)) return true;
+  if (_cmIsOtlpRuntime(rt)) {
+    var app = _CM_OTLP_RT[rt] || {};
+    return app.costKnown === true || (app.costKnown == null && Number(app.costUsd || 0) > 0);
+  }
   var caps = _CM_RT_CAPS[rt] || [];
   return caps.indexOf('COST') !== -1;
 }
@@ -13312,6 +13329,10 @@ function _invLive(a) {
   if (secs == null && a && a.lastActivityMs) {
     var _ms = Number(a.lastActivityMs);
     if (isFinite(_ms) && _ms > 0) secs = Math.max(0, (Date.now() - _ms) / 1000);
+  }
+  if (a && a.otlp) {
+    return {key:'observed', word:'Observed from traces', cls:'inv-doing-quiet', color:'#38bdf8',
+      sessions:0, secs:secs, tip:'Trace telemetry confirms recorded requests, not whether the application process is running.'};
   }
   if (!known) {
     return { key: 'unknown', word: 'Unknown', cls: 'inv-doing-quiet', color: '#6b7280',
@@ -13650,6 +13671,12 @@ function _invToggleInactive(el) {
 
 function _invExpandHtml(a) {
   var rt = a.agentKey;
+  if (a.otlp) {
+    var tokenText = a.tokensKnown === true || Number(a.tokens || 0) > 0
+      ? Number(a.tokens || 0).toLocaleString() + ' tokens' : 'Token usage not reported';
+    return '<div class="inv-expand"><div class="inv-facts">' + escHtml(tokenText)
+      + '</div><div class="inv-deep"><button class="inv-deep-btn" onclick="event.stopPropagation();_invDeepLink(\'' + escHtml(rt) + '\',\'tracing\')">Open request traces</button></div></div>';
+  }
   var facts = ''
     + '<span class="inv-fact">' + (a.turns || 0) + ' turns</span>'
     + '<span class="inv-fact">' + ((a.tokens || 0).toLocaleString()) + ' tokens</span>'
@@ -13766,12 +13793,19 @@ async function renderInventory() {
   var inv = await _invFetchData();
   var agents = (inv && inv.agents) || [];
 
+
+
   // Register any foreign OTLP/OpenLLMetry app in the roster so _cmIsOtlpRuntime /
   // _invHasCost / the header dropdown recognise it (the roster is the canonical
   // source for the app set; the dropdown is fed from the same data on init).
   agents.forEach(function (a) {
-    if (a && a.otlp && a.agentKey) _cmRegisterOtlpRuntime(a.agentKey, a.displayName || a.agentKey);
+    if (a && a.otlp && a.agentKey) _cmRegisterOtlpRuntime(a.agentKey, a.displayName || a.agentKey, a);
   });
+  var selectedApp = _cmIsOtlpRuntime(_cmRuntimeFilter()) ? _cmRuntimeFilter() : null;
+  if (selectedApp) {
+    agents = agents.filter(function(a) { return a.agentKey === selectedApp; });
+    inv = Object.assign({}, inv, {agents: agents});
+  }
 
   var statsEl = document.getElementById('inv-stats');
   var rosterEl = document.getElementById('inv-roster');
@@ -13856,7 +13890,10 @@ async function renderInventory() {
   // "Working now" counts SESSIONS producing output, the same unit the Home
   // hero leads with. The old tile counted the process-heartbeat flag and so
   // read "0 of 11" on a machine with four live Claude Code sessions.
-  if (!liveKnown) {
+  if (selectedApp) {
+    setTxt('inv-tile-alive', 'Not reported');
+    setSub('inv-tile-alive-sub', 'Trace telemetry does not report process state');
+  } else if (!liveKnown) {
     setTxt('inv-tile-alive', 'Unknown');
     setSub('inv-tile-alive-sub', 'Daemon did not answer');
   } else {
@@ -13874,14 +13911,14 @@ async function renderInventory() {
   // This node-wide sum is an API-equivalent estimate. A detected account
   // plan cannot establish what each runtime's provider actually charged.
   var todaySub = document.getElementById('inv-tile-today-sub');
-  setTxt('inv-tile-today', _invFmtUsd(totalCost24h));
+  setTxt('inv-tile-today', selectedApp && !_invHasCost(selectedApp) ? 'Not reported' : _invFmtUsd(totalCost24h));
   if (todaySub) {
-    todaySub.textContent = 'API-equivalent estimate · Check your provider account for actual charges';
+    todaySub.textContent = selectedApp && !_invHasCost(selectedApp) ? 'This application has not supplied cost metadata.' : 'API-equivalent estimate · Check your provider account for actual charges';
     todaySub.style.display = '';
   }
   var health = _invHealth(agents);
-  setTxt('inv-tile-health', health.txt);
-  setSub('inv-tile-health-sub', health.sub);
+  setTxt('inv-tile-health', selectedApp ? 'Not measured' : health.txt);
+  setSub('inv-tile-health-sub', selectedApp ? 'Trace delivery does not measure application health' : health.sub);
   var healthEl = document.getElementById('inv-tile-health');
   if (healthEl) healthEl.className = 'stats-footer-value ' + (health.cls || '');
   if (statsEl) statsEl.style.display = '';
@@ -13896,7 +13933,7 @@ async function renderInventory() {
   var evalEl = document.getElementById('inv-node-eval');
   if (toolsEl) toolsEl.textContent = 'node tools: ' + toolTotal;
   if (evalEl) evalEl.textContent = 'node eval: ' + (evalScore != null ? (Math.round(evalScore * 100) / 100) : 'paused');
-  if (stripEl) stripEl.style.display = (toolTotal || evalScore != null) ? '' : 'none';
+  if (stripEl) stripEl.style.display = !selectedApp && (toolTotal || evalScore != null) ? '' : 'none';
 
   rosterEl.innerHTML = _invRenderRoster(inv);
 
@@ -14207,7 +14244,7 @@ async function _cmLoadOtlpRuntimes() {
   var counts = {};
   agents.forEach(function(a) {
     if (!a || !a.otlp || !a.agentKey) return;
-    _cmRegisterOtlpRuntime(a.agentKey, a.displayName || a.agentKey);
+    _cmRegisterOtlpRuntime(a.agentKey, a.displayName || a.agentKey, a);
     // Dropdown count: prefer sessions, fall back to traces/spans so a pure-trace
     // app (sessions=0) still shows a non-zero presence and stays listed.
     var n = a.sessions || a.traces || a.spans || 1;
@@ -16563,6 +16600,9 @@ function _taRenderTurn(t) {
 }
 
 async function loadTracing() {
+  var requestRuntime = _cmRuntimeFilter();
+  var requestGeneration = window._traceRequestGeneration = (window._traceRequestGeneration || 0) + 1;
+  function staleTraceRequest() { return requestRuntime !== _cmRuntimeFilter() || requestGeneration !== window._traceRequestGeneration; }
   if (window._pendingInvestigation) {
     var investigation = window._pendingInvestigation; window._pendingInvestigation = null;
     return window.cmLoadInvestigation(investigation);
@@ -16576,9 +16616,12 @@ async function loadTracing() {
     viewTrace(_pds);
     return;
   }
+  window._allTraces = [];
   tracingShowList();
   var el = document.getElementById('trace-list');
   if (!el) return;
+  var coverageNote = document.getElementById('trace-coverage');
+  if (coverageNote) { coverageNote.hidden = true; coverageNote.textContent = ''; }
   el.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.loading_traces_hellip", null, "Loading traces…") + '</div>';
   var data;
   try {
@@ -16586,18 +16629,31 @@ async function loadTracing() {
     // has no session-id prefix, so client-side filtering would empty the
     // list; the server filters spans by agent_type and events by prefix.
     data = await fetch('/api/traces?limit=200&runtime='
-      + encodeURIComponent(_cmRuntimeFilter())).then(function(r){ return r.json(); });
+      + encodeURIComponent(requestRuntime)).then(function(r){ return r.json(); });
   } catch (e) {
+    if (staleTraceRequest()) return;
     el.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.could_not_load_traces", null, "Could not load traces.") + '</div>';
     return;
   }
+  if (staleTraceRequest()) return;
+  var syncedWindow = !!(data && data.coverage && data.coverage.snapshot_window);
+  if (syncedWindow && coverageNote) {
+    coverageNote.hidden = false;
+    coverageNote.textContent = t('tracing.synced_window', null, 'Only recently synced traces are shown. Open the dashboard on the connected machine for full history.');
+  }
   if (!data || data.available === false) {
-    el.innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-secondary);font-size:13px;">' + t("app.traces_read_from_the_local_event_store_which_is_no", null, "Traces read from the local event store, which is not available here.") + '</div>';
+    var unavailableText = syncedWindow
+      ? t('tracing.sync_unavailable', null, 'This trace data is not included in the recent sync. Check that the connected machine is online, then refresh.')
+      : t("app.traces_read_from_the_local_event_store_which_is_no", null, "Traces read from the local event store, which is not available here.");
+    el.innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-secondary);font-size:13px;">' + escHtml(unavailableText) + '</div>';
     return;
   }
   window._allTraces = data.traces || [];
   if (!window._allTraces.length) {
-    el.innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-secondary);font-size:13px;">' + t("app.no_traces_yet_they_appear_here_once_your_agent_run", null, "No traces yet. They appear here once your agent runs.") + '</div>';
+    var emptyText = syncedWindow
+      ? t('tracing.synced_empty', null, 'No matching traces are included in the recent sync. This does not mean the application has no recorded traces.')
+      : t("app.no_traces_yet_they_appear_here_once_your_agent_run", null, "No traces yet. They appear here once your agent runs.");
+    el.innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-secondary);font-size:13px;">' + escHtml(emptyText) + '</div>';
     return;
   }
   el.style.cssText = 'padding:0;overflow:hidden;';
@@ -16660,7 +16716,7 @@ function _renderTraceRows() {
     var when = t.start_ms ? new Date(t.start_ms).toLocaleString() : '';
     var statusDot = t.status === 'error' ? '#ef4444' : '#22c55e';
     var cost = t.total_cost_usd || 0;
-    var costStr = cost ? '$' + (cost < 0.01 ? cost.toFixed(4) : cost.toFixed(3)) : '&mdash;';
+    var costStr = t.cost_recorded === false ? 'Not reported' : (cost || t.cost_recorded === true) ? '$' + (cost < 0.01 ? cost.toFixed(4) : cost.toFixed(3)) : '&mdash;';
     html += '<div onclick="viewTrace(\'' + escHtml(t.trace_id) + '\')" '
       + 'style="display:flex;gap:12px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border-secondary);cursor:pointer;" '
       + 'onmouseover="this.style.background=\'var(--bg-tertiary,#1e293b)\'" onmouseout="this.style.background=\'\'">'
@@ -16693,6 +16749,9 @@ function tracingShowList() {
 }
 
 async function viewTrace(traceId) {
+  var requestRuntime = _cmRuntimeFilter();
+  var requestGeneration = window._traceRequestGeneration = (window._traceRequestGeneration || 0) + 1;
+  function staleTraceDetail() { return requestRuntime !== _cmRuntimeFilter() || requestGeneration !== window._traceRequestGeneration; }
   var list = document.getElementById('trace-list');
   var detail = document.getElementById('trace-detail');
   var back = document.getElementById('trace-back-btn');
@@ -16704,14 +16763,23 @@ async function viewTrace(traceId) {
   if (tg) tg.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.loading_trace_hellip", null, "Loading trace…") + '</div>';
   var pane = document.getElementById('trace-span-pane');
   if (pane) pane.innerHTML = '<div style="color:var(--text-muted);font-size:12px;text-align:center;padding:32px 14px;">Select a span on the left to see its <b>' + t("app.chat", null, "Chat") + '</b>, <b>' + t("app.inputs", null, "Inputs") + '</b>, <b>' + t("app.outputs", null, "Outputs") + '</b>, <b>' + t("app.attributes", null, "Attributes") + '</b>, and <b>' + t("app.events", null, "Events") + '</b>.</div>';
+  window._traceData = null;
+  var oldMeta = document.getElementById('trace-detail-meta');
+  if (oldMeta) oldMeta.innerHTML = '';
   window._traceActiveSpanId = null;
   window._traceSpanCache = {};
   window._traceCollapsed = {};
   var data;
   try {
-    data = await fetch('/api/trace/' + encodeURIComponent(traceId)).then(function(r){ return r.json(); });
+    data = await fetch('/api/trace/' + encodeURIComponent(traceId) + '?runtime=' + encodeURIComponent(requestRuntime)).then(function(r){ return r.json(); });
   } catch (e) {
+    if (staleTraceDetail()) return;
     if (tg) tg.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t("app.could_not_load_trace", null, "Could not load trace.") + '</div>';
+    return;
+  }
+  if (staleTraceDetail()) return;
+  if (!data || data.available === false || data.error) {
+    if (tg) tg.innerHTML = '<div style="padding:18px;color:var(--text-muted);">' + t('tracing.detail_unavailable', null, 'This trace is not available for the selected application or recent sync. Refresh the trace list to choose an available request.') + '</div>';
     return;
   }
   window._traceData = data;

@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Run custom application recipes against a live receiver and read their traces.
+
+Uses the agent's own Python environment and, optionally, Java/Maven. This checks
+real classifier executions and transport, not model-provider inference.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def verify(url, token, python, java=False):
+    env = os.environ.copy()
+    env.update({"OTEL_EXPORTER_OTLP_ENDPOINT": url,
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": url.rstrip("/") + "/v1/traces",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
+                "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none",
+                "OTEL_TRACES_EXPORTER": "otlp"})
+    # This verifier uses a loopback receiver; no ingest credential is needed.
+    for key in ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_SERVICE_NAME"):
+        env.pop(key, None)
+    examples = ROOT / "examples/otel/custom-app"
+    commands = [
+        ("http", "support_classifier_http", [sys.executable, str(examples / "http_app.py")]),
+        ("python", "support_classifier_python", [python, str(examples / "python_app.py")]),
+    ]
+    if java:
+        commands.append(("java", "support_classifier_java", ["mvn", "-q", "-f", str(examples / "java/pom.xml"), "compile", "exec:java"]))
+
+    def get(path):
+        headers = {"Authorization": "Bearer " + token} if token else {}
+        request = urllib.request.Request(url.rstrip("/") + path, headers=headers)
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+
+    evidence = []
+    for language, runtime, command in commands:
+        result = subprocess.run(command, env=env, cwd=ROOT, capture_output=True,
+                                text=True, timeout=180, check=True)
+        output = next(json.loads(line) for line in result.stdout.splitlines()
+                      if line.strip().startswith('{"category"'))
+        assert output["category"] == "billing", output
+        trace_id = output["trace_id"]
+        detail = get("/api/trace/" + trace_id)
+        assert detail["source"] == "spans", detail
+        assert len(detail["spans"]) == 2, detail
+        roots = detail["root_span_ids"]
+        assert len(roots) == 1, detail
+        child = next(s for s in detail["spans"] if s["name"] == "predict category")
+        assert child["parent_span_id"] == roots[0], detail
+        assert not child.get("tokens") and not child.get("model"), child
+        listing = get("/api/traces?runtime=" + runtime)
+        assert any(t["trace_id"] == trace_id for t in listing["traces"]), listing
+        assert not get("/api/traces?runtime=absent_custom_app")["traces"]
+        evidence.append({"language": language, "runtime": runtime,
+                         "trace_id": trace_id, "span_count": len(detail["spans"]),
+                         "workload": "deterministic local classifier"})
+    return evidence
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:8900")
+    parser.add_argument("--token", default="")
+    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--java", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(verify(args.url, args.token, args.python, args.java), indent=2))
