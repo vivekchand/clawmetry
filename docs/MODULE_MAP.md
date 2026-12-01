@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-361 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+365 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -161,6 +161,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/alert_evaluator.py` | large | Local alert-rule evaluator — pure logic, no I/O (PRD #779 PR-D part 2). |
 | `clawmetry/apikeys.py` | medium | scoped, revocable read keys for custom UIs. |
 | `clawmetry/apikeys_public.py` | small | read-side helpers for the keyed public API. |
+| `clawmetry/application_accounting.py` | medium | Validated operation metadata retained atomically with an OTLP span. |
 | `clawmetry/application_archive_builder.py` | small | Prepare immutable encrypted pages from one coherent writer capture. |
 | `clawmetry/application_archive_capture.py` | small | Bounded raw capture on the daemon writer, decoding after its lock is released. |
 | `clawmetry/application_archive_index.py` | small | Bounded copy-on-write ordered archive directories; no network or SQL here. |
@@ -170,6 +171,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/application_archive_service.py` | small | Explicit archive setup and a bounded daemon publisher, using its one writer. |
 | `clawmetry/application_archive_store.py` | medium | Writer-owned archive journal and exact-ciphertext publication outbox. |
 | `clawmetry/application_archive_transport.py` | small | Bounded archive HTTP transport; explicit opt-in is enforced by its caller. |
+| `clawmetry/application_costs.py` | small | Bounded connected Costs snapshots. |
 | `clawmetry/application_history.py` | medium | Bounded application history projections, independent of legacy sessions. |
 | `clawmetry/approval_binding.py` | small | Strict invocation identity shared by approval readers and writers. |
 | `clawmetry/approval_events.py` | small | The public seam between approvals and whoever delivers them. |
@@ -209,6 +211,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/cost_optimizer_snapshot.py` | small | Cost Optimizer slice for the hosted dashboard (AC-OBS-CEA-023.9). |
 | `clawmetry/cost_windows.py` | medium | One definition of "today", "this week" and "this month" for every cost surface. |
 | `clawmetry/cursor_connector.py` | medium | Opt-in pull of Cursor cloud-agent usage, with the operator's own key. |
+| `clawmetry/custom_operations.py` | medium | Pure, bounded identity and numeric evidence for custom OTLP operations. |
 | `clawmetry/daemon_registration.py` | medium | one place that knows how to make the sync daemon survive a reboot/logoff/crash, on every OS. |
 | `clawmetry/deepeval_bridge.py` | medium | optional DeepEval metric engine (local-first). |
 | `clawmetry/delegated_usage.py` | medium | Usage for work a runtime handed to another vendor's agent. |
@@ -298,7 +301,8 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/org_key.py` | small | The organisation key: one secret, shared by the people in one organisation. |
 | `clawmetry/otel_discovery.py` | medium | Find applications on this machine that already emit OpenTelemetry (#4784). |
 | `clawmetry/otel_exporter.py` | medium | Outbound OTLP trace exporter for ClawMetry. |
-| `clawmetry/otel_profiles.py` | small | OTel runtime profiles — the seam between the generic OTLP receiver and runtime-specific knowledge (WO-57). |
+| `clawmetry/otel_openclaw.py` | small | Free OpenClaw exporter compatibility, independent of configured service name. |
+| `clawmetry/otel_profiles.py` | medium | OTel runtime profiles — the seam between the generic OTLP receiver and runtime-specific knowledge (WO-57). |
 | `clawmetry/otel_push.py` | small | OSS delegating shim after the impl moved to clawmetry-pro. |
 | `clawmetry/otlp_content.py` | medium | How much content received telemetry keeps (REQ-OBS-OTG-001, AC-OBS-OTG-001.9). |
 | `clawmetry/otlp_guard.py` | medium | OTLP intake, before it is stored or judged (REQ-OBS-OTG-001). |

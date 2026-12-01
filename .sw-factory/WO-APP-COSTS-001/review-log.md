@@ -86,3 +86,22 @@ Isolated volume evidence:500000 retained spans plus2500 model operations,
 6490000 metadata bytes, cold query median0.361s, five runs; batch write2.644s.
 Fixture only, never live usage proof. Receipt: application-costs-volume-profile.json.
 Exact candidate/CI/published wheel/cloud acceptance remains pending.
+
+
+## Round 5: Exact pre-release candidate
+
+Reviewer APPROVED public601dd72a31 and cloud35a68fcd7. Independent131public
+parser/identity/accounting/Costs/receiver checks and11executing cloud bridge
+checks passed. The reviewer executed the candidate's actual tiny text model
+and checked its measured tokenizer counts and absent reported USD.
+
+A final presentation finding was fixed before acceptance: pre-activation
+periods now keep a visible coverage warning above totals, even with details
+collapsed. Four renderer cases passed independently. Refreshed desktop/mobile
+and request images were inspected, and both actual browser gates require the
+visible capture-start explanation. Root's explicit real-work operator test passed.
+
+Initial CI failures were the generated module map and citation formatting.
+The map is regenerated, and the PR now has the exact portable record citation.
+Neither required changing runtime behavior or weakening a check.
+CI, separate release, published artifact and production acceptance remain pending.
