@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Fixed: keep request history responsive as retained data grows (#6806)
+
+- Refresh ordinary request summaries through selective reads instead of scanning all retained operations on every update.
+- Share one scan when several large requests update together. Complete application-scoped totals, late corrections, moved operations and unknown usage remain intact.
+- Verified executing writer profiles on two DuckDB versions, growing and interleaved stores, first large uploads, independent review and required CI. The actual Java application also reached the candidate receiver, store and trace API.
+
 ### Fixed: keep encrypted history publishing after daemon restarts (#6801)
 
 - Claim the daemon writer before store warm-up so a stale discovery marker cannot leave background history publishing connected to a proxy.
