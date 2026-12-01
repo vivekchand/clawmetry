@@ -61,6 +61,8 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
+from clawmetry import url_guard as _url_guard
+
 log = logging.getLogger("clawmetry-approvals")
 
 # ── Kill-handler registry ────────────────────────────────────────────────────
@@ -514,13 +516,27 @@ def _fetch_cloud_policies(api_key: str) -> list[dict]:
         return _cloud_policies_cache[1]
     import urllib.request
     from clawmetry.sync import INGEST_URL
+    # INGEST_URL is operator configuration, not a literal: clawmetry.endpoints
+    # resolves it from CLAWMETRY_ENDPOINT, then CLAWMETRY_INGEST_URL, then the
+    # "endpoint" key in ~/.clawmetry/config.json. `urlopen` also speaks file://
+    # and ftp://, so a `file:///...` endpoint would make this GET read a local
+    # path and hand its bytes to the policy compiler. Raised in the same shape
+    # as the network failure this function already lets through -- both callers
+    # (_load_policies here, _load_policies_fast in hooks_claude_code) catch it
+    # and fall back to local YAML / the stale disk cache. Checked after the TTL
+    # short-circuit above, so a warm cache still answers, and before the cache
+    # is rewritten, so a misconfigured endpoint cannot blank it.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(INGEST_URL):
+        raise RuntimeError(
+            "configured ClawMetry endpoint is not an http(s) URL")
     req = urllib.request.Request(
         f"{INGEST_URL.rstrip('/')}/api/cloud/policies",
         headers={"Authorization": f"Bearer {api_key}",
                  "X-ClawMetry-Action-Binding": "v1"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - url_guard.is_http_url
         data = json.loads(resp.read())
     policies = data.get("policies") or []
     _cloud_policies_cache = (now, policies)
@@ -694,6 +710,17 @@ def _post_approval_request(api_key: str, payload: dict) -> Optional[dict]:
     """
     import urllib.request, urllib.error
     from clawmetry.sync import INGEST_URL
+    # Same configured base as _fetch_cloud_policies, and the same reason to
+    # screen it: `urlopen` serves a file:// URL even when the Request carries
+    # a data= body, so a `file:///...` endpoint would read that path and hand
+    # the bytes back as if cloud had answered the approval request. Refused as
+    # the None this function already returns on failure, which the caller
+    # turns into its `unavailable()` branch. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(INGEST_URL):
+        log.warning(
+            "approval request POST skipped: configured ClawMetry endpoint "
+            "is not an http(s) URL")
+        return None
     try:
         body = json.dumps(payload).encode()
         headers = {
@@ -706,7 +733,7 @@ def _post_approval_request(api_key: str, payload: dict) -> Optional[dict]:
             f"{INGEST_URL.rstrip('/')}/api/approvals/request",
             data=body, headers=headers, method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:  # nosec B310 - url_guard.is_http_url
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         try:
@@ -799,6 +826,21 @@ def _local_blocking_enabled(api_key: Optional[str]) -> bool:
 def _poll_decision(api_key: str, approval_id: str, timeout_s: int) -> str:
     """Poll cloud for the decision. Returns one of: approved/denied/timeout/error."""
     import urllib.request
+
+    from clawmetry.sync import INGEST_URL as _ingest_base
+    # Belt and suspenders on the same configured base. In practice this loop is
+    # only reached after _post_approval_request answered, so its guard has
+    # already screened the scheme; this one covers a config rewritten between
+    # the POST and the poll. Returned as the "error" this function already
+    # declares, which the caller treats exactly as it treats a raised
+    # exception, rather than spinning the retry loop for the whole policy
+    # timeout against a scheme that can never answer.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(_ingest_base):
+        log.warning(
+            "approval poll aborted: configured ClawMetry endpoint is not an "
+            "http(s) URL")
+        return "error"
     start = time.time()
     deadline = start + timeout_s + 5  # 5 s grace past policy expiry
     last_status = "pending"
@@ -810,7 +852,7 @@ def _poll_decision(api_key: str, approval_id: str, timeout_s: int) -> str:
                 headers={"Authorization": f"Bearer {api_key}"},
                 method="GET",
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - url_guard.is_http_url
                 data = json.loads(resp.read())
                 last_status = data.get("status", "pending")
                 if last_status in ("approved", "denied", "timeout", "expired"):

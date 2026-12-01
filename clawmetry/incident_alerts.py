@@ -127,6 +127,21 @@ def send_cloud(incident: dict, message: str) -> bool:
         "runtime": str(incident.get("runtime") or ""),
         "event_id": f"{sid}:{kind}",
     }
+    # `base` is sync.INGEST_URL, which clawmetry.endpoints resolves from
+    # CLAWMETRY_ENDPOINT, then CLAWMETRY_INGEST_URL, then the "endpoint" key in
+    # ~/.clawmetry/config.json -- operator configuration, not a literal.
+    # `urlopen` serves a file:// URL even when the Request carries a data=
+    # body, so a `file:///...` endpoint would read that path and the `ok` test
+    # below would report the incident as delivered to cloud when nothing left
+    # the box. Screened with the same guard this module already applies to the
+    # webhook destination below, and refused as the False this function
+    # already returns for a notice it could not send.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(base):
+        log.warning(
+            "cloud incident notice skipped: configured ClawMetry endpoint "
+            "is not an http(s) URL")
+        return False
     try:
         req = urllib.request.Request(
             base + _CLOUD_NOTIFY_PATH, data=json.dumps(payload).encode("utf-8"),
@@ -134,7 +149,7 @@ def send_cloud(incident: dict, message: str) -> bool:
                      "Authorization": f"Bearer {api_key}",
                      "X-Node-Id": node_id, "User-Agent": "clawmetry"},
             method="POST")
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:  # nosec B310 - url_guard.is_http_url
             body = json.loads(resp.read() or b"{}")
         return bool(isinstance(body, dict) and body.get("ok"))
     except Exception as e:  # noqa: BLE001

@@ -95,6 +95,7 @@ import time
 import uuid
 
 from clawmetry import hook_ownership
+from clawmetry import url_guard as _url_guard
 
 _CONFIG_PATH = os.path.expanduser("~/.clawmetry/config.json")
 _MARKER_PATH = os.path.expanduser("~/.clawmetry/hooks_installed.json")
@@ -387,17 +388,26 @@ def _push_notify(api_key: str, kind: str, title: str, body: str,
     at the desk" section (kind=input records, stop/clear clears)."""
     try:
         import urllib.request
+        # _ingest_url() reads CLAWMETRY_INGEST_URL, so the scheme is operator
+        # configuration rather than a literal. `urlopen` serves a file:// URL
+        # even when the Request carries a data= body, so a `file:///...`
+        # endpoint would read that path and this function would report the
+        # push as sent. Refused as the False this fire-and-forget notifier
+        # already returns when it cannot deliver. See clawmetry/url_guard.py.
+        base = _ingest_url()
+        if not _url_guard.is_http_url(base):
+            return False
         payload = {"kind": kind, "title": title, "body": body[:400],
                    "open_url": "/approvals"}
         payload.update(extra or {})
         req = urllib.request.Request(
-            f"{_ingest_url()}/api/cloud/push/notify",
+            f"{base}/api/cloud/push/notify",
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {api_key}"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=4):
+        with urllib.request.urlopen(req, timeout=4):  # nosec B310 - url_guard.is_http_url
             return True
     except Exception:
         return False

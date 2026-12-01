@@ -1673,6 +1673,24 @@ jobs:
         run: >-
           python3 -m pytest tests/test_relay_turso_config_url_scheme_guard.py
           -v --tb=short
+      # The ninth leg: the five remaining urlopen sites whose base is the
+      # CONFIGURED INGEST ENDPOINT -- `clawmetry.endpoints.ingest_url()`, i.e.
+      # CLAWMETRY_ENDPOINT, else CLAWMETRY_INGEST_URL, else the config
+      # "endpoint" key, else the managed-cloud literal. Three are the approval
+      # round-trip (the policy GET whose reply the policy compiler consumes,
+      # the request POST, and the decision poll), one is the cloud incident
+      # notice and one is the Claude Code hook's phone push. Four of the five
+      # carry a request BODY, which is what makes them worth their own leg:
+      # `urlopen` serves a `file://` URL even when the Request carries `data=`,
+      # so an unguarded site reads a local file -- while the request carried
+      # the account's `cm_` bearer -- and the caller treats that file as the
+      # cloud's answer. Registered beside the other eight for the same reason:
+      # CI runs explicit file lists, and a guard listed in no workflow runs in
+      # no job at all.
+      - name: Configured-URL scheme guard (ingest base)
+        run: >-
+          python3 -m pytest tests/test_ingest_base_url_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
