@@ -11327,7 +11327,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 chunk = ids[off:off + 500]
                 ph = ",".join("?" * len(chunk))
                 affected.update(self._conn.execute(
-                    f"SELECT DISTINCT agent_type, trace_id FROM spans WHERE span_id IN ({ph})", chunk
+                    f"SELECT DISTINCT agent_type, trace_id FROM spans WHERE span_id IN ({ph})", chunk  # nosec B608 - only a count of bound placeholders is interpolated
                 ).fetchall())  # nosec B608 - placeholder count only
                 self._conn.execute(
                     f"DELETE FROM spans WHERE span_id IN ({ph})", chunk  # nosec B608 - the only interpolation is {ph}, a comma-joined run of "?" placeholders sized by len(); every value binds as a parameter
@@ -11368,7 +11368,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             # The OFFSET barrier keeps app/pair predicates outside the single-
             # column ART lookup. DuckDB otherwise turns even one trace update
             # into a full span scan. Small chunks stay below its index threshold.
-            aggregate = TRACE_AGGREGATE.replace("FROM spans", "FROM (SELECT * FROM spans WHERE trace_id IN (" + trace_ph + ") OFFSET 0) candidates")
+            aggregate = TRACE_AGGREGATE.replace("FROM spans", "FROM (SELECT * FROM spans WHERE trace_id IN (" + trace_ph + ") OFFSET 0) candidates")  # nosec B608 - literal aggregate with bound-placeholder count only
             self._conn.execute(
                 "INSERT INTO application_history_traces " + aggregate +
                 " WHERE" + scope + " GROUP BY agent_type, trace_id", [time.time_ns()] + trace_ids + params)  # nosec B608 - literal aggregate and placeholders only
@@ -12144,7 +12144,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                     ids = [u[2] for u in updates]
                     ph = ",".join("?" for _ in ids)
                     affected = self._conn.execute(
-                        "SELECT DISTINCT agent_type, trace_id FROM spans WHERE span_id IN (" + ph + ")", ids
+                        "SELECT DISTINCT agent_type, trace_id FROM spans WHERE span_id IN (" + ph + ")", ids  # nosec B608 - only a count of bound placeholders is interpolated
                     ).fetchall()  # nosec B608 - placeholder count only
                     self._refresh_history_traces_locked(affected)
                 if rows:

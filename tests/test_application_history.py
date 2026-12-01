@@ -251,3 +251,12 @@ def test_conversation_preparation_completeness_is_conservative_and_frozen(store)
     fresh=query(store,view='sessions',limit=49)
     assert fresh['total']==3
     assert fresh['total_is_complete']
+
+
+def test_history_scope_values_are_bound_not_sql_fragments(store):
+    store.ingest_span(span('a','a',110,cid='one'))
+    injected="app' OR 1=1 --"
+    assert query(store,agent_type=injected)['items']==[]
+    assert not query(store,view='trace_detail',trace_id="a' OR 1=1 --")['available']
+    assert not query(store,view='span_detail',trace_id='a',span_id="a' OR 1=1 --")['available']
+    assert query(store)['items'][0]['trace_id']=='a'

@@ -270,7 +270,7 @@ def _detail(store, args):
     if with_content:
         columns += "," + ",".join("CASE WHEN OCTET_LENGTH(" + key + ") <= 65536 THEN " + key + " ELSE NULL END" for key in blobs)
         columns += "," + ",".join("OCTET_LENGTH(" + key + ") > 65536" for key in blobs)
-    sql = "SELECT " + columns + " FROM spans WHERE agent_type=? AND trace_id=?"
+    sql = "SELECT " + columns + " FROM spans WHERE agent_type=? AND trace_id=?"  # nosec B608 - columns are a fixed local tuple; all request values bind as parameters
     params = [args["agent_type"], args["trace_id"]]
     if with_content:
         sql += " AND span_id=?"
@@ -296,7 +296,7 @@ def _detail(store, args):
     from routes.tracing import _build_spans_from_store, _summarize_spans, _build_agent_graph
     truncated = len(rows) > 2000
     spans, roots = _build_spans_from_store(rows[:2000])
-    summary_rows = store._fetch("SELECT " + ",".join(TRACE_COLUMNS) +
+    summary_rows = store._fetch("SELECT " + ",".join(TRACE_COLUMNS) +  # nosec B608 - TRACE_COLUMNS is a module constant; request values bind below
         " FROM application_history_traces WHERE agent_type=? AND trace_id=?", params[:2])
     summary = _summarize_spans(args["trace_id"], spans)
     if summary_rows:

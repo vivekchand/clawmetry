@@ -59,3 +59,13 @@ Independent final focused result: 29 passed. No connected-component blockers rem
 
 Full WO status remains **in progress**: durable archive/lifecycle, full CI, release,
 cloud promotion and deployed history evidence remain mandatory work.
+
+## CI integration follow-up
+
+Initial CI identified the generated module-map update and a separately pinned
+query allowlist that needed the reviewed new shape. Both now match the source.
+Bandit also flagged five new SQL string assemblies: each uses fixed column names
+or a generated count of `?` placeholders, with request values bound separately.
+Added precise inline explanations at the flagged expressions and an executing SQL
+injection regression; no security baseline was raised. Focused contract/history
+verification after these changes: 47 passed. Required remote CI is rerunning.

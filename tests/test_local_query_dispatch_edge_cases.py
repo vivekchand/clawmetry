@@ -72,7 +72,7 @@ def test_known_shapes_are_exactly_the_allowlist(lq_app):
     # landed without updating it; this file is not in the CI gate list).
     lq, _c = lq_app
     assert set(lq._SHAPES) == {"events", "sessions", "aggregates", "health",
-                               "transcript", "spans", "traces",
+                               "transcript", "spans", "traces", "application_history",
                                "external_calls", "search",
                                # #2988 Query Spine P2: materialized-rollup
                                # backed shapes (models/runtimes plaintext
