@@ -41,6 +41,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Generator, Optional
 
+from clawmetry import url_guard as _url_guard
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Defaults
 # ─────────────────────────────────────────────────────────────────────────────
@@ -109,6 +111,16 @@ def _post_batch(spans: list) -> bool:
             }
         ]
     }
+    # `_endpoint` is whatever the embedding application passed to init(),
+    # so its scheme is caller input rather than a literal. `urlopen` also
+    # speaks file:// and ftp://, and it serves a file:// URL even when the
+    # Request carries a data= body -- so a `file:///...` endpoint would read
+    # that path instead of exporting. Screened before the request is built,
+    # and refused as the export failure this function already reports
+    # (False), which the worker counts in `_failed`. See
+    # clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(_endpoint):
+        return False
     try:
         body = json.dumps(payload).encode()
         req = urllib.request.Request(
@@ -117,7 +129,7 @@ def _post_batch(spans: list) -> bool:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as response:
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as response:  # nosec B310 - url_guard.is_http_url
             result = json.loads(response.read(65536) or b"{}")
         partial = result.get("partialSuccess", {})
         return not int(partial.get("rejectedSpans", 0))
