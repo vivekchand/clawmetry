@@ -121,7 +121,8 @@ def test_concatenated_gzip_members_and_non_json_constants_are_rejected():
     envelope={'protocol':'application-archive/1','node_id':NODE,'scope_id':SCOPE,'epoch':EPOCH,
               'key_version':binding['key_version'],'kind':'trace','expires_at':None,'data':{'id':'one'}}
     raw=json.dumps(envelope).encode()
-    for compressed in (gzip.compress(raw)+gzip.compress(b''),gzip.compress(raw.replace(b'"one"',b'NaN'))):
+    for compressed in (gzip.compress(raw)+gzip.compress(b''),gzip.compress(b'')+gzip.compress(raw),
+                       gzip.compress(raw.replace(b'"one"',b'NaN'))):
         obj=forged_compressed(c,compressed)
         with pytest.raises(ValueError):c.open('trace',obj['object_id'],obj['ciphertext'],now=100)
         assert browser('archive-test-secret',binding,obj)['ok'] is False

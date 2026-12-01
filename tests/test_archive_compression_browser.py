@@ -25,6 +25,7 @@ def test_actual_chromium_rejects_noncanonical_archive_compression(_shared_chromi
     raw=json.dumps(document).encode()
     compressed=gzip.compress(raw,mtime=0)
     cases=[(compressed,True),(compressed+gzip.compress(b''),False),
+        (gzip.compress(b'')+compressed,False),
         (compressed+b'\0',False),(compressed+compressed,False),
         (gzip.compress(raw.replace(b'"one"',b'NaN')),False)]
     payload=[]

@@ -277,3 +277,13 @@ Root197focused public checks passed before the additional wrong-status pair;
 root28transport/publisher checks now pass, and the reviewer independently passed
 27non-socket checks plus both wrong-status cases. The source-offline candidate,
 release and full WO acceptance remain pending.
+
+
+A concurrent repository auto-fix added a gzip ISIZE check in8ac8b537and merged
+our prior test harness commit at1699add2d4. The capacity work was rebased onto
+that remote change, preserving it. ISIZE is an additional defense; an empty first
+gzip member followed by a valid JSON member still needs the strict native stream
+contract. Both Python/Node protocol and actual Chromium tests now cover that case.
+Latest integrated public component independently APPROVED. Root70protocol/reader/
+transport/publisher checks passed on Node24.22.2, plus one actual Chromium check
+covering six compression cases. No assertion was weakened or remote work removed.
