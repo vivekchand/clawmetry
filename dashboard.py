@@ -7684,7 +7684,10 @@ DASHBOARD_HTML = r"""
      window.cmMoney / cmProvBadge exist by the time a tab paints. -->
 <script src="{{ url_for('static', filename='js/provenance.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/trial-offer.js', v=asset_version|default(version, true)) }}"></script>
+<script src="{{ url_for('static', filename='js/node-key.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/history-protocol.js', v=asset_version|default(version, true)) }}"></script>
+<script src="{{ url_for('static', filename='js/application-archive-protocol.js', v=asset_version|default(version, true)) }}"></script>
+<script src="{{ url_for('static', filename='js/application-archive-reader.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/application-history.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/app.js', v=asset_version|default(version, true)) }}"></script>
 <script src="{{ url_for('static', filename='js/guard-checks.js', v=asset_version|default(version, true)) }}"></script>

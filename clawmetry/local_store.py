@@ -55,6 +55,7 @@ from clawmetry.activity_store import ActivityStoreMixin, ACTIVITY_DDL
 from clawmetry.node_activity_store import NodeActivityStoreMixin, NODE_ACTIVITY_DDL
 from clawmetry.incident_store import IncidentStoreMixin, INCIDENT_DDL
 from clawmetry.security_ingest_store import SecurityIngestStoreMixin, SECURITY_INGEST_DDL
+from clawmetry.application_archive_store import ApplicationArchiveStoreMixin, ARCHIVE_DDL
 from clawmetry.investigations import InvestigationStoreMixin
 from clawmetry.investigation_catalog import InvestigationCatalogMixin
 # REQ-OBS-OIA-001: a value the store cannot hold is refused on its own, not a
@@ -3034,6 +3035,7 @@ def _assistant_decode_conversation(row: tuple[Any, ...]) -> dict[str, Any]:
 _DDL.extend(INCIDENT_DDL)
 _DDL.extend(ACTIVITY_DDL)
 _DDL.extend(SECURITY_INGEST_DDL)
+_DDL.extend(ARCHIVE_DDL)
 _DDL.extend(NODE_ACTIVITY_DDL)
 
 
@@ -4378,7 +4380,7 @@ def _runtime_of_session_id(session_id: str, fallback: str = "openclaw") -> str:
     return fallback or "openclaw"
 
 
-class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
+class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
     """Thread-safe local event store with a background batched flusher.
 
     `read_only=True` opens the DuckDB in RO mode — read paths work the same,
@@ -11372,6 +11374,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             self._conn.execute(
                 "INSERT INTO application_history_traces " + aggregate +
                 " WHERE" + scope + " GROUP BY agent_type, trace_id", [time.time_ns()] + trace_ids + params)  # nosec B608 - literal aggregate and placeholders only
+        self._record_application_archive_changes_locked(pairs)
 
     def _span_hashes_locked(self) -> dict[str, str] | None:
         """The span content-hash map (caller holds ``_write_lock``). ``None``

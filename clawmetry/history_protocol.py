@@ -17,14 +17,39 @@ MAX_ENVELOPE_BYTES = 16384
 
 
 def _key(value):
-    # Match the existing node key normalization without importing sync's engine.
+    # Protocol normalization legacy-base64-v1: freeze the established CPython
+    # 3.12 permissive behavior. binascii changed padding semantics in 3.14;
+    # interpreter upgrades must not change a protocol's cryptographic identity.
     try:
-        raw = base64.urlsafe_b64decode(value + "==")
+        source = (value + "==").encode("ascii").translate(bytes.maketrans(b"-_", b"+/"))
+        alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        clean = bytearray()
+        quad = pads = 0
+        for char in source:
+            if char == 61:
+                if quad >= 2:
+                    pads += 1
+                    if quad + pads >= 4:
+                        break
+                continue
+            if char not in alphabet:
+                continue
+            pads = 0
+            clean.append(char)
+            quad = (quad + 1) % 4
+        if quad == 1:
+            raise ValueError("Invalid key encoding.")
+        raw = base64.b64decode(bytes(clean) + b"=" * (-len(clean) % 4), validate=True)
         if len(raw) in (16, 24, 32):
             return raw
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, UnicodeError):
         pass
     return hashlib.sha256(value.encode()).digest()
+
+
+def result_key(value):
+    """Canonical transport key prevents sync's runtime decoder changing identity."""
+    return base64.urlsafe_b64encode(_key(value)).decode()
 
 
 def _canonical(value):

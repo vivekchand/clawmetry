@@ -9391,6 +9391,11 @@ def main() -> None:
     # `clawmetry channels` / `clawmetry nodes`). Same header/JSON/--why
     # triad as the other capacity subcommands so the four-axis CLI surface
     # is uniform.
+    p_history = sub.add_parser("history", help="Manage acknowledged encrypted cloud history")
+    p_history.add_argument("history_action", choices=("status","enable","pause"), nargs="?", default="status")
+    p_history.add_argument("--restart", action="store_true", help="Replace the archive and remove its previous uploaded pages")
+    p_history.add_argument("--json", dest="as_json", action="store_true")
+
     p_retention = sub.add_parser(
         "retention",
         help="Show the event-retention window cap and the tier that would extend it",
@@ -9707,6 +9712,7 @@ def main() -> None:
     p_hook.add_argument("hook_cmd", nargs="*")
 
     _subcmds = (
+        "history",
         "onboard",
         "setup",
         "account",
@@ -9893,6 +9899,9 @@ def main() -> None:
             _cmd_channels(args)
         elif args.cmd == "nodes":
             _cmd_nodes(args)
+        elif args.cmd == "history":
+            from clawmetry.application_archive_service import command
+            sys.exit(command(args))
         elif args.cmd == "retention":
             _cmd_retention(args)
         elif args.cmd == "maintenance":

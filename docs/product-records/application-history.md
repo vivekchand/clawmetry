@@ -88,7 +88,11 @@ to the cloud server.
 - AC-HISTORY-003.5: When data has expired, was never captured/uploaded, or its key is
   unavailable, the system shall explain that limitation without promising recovery.
 - AC-HISTORY-003.6: When retention expires or an account is deleted, archived data
-  shall follow the declared retention/deletion contract.
+  shall follow the declared retention/deletion contract. New admissions use the
+  current cap; saved absolute expiries remain authoritative for existing
+  admissions. Explicit deletion overrides those cohorts. Offline availability
+  shall report the earliest required manifest-chain expiry, independently of
+  longer-lived child objects.
 
 ### REQ-HISTORY-004: Efficient and reviewable delivery
 
