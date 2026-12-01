@@ -213,7 +213,7 @@ def _license_ping_loop() -> None:
                 method="POST",
                 headers={"Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - https literal
                 resp.read()
         except Exception as exc:
             log.debug("license ping failed: %s", exc)
