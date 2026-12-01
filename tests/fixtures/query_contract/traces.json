@@ -16,6 +16,7 @@
       "session_id": "sess-b",
       "span_count": 1,
       "start_ts": 1767348010.0,
+      "token_count": null,
       "tokens_input": 50,
       "tokens_output": 10,
       "trace_id": "tr-002"
@@ -32,6 +33,7 @@
       "session_id": "sess-a",
       "span_count": 2,
       "start_ts": 1767348000.0,
+      "token_count": null,
       "tokens_input": 100,
       "tokens_output": 20,
       "trace_id": "tr-001"

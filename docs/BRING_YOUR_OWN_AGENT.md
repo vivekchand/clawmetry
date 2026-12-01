@@ -2,6 +2,8 @@
 
 ClawMetry ships adapters for 32 agent runtimes with local footprints (Claude Code, Codex, Cursor, OpenClaw and friends). This guide covers everything else: **any agent that speaks OpenTelemetry**, including fleets you do not run on your laptop.
 
+For plain Python, Java and HTTP starters, see [Connect your AI application](AI_APPLICATIONS.md).
+
 Who this is for:
 
 - **AWS Bedrock AgentCore** fleets (Strands, LangGraph, CrewAI agents deployed to AgentCore Runtime)
@@ -82,7 +84,7 @@ environment_variables = {
 
 Notes:
 
-- `service.name` is the fleet's legibility: `payments-agent` in Dev and Prod stays one app, separable by `deployment.environment`. One hundred agents in Dev and twenty in Prod stay distinguishable in every view.
+- `service.name` is the fleet's legibility: `payments-agent` in Dev and Prod stays one app, separable by `deployment.environment`. Resource metadata is retained where supported. This does not imply that every view supports an environment filter.
 - AgentCore stamps a session id on the telemetry of each runtime session; ClawMetry groups spans into sessions by it (`session.id` / `gen_ai.conversation.id`).
 - The Python OTLP exporters (and ADOT) send protobuf, so install the receiver as `pip install 'clawmetry[otel]'` (the Docker image includes it). OTLP/JSON senders work on a bare install.
 - ClawMetry self-hosts as a single Docker container (`docker run -p 8900:8900 clawmetry`); data lives in an embedded DuckDB on your infrastructure.
@@ -136,7 +138,7 @@ ClawMetry also understands OpenLLMetry's indexed prompt attributes (`gen_ai.prom
 
 ## Troubleshooting
 
-- **Traces but no session rows**: spans carry no `session.id` / `gen_ai.conversation.id`. Add one (span attribute or resource attribute). Traces and usage work without it; sessions need it.
+- **No conversation ID**: current receivers create one session per trace. Send `gen_ai.conversation.id` consistently to group multiple requests into a conversation.
 - **App missing from the switcher**: the resource has no `service.name`, so spans bucket under `custom`. Set it.
 - **Cost shows zero**: spans carry neither token attributes nor a cost attribute. Token counts are enough; ClawMetry derives dollars from the model id, cache-aware.
 - **401 from the receiver**: off-box senders need `Authorization: Bearer <gateway token>`, or set `CLAWMETRY_OTLP_ALLOW_UNAUTH=1` when the network already gates access.

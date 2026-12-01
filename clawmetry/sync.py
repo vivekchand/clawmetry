@@ -17506,6 +17506,8 @@ def _merge_otlp_apps_into_summary(out: dict, store) -> None:
             # SAME underlying spans (never a sum — that would double-count).
             if isinstance(existing, dict):
                 existing["otlp"] = True
+                existing["tokens_recorded"] = bool(r.get("token_fields")) or bool(r.get("tokens"))
+                existing["cost_recorded"] = bool(r.get("cost_fields")) or bool(r.get("cost_usd"))
                 if not existing.get("display_name"):
                     existing["display_name"] = _humanize_service_name(
                         r.get("service_name") or "", at)
@@ -17548,6 +17550,8 @@ def _merge_otlp_apps_into_summary(out: dict, store) -> None:
             # Markers the inventory builder + frontend use to treat this as an
             # OTLP app (agent_type filter, not session-prefix).
             "otlp": True,
+            "tokens_recorded": bool(r.get("token_fields")) or bool(r.get("tokens")),
+            "cost_recorded": bool(r.get("cost_fields")) or bool(r.get("cost_usd")),
             "display_name": _humanize_service_name(r.get("service_name") or "", at),
             "traces": int(r.get("traces") or 0),
             "spans": int(r.get("spans") or 0),
@@ -17761,6 +17765,8 @@ def _build_agent_inventory(
                 # frontend scopes it by agent_type, not the prefix path, and the
                 # roster labels it as a bring-your-own-agent app.
                 "otlp": is_otlp,
+                "tokensKnown": summ.get("tokens_recorded") if is_otlp else None,
+                "costKnown": summ.get("cost_recorded") if is_otlp else None,
                 # process-presence for family runtimes (only OpenClaw/NemoClaw
                 # emit a real heartbeat); labeled honestly in the UI tooltip.
                 "running": bool(d.get("running", False)),

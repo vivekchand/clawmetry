@@ -355,6 +355,7 @@ def _summarize_trace(session_id, rows):
     title = _derive_trace_title(rows)
     return {
         "trace_id": session_id,
+        "agent_type": _session_runtime(session_id),
         "name": session_id[:40],
         # First-user-prompt title for the MLflow-style trace header.
         # Empty string when no prompt is recoverable; the UI falls back
@@ -434,6 +435,9 @@ def _summarize_span_trace(row):
     """
     start_ts = row.get("start_ts") or 0
     tokens = int(row.get("tokens_input") or 0) + int(row.get("tokens_output") or 0)
+    if not tokens:
+        tokens = int(row.get("token_count") or 0)
+    tokens_recorded = any(row.get(key) is not None for key in ("tokens_input", "tokens_output", "token_count"))
     service = (row.get("service_name") or "").strip()
     root = (row.get("root_name") or "").strip()
     trace_id = row.get("trace_id") or ""
@@ -455,6 +459,8 @@ def _summarize_span_trace(row):
         "span_count": int(row.get("span_count") or 0),
         "model": row.get("model") or "",
         "total_tokens": tokens,
+        "tokens_recorded": tokens_recorded,
+        "cost_recorded": row.get("cost_usd") is not None,
         "total_cost_usd": round(float(row.get("cost_usd") or 0.0), 6),
         "error_count": 1 if has_error else 0,
         "has_subagents": False,
@@ -527,6 +533,8 @@ def _build_spans_from_store(rows):
             "duration_ms": float(r.get("duration_ms") or 0),
             "model": r.get("model") or "",
             "tokens": tokens,
+            "tokens_recorded": any(r.get(key) is not None for key in ("tokens_input", "tokens_output", "token_count")),
+            "cost_recorded": r.get("cost_usd") is not None,
             "cost": round(float(r.get("cost_usd") or 0.0), 6),
             "status": status,
             "is_subagent": False,
@@ -572,6 +580,30 @@ def _session_runtime(session_id):
     return sid.split(":", 1)[0].lower() if ":" in sid else "openclaw"
 
 
+def _requested_runtime():
+    """Resolve native aliases without merging an observed custom application."""
+    raw = (request.args.get("runtime") or "").strip().lower()
+    if raw in ("", "all"):
+        return None
+    if request.args.get("source") == "application":
+        return raw
+    from clawmetry.entitlements import canonical_runtime
+    canonical = canonical_runtime(raw)
+    if canonical == raw:
+        return raw
+    # Alias-only path: a single indexed span lookup distinguishes an actual
+    # custom service named 'dsh' from the native DeepSeek Harness alias.
+    try:
+        from routes.local_query import local_store_via_daemon
+        rows = local_store_via_daemon("query_spans", agent_type=raw, limit=1)
+        if rows is None:
+            from clawmetry import local_store
+            rows = local_store.get_store(read_only=True).query_spans(agent_type=raw, limit=1)
+        return raw if rows is None or rows else canonical
+    except Exception:
+        return raw  # uncertain identity must never broaden the selected scope
+
+
 @bp_tracing.route("/api/traces")
 def api_traces():
     """List traces, most-recent first, from BOTH sources.
@@ -592,8 +624,7 @@ def api_traces():
         limit = min(int(request.args.get("limit", 100)), 500)
     except (ValueError, TypeError):
         limit = 100
-    runtime = (request.args.get("runtime") or "").strip().lower()
-    runtime = None if runtime in ("", "all") else runtime
+    runtime = _requested_runtime()
 
     # Scan a bounded window of recent events to group into the trace list.
     # 14000 was needlessly heavy on the shared DuckDB connection (it's the
@@ -963,8 +994,14 @@ def api_trace(session_id):
                         "spans": [], "agent_graph": {"nodes": [], "edges": []},
                         "internal": True})
 
+    runtime = _requested_runtime()
+    def outside_scope():
+        return jsonify({"available": False, "trace_id": session_id, "spans": []}), 404
+
     rows = _events_for(session_id=session_id, limit=14000)
     if rows:
+        if runtime and _session_runtime(session_id) != runtime:
+            return outside_scope()
         spans, roots = _build_spans(rows)
         if not any(s.get("kind") == "reasoning" for s in spans):
             # No thinking in the raw events: an adapter may have written its
@@ -990,6 +1027,8 @@ def api_trace(session_id):
     # to a 404, which reads as "ClawMetry lost my data".
     span_rows = _spans_for_trace(session_id)
     if span_rows:
+        if runtime and any((row.get("agent_type") or "") != runtime for row in span_rows):
+            return outside_scope()
         spans, roots = _build_spans_from_store(span_rows)
         return jsonify({
             "available": True,

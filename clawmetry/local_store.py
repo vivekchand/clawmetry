@@ -12079,6 +12079,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                 SUM(cost_usd)      AS cost_usd,
                 SUM(tokens_input)  AS tokens_input,
                 SUM(tokens_output) AS tokens_output,
+                SUM(token_count)   AS token_count,
                 MAX(CASE WHEN status = 'ERROR' THEN 1 ELSE 0 END) AS has_error
             FROM spans
             {where}
@@ -12091,7 +12092,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             "trace_id", "session_id", "agent_type",
             "root_name", "service_name", "model",
             "start_ts", "end_ts", "duration_ms", "span_count",
-            "cost_usd", "tokens_input", "tokens_output", "has_error",
+            "cost_usd", "tokens_input", "tokens_output", "token_count", "has_error",
         ]
         try:
             return [dict(zip(cols, r)) for r in self._fetch(sql, params)]
@@ -12326,6 +12327,8 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
                              THEN 1 ELSE 0 END)                        AS turns,
                     SUM(COALESCE(token_count, 0))                      AS tokens,
                     SUM(COALESCE(cost_usd, 0.0))                       AS cost_usd,
+                    COUNT(token_count) + COUNT(tokens_input) + COUNT(tokens_output) AS token_fields,
+                    COUNT(cost_usd) AS cost_fields,
                     MAX(start_ts)                                      AS last_ts
                 FROM spans
                 {where}
@@ -12336,7 +12339,7 @@ class LocalStore(SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixi
             params.append(int(limit))
             cols = [
                 "agent_type", "service_name", "sessions", "traces", "spans",
-                "turns", "tokens", "cost_usd", "last_ts",
+                "turns", "tokens", "cost_usd", "token_fields", "cost_fields", "last_ts",
             ]
             out: list[dict[str, Any]] = []
             for r in self._fetch(sql, params):

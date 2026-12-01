@@ -1,5 +1,8 @@
 # OpenTelemetry
 
+**Building a chatbot, predictive assistant or custom AI application?** Start with
+[Connect your AI application](AI_APPLICATIONS.md) for Python, Java and HTTP examples.
+
 ClawMetry speaks **OpenTelemetry** in both directions, using the **GenAI semantic conventions**, so your agent traces are never locked into one tool.
 
 **Export** every session — LLM calls, tools, sub-agents, tokens, cost — as OTLP/HTTP GenAI spans to any collector (Datadog, Grafana, Honeycomb, or your own OTel Collector):
@@ -20,8 +23,11 @@ CLAWMETRY_OTEL_EXPORT_INTERVAL=60                    # seconds (default 60)
 **Ingest** — the built-in OTLP receiver accepts traces, logs, and metrics from anything else at `/v1/traces`, `/v1/logs`, and `/v1/metrics`. Point any OpenTelemetry-instrumented app at it:
 
 ```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:8900 OTEL_EXPORTER_OTLP_PROTOCOL=http/json your-app
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:8900 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf your-app
 ```
+
+Binary exporters require `pip install 'clawmetry[otel]'` on the receiver.
+JSON support varies by SDK.
 
 **Framework recipes, tested in CI.** A runnable agent per framework, run against a live ClawMetry on every change, with the versions that were verified recorded on its page. So far: [LangGraph with OpenLLMetry](OTEL_RECIPE_LANGGRAPH.md). Other frameworks are covered in [BRING_YOUR_OWN_AGENT.md](BRING_YOUR_OWN_AGENT.md) without a CI-tested recipe yet.
 

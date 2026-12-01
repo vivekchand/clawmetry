@@ -1750,6 +1750,8 @@ jobs:
             tests/test_otlp_session_materialization.py \
             tests/test_litellm_gateway_ingest.py \
             tests/test_otlp_durable_ack.py \
+            tests/test_custom_app_tracer.py \
+            tests/test_custom_app_http.py \
             -q
           # NOT listed: tests/test_e2e_otlp_ingest.py -- it drives a LIVE
           # dashboard over HTTP (BASE_URL), which this job does not boot. It
@@ -1813,6 +1815,13 @@ jobs:
             --url http://127.0.0.1:8900 --token ci-recipe-token \
             --agent-python "$RUNNER_TEMP/recipe-venv/bin/python" \
             --remote-url "http://$REMOTE_IP:8900"
+      - name: Run custom Python, Java and HTTP applications through the receiver
+        run: |
+          java -version
+          mvn -version
+          python3 scripts/verify_custom_app_recipe.py \
+            --url http://127.0.0.1:8900 --token ci-recipe-token \
+            --python "$RUNNER_TEMP/recipe-venv/bin/python" --java
       - name: Dashboard log on failure
         if: failure()
         run: cat "$RUNNER_TEMP/dashboard.log" || true
