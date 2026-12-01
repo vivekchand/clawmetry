@@ -195,6 +195,7 @@ EXPECTED_TRUST = {
     "brain": "e2e",
     "spans": "e2e",
     "traces": "e2e",
+    "application_history": "e2e",
     "external_calls": "e2e",
     "search": "e2e",
     # #1012 Agent Graph: aggregate node/edge counts only, no content.

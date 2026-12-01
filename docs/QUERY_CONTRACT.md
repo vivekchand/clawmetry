@@ -37,7 +37,7 @@ key is the same fact the server enforces.
 | - | - | - |
 | `read:metrics` | Counts, tokens, cost and health. No prompts or replies. | `agent_graph`, `aggregates`, `health`, `models`, `runtimes` |
 | `read:sessions` | One row per session: title, model, status, totals. | `rollup_sessions`, `search`, `sessions`, `similar_sessions` |
-| `read:traces` | Spans, traces and outbound API calls. | `external_calls`, `physical_ai_events`, `physical_ai_runs`, `robotics_events`, `robotics_incidents`, `robotics_runs`, `spans`, `traces` |
+| `read:traces` | Spans, traces and outbound API calls. | `application_history`, `external_calls`, `physical_ai_events`, `physical_ai_runs`, `robotics_events`, `robotics_incidents`, `robotics_runs`, `spans`, `traces` |
 | `read:content` | The turns themselves: prompts, replies, tool calls. | `activity`, `error_groups`, `events`, `incidents`, `investigation`, `replay_events`, `session_catalog`, `session_context`, `transcript`, `transcript_page` |
 
 `read:metrics` is exactly the `plaintext` trust class: a metrics-scoped
@@ -56,6 +56,7 @@ pinned by CI, not by convention.
 | `activity` | live | e2e | `read:content` | `query_activity` | `node_id`, `runtime`, `session_id`, `cursor`, `limit` (default 100, range 1..200) | Bounded persisted activity upserts, committed replay position and explicit resynchronization. |
 | `agent_graph` | live | plaintext | `read:metrics` | `query_agent_graph` | `runtime`, `since`, `until`, `limit` (default 500, range 1..2000) | Cross-session agent spawn graph: nodes (agent_type+id stats) + spawn edges. Optional runtime arg scopes to one runtime ('openclaw' matches legacy NULL agent_type). |
 | `aggregates` | live | plaintext | `read:metrics` | `query_aggregates` | `agent_id`, `since`, `until` | Per-day rollup of events/tokens/cost (aggregate counters only). |
+| `application_history` | live | e2e | `read:traces` | `query_application_history` | `agent_type` (required), `since_ms` (required), `until_ms` (required), `view` (default traces), `trace_id`, `span_id`, `conversation_id`, `cursor`, `limit` (default 50, range 1..100) | Versioned, immutable application history pages. Hosted arguments are sealed as well as results. |
 | `error_groups` | live | e2e | `read:content` | `query_error_groups` | `node_id`, `runtime`, `session_id`, `days` (default 7, range 1..90), `limit` (default 500, range 1..1000) | Entitled, bounded recurring error groups with per-event resolution and explicit coverage. |
 | `events` | live | e2e | `read:content` | `query_events` | `session_id`, `agent_id`, `event_type`, `since`, `until`, `limit` (default 200, range 1..5000) | Raw event rows (tool calls, messages, errors), newest first. |
 | `external_calls` | live | e2e | `read:traces` | `query_external_calls` | `session_id`, `since`, `until`, `limit` (default 200, range 1..2000) | External (non-LLM) API calls captured by the interceptor. |
@@ -86,4 +87,4 @@ pinned by CI, not by convention.
 | `session` | planned | e2e | `read:sessions` | `query_sessions_table` | `session_id` (required) | Single-session detail row (title, status, outcome, totals). |
 | `usage` | planned | plaintext | `read:metrics` | `rollup_usage_daily` | `runtime`, `since`, `until` | Daily token/cost usage series (input/output/cache splits). |
 
-Live methods: 27. Planned methods: 5.
+Live methods: 28. Planned methods: 5.

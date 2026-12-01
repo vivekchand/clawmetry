@@ -570,7 +570,8 @@ def redact_event(event: dict[str, Any]) -> dict[str, Any]:
 # Typed span columns that are identifiers, times, numbers or model/tool names.
 _SPAN_STRUCTURAL_KEYS = frozenset({
     "span_id", "trace_id", "parent_span_id", "agent_type", "agent_id",
-    "node_id", "session_id", "service_name", "kind", "status_code",
+    "node_id", "session_id", "conversation_id", "conversation_source",
+    "service_name", "kind", "status_code",
     "start_ts", "end_ts", "duration_ms", "duration_ns", "model", "tool_name",
     "cost_usd", "token_count", "tokens_input", "tokens_output", "ts",
     "created_at",

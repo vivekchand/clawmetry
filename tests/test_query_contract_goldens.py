@@ -46,6 +46,7 @@ DISPATCH_ARGS = {
     "transcript_page": {"session_id": "sess-a", "limit": 2},
     "spans": {},
     "traces": {},
+    "application_history": {"agent_type": "custom", "since_ms": 0, "until_ms": 2000000000000},
     "external_calls": {},
     "search": {"q": "alpha"},
     # #2988 (Query Spine P2): materialized-rollup backed methods.
@@ -215,6 +216,8 @@ def _normalize(method: str, body: dict) -> dict:
     for k in ("_elapsed_ms", "_via"):
         if k in body:
             body[k] = "<volatile>"
+    if method == "application_history":
+        body["as_of_ms"] = "<volatile>"
     if method == "activity":
         body["cursor"] = "<scope-bound-committed-position>"
         body["coverage"]["read_at"] = "<volatile>"

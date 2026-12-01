@@ -1,0 +1,323 @@
+"""Bounded application history projections, independent of legacy sessions.
+
+Only the daemon's existing store cursor reads data. The per-store immutable
+snapshot cache is deliberately small; continuation never silently restarts.
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import hmac
+import json
+import math
+import re
+import secrets
+import threading
+import time
+import weakref
+from collections import OrderedDict
+
+PROTOCOL = "application-history/1"
+MAX_ROWS = 10000
+MAX_BYTES = 8 * 1024 * 1024
+MAX_SNAPSHOTS = 4
+SNAPSHOT_TTL = 300
+_CONVERSATION_KEYS = (
+    "gen_ai.conversation.id", "traceloop.association.properties.thread_id",
+    "session.id", "conversation.id", "openclaw.session_id", "session_id",
+)
+_caches = weakref.WeakKeyDictionary()
+_caches_lock = threading.Lock()
+
+
+def explicit_conversation(span, resource=None):
+    """Return evidence, never the generated compatibility session fallback."""
+    value = span.get("conversation_id")
+    source = span.get("conversation_source")
+    if isinstance(value, str) and value.strip() and len(value) <= 1024 and isinstance(source, str) and source:
+        return value, source[:128]
+    attrs = span.get("attributes")
+    attrs = attrs if isinstance(attrs, dict) else {}
+    for key in _CONVERSATION_KEYS:
+        for level, values in (("span", attrs), ("resource", resource or {})):
+            value = values.get(key)
+            if isinstance(value, str) and value.strip() and len(value) <= 1024:
+                # Legacy attributes may already have lost identity to redaction.
+                # A shared placeholder cannot be used as a conversation key.
+                if re.search(r"\[(?:email|phone|card|iban|national_id|REDACTED[^\]]*|WITHHELD[^\]]*)\]", value, re.I):
+                    continue
+                return value, level + ":" + key
+    return None, None
+
+
+def validate_args(raw):
+    """Strict storage-side validation, after decrypting remote arguments."""
+    if not isinstance(raw, dict):
+        raise ValueError("History needs an application and a date range.")
+    app = raw.get("agent_type")
+    if not isinstance(app, str) or not app.strip() or len(app) > 256:
+        raise ValueError("Choose an application to view its history.")
+    view = raw.get("view") or "traces"
+    if view not in ("traces", "sessions", "trace_detail", "span_detail"):
+        raise ValueError("Choose Sessions or Traces.")
+    bounds = []
+    for key in ("since_ms", "until_ms"):
+        value = raw.get(key)
+        if isinstance(value, bool):
+            raise ValueError("Choose a valid date range.")
+        try:
+            numeric = float(value)
+            value = int(numeric)
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError("Choose a valid date range.") from None
+        if not math.isfinite(numeric) or numeric != value or not 0 <= value <= 8640000000000000:
+            raise ValueError("Choose a valid date range.")
+        bounds.append(value)
+    if bounds[0] >= bounds[1]:
+        raise ValueError("The end of the range must follow the start.")
+    trace_id, span_id = raw.get("trace_id"), raw.get("span_id")
+    for value in (trace_id, span_id):
+        if value is not None and (not isinstance(value, str) or not value or len(value) > 256):
+            raise ValueError("Choose a recorded request.")
+    if view in ("trace_detail", "span_detail") and not trace_id:
+        raise ValueError("Choose a recorded request.")
+    if view == "span_detail" and not span_id:
+        raise ValueError("Choose an operation in this request.")
+    cid = raw.get("conversation_id")
+    cursor = raw.get("cursor")
+    for value, cap in ((cid, 1024), (cursor, 2048)):
+        if value is not None and (not isinstance(value, str) or len(value) > cap):
+            raise ValueError("Refresh this history view.")
+    try:
+        limit = int(raw.get("limit") or 50)
+    except (ValueError, TypeError):
+        limit = 50
+    return dict(agent_type=app, view=view, since_ms=bounds[0], until_ms=bounds[1],
+                conversation_id=cid or None, trace_id=trace_id, span_id=span_id, cursor=cursor or None, limit=max(1, min(100, limit)))
+
+
+class _Snapshots:
+    def __init__(self):
+        self.lock = threading.Lock()  # also single-flights concurrent builds
+        self.secret = secrets.token_bytes(32)
+        self.entries = OrderedDict()
+
+    def cursor(self, identity, offset, fingerprint):
+        body = json.dumps([identity, offset, fingerprint], separators=(",", ":")).encode()
+        mac = hmac.new(self.secret, body, hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(body + mac).decode().rstrip("=")
+
+    def read_cursor(self, token, fingerprint):
+        try:
+            data = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+            body, mac = data[:-32], data[-32:]
+            if not hmac.compare_digest(mac, hmac.new(self.secret, body, hashlib.sha256).digest()):
+                return None
+            identity, offset, fp = json.loads(body)
+            if fp != fingerprint or type(offset) is not int or offset < 0:
+                return None
+            return identity, offset
+        except (ValueError, TypeError, UnicodeError):
+            return None
+
+
+def _cache(store):
+    with _caches_lock:
+        if store not in _caches:
+            _caches[store] = _Snapshots()
+        return _caches[store]
+
+
+# Shared by the writer bootstrap and affected-trace updates. Reads never group
+# the raw span table. A revision changes whenever persisted span content changes.
+TRACE_COLUMNS = ("agent_type", "trace_id", "title", "start_ts", "end_ts", "span_count",
+    "cost_usd", "tokens_input", "tokens_output", "token_count", "error_count",
+    "conversation_id", "conversation_conflict", "cost_recorded_spans",
+    "tokens_recorded_spans", "model", "model_count")
+TRACE_AGGREGATE = """
+    SELECT agent_type, trace_id, arg_min(LEFT(name, 512), start_ts),
+           MIN(start_ts), MAX(end_ts), COUNT(*), SUM(cost_usd),
+           SUM(tokens_input), SUM(tokens_output), SUM(token_count),
+           COUNT(*) FILTER (WHERE status = 'ERROR' OR status_code = 'ERROR'),
+           CASE WHEN COUNT(DISTINCT conversation_id) = 1 THEN MAX(conversation_id) ELSE NULL END,
+           COUNT(DISTINCT conversation_id) > 1, COUNT(cost_usd), COUNT(token_count),
+           CASE WHEN COUNT(DISTINCT model) = 1 THEN MAX(LEFT(model, 256)) ELSE NULL END,
+           COUNT(DISTINCT model), ?
+    FROM spans
+"""
+
+
+def _read_traces(store, args):
+    columns = TRACE_COLUMNS[1:]
+    sql = """
+        SELECT trace_id, title, start_ts, end_ts, span_count, cost_usd,
+               tokens_input, tokens_output, token_count, error_count,
+               conversation_id, conversation_conflict, cost_recorded_spans,
+               tokens_recorded_spans, model, model_count
+        FROM application_history_traces
+        WHERE agent_type = ? AND start_ts >= ? AND start_ts < ?
+              AND (? IS NULL OR conversation_id = ?)
+        ORDER BY start_ts DESC, trace_id DESC LIMIT ?
+    """
+    rows = store._fetch(sql, [args["agent_type"], args["since_ms"] / 1000,
+                              args["until_ms"] / 1000, args["conversation_id"],
+                              args["conversation_id"], MAX_ROWS + 1])
+    capped = len(rows) > MAX_ROWS
+    traces = [dict(zip(columns, r)) for r in rows[:MAX_ROWS]]
+    for trace in traces:
+        trace["start_ms"] = round(trace.pop("start_ts") * 1000)
+        end = trace.pop("end_ts")
+        trace["duration_ms"] = max(0, round(end * 1000) - trace["start_ms"]) if end is not None else None
+    return traces, capped
+
+
+def _sessions(traces):
+    sessions = {}
+    for trace in reversed(traces):
+        cid = trace["conversation_id"]
+        if not cid:
+            continue
+        row = sessions.setdefault(cid, dict(conversation_id=cid, title=trace["title"],
+            start_ms=trace["start_ms"], last_ms=trace["start_ms"], trace_count=0,
+            span_count=0, error_count=0, cost_usd=None, token_count=None))
+        row["last_ms"] = max(row["last_ms"], trace["start_ms"])
+        for field in ("span_count", "error_count"):
+            row[field] += trace[field]
+        row["trace_count"] += 1
+        for field in ("cost_usd", "token_count"):
+            if trace[field] is not None:
+                row[field] = (row[field] or 0) + trace[field]
+    return sorted(sessions.values(), key=lambda r: (r["last_ms"], r["conversation_id"]), reverse=True)
+
+
+def query_history(store, **raw):
+    args = validate_args(raw)
+    if args["view"] in ("trace_detail", "span_detail"):
+        return _detail(store, args)
+    stable = {k: v for k, v in args.items() if k != "cursor"}
+    fingerprint = hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    cache = _cache(store)
+    with cache.lock:
+        now = time.time()
+        for key in list(cache.entries):
+            if cache.entries[key]["expires_at"] <= now:
+                del cache.entries[key]
+        offset = 0
+        if args["cursor"]:
+            decoded = cache.read_cursor(args["cursor"], fingerprint)
+            entry = cache.entries.get(decoded[0]) if decoded else None
+            if entry is None:
+                return dict(protocol=PROTOCOL, items=[], refresh_required=True,
+                            message="This history page has expired. Refresh to see the latest results.")
+            identity, offset = decoded
+        else:
+            # Repeated active-view fetches share a 15-second immutable result.
+            found = next(((k, v) for k, v in reversed(cache.entries.items())
+                          if v["fingerprint"] == fingerprint and now - v["as_of_ms"] / 1000 < 15), None)
+            if found:
+                identity, entry = found
+            else:
+                # Preparation flags advance monotonically. Capture them first
+                # so an older row snapshot is never labeled newly complete.
+                prepared = dict(store._fetch("SELECT key, value FROM application_history_state", []))
+                traces, capped = _read_traces(store, args)
+                items = _sessions(traces) if args["view"] == "sessions" else traces
+                byte_capped = False
+                used = 0
+                bounded = []
+                for item in items:
+                    used += len(json.dumps(item, ensure_ascii=True).encode())
+                    if used > MAX_BYTES:
+                        byte_capped = True
+                        break
+                    bounded.append(item)
+                identity = secrets.token_urlsafe(18)
+                entry = dict(history_index_complete=prepared.get("trace_index_complete") == "1",
+                             conversation_backfill_complete=prepared.get("conversation_backfill_complete") == "1",
+                             items=bounded, as_of_ms=round(now * 1000), expires_at=now + SNAPSHOT_TTL,
+                             fingerprint=fingerprint, truncated=capped or byte_capped,
+                             ungrouped_traces=sum(not t["conversation_id"] for t in traces))
+                cache.entries[identity] = entry
+                while len(cache.entries) > MAX_SNAPSHOTS:
+                    cache.entries.popitem(last=False)
+        end = offset + args["limit"]
+        result = dict(protocol=PROTOCOL, items=entry["items"][offset:end],
+            total=len(entry["items"]), total_is_complete=(not entry["truncated"] and entry["history_index_complete"] and
+                (not (args["view"] == "sessions" or args["conversation_id"]) or entry["conversation_backfill_complete"])), as_of_ms=entry["as_of_ms"],
+            next_cursor=cache.cursor(identity, end, fingerprint) if end < len(entry["items"]) else None,
+            truncated=entry["truncated"], ungrouped_traces=entry["ungrouped_traces"],
+            period=dict(since_ms=args["since_ms"], until_ms=args["until_ms"], semantics="trace_start"),
+            source="connected_node", totals_scope="selected_period", agent_type=args["agent_type"],
+            view=args["view"], conversation_id=args["conversation_id"],
+            conversation_backfill_complete=entry["conversation_backfill_complete"],
+            history_index_complete=entry["history_index_complete"],
+            message="Showing retained history on this node. Earlier or uncaptured requests may be unavailable.")
+        return copy.deepcopy(result)
+
+
+def _detail(store, args):
+    fields = ("span_id", "trace_id", "parent_span_id", "agent_type", "agent_id", "node_id",
+              "session_id", "service_name", "name", "kind", "status_code", "status_message",
+              "status", "start_ts", "end_ts", "duration_ms", "duration_ns", "model", "tool_name",
+              "cost_usd", "token_count", "tokens_input", "tokens_output")
+    blobs = ("input", "output", "attributes", "events", "links")
+    # Header/tree reads never materialize content. The selected operation loads
+    # its payload separately with a limit on stored AND decompressed bytes.
+    with_content = args["view"] == "span_detail"
+    bounded = {"name":512, "status_message":512, "model":256, "tool_name":256}
+    columns = ",".join("LEFT(" + key + "," + str(bounded[key]) + ")" if key in bounded else key for key in fields)
+    if with_content:
+        columns += "," + ",".join("CASE WHEN OCTET_LENGTH(" + key + ") <= 65536 THEN " + key + " ELSE NULL END" for key in blobs)
+        columns += "," + ",".join("OCTET_LENGTH(" + key + ") > 65536" for key in blobs)
+    sql = "SELECT " + columns + " FROM spans WHERE agent_type=? AND trace_id=?"  # nosec B608 - columns are a fixed local tuple; all request values bind as parameters
+    params = [args["agent_type"], args["trace_id"]]
+    if with_content:
+        sql += " AND span_id=?"
+        params.append(args["span_id"])
+    sql += " ORDER BY start_ts, span_id LIMIT ?"
+    params.append(1 if with_content else 2001)
+    keys = fields + (blobs + tuple(key + "_limited" for key in blobs) if with_content else ())
+    rows = [dict(zip(keys, row)) for row in store._fetch(sql, params)]
+    if with_content:
+        from clawmetry import ccr
+        for row in rows:
+            for key in blobs:
+                value = ccr.maybe_decompress(row[key], max_bytes=65536)
+                limited = row.pop(key + "_limited", False) or (row[key] is not None and value is None)
+                try:
+                    row[key] = json.loads(value) if value else None
+                except (ValueError, TypeError, UnicodeError):
+                    row[key] = None
+                if limited:
+                    row[key] = {"clawmetry.history.content_limited": True} if key == "attributes" else "[Unavailable: exceeds history content limit]"
+        return dict(protocol=PROTOCOL, available=bool(rows), span=rows[0] if rows else None,
+                    content_limit_bytes=65536, message="Large or withheld content may be unavailable.")
+    from routes.tracing import _build_spans_from_store, _summarize_spans, _build_agent_graph
+    truncated = len(rows) > 2000
+    spans, roots = _build_spans_from_store(rows[:2000])
+    summary_rows = store._fetch("SELECT " + ",".join(TRACE_COLUMNS) +  # nosec B608 - TRACE_COLUMNS is a module constant; request values bind below
+        " FROM application_history_traces WHERE agent_type=? AND trace_id=?", params[:2])
+    summary = _summarize_spans(args["trace_id"], spans)
+    if summary_rows:
+        full = dict(zip(TRACE_COLUMNS, summary_rows[0]))
+        summary.update(title=full["title"], agent_type=full["agent_type"], span_count=full["span_count"],
+                       total_tokens=full["token_count"], total_cost_usd=full["cost_usd"],
+                       tokens_recorded=bool(full["tokens_recorded_spans"]), cost_recorded=bool(full["cost_recorded_spans"]),
+                       model=full["model"], model_count=full["model_count"], error_count=full["error_count"],
+                       start_ms=round(full["start_ts"]*1000),
+                       duration_ms=max(0, round((full["end_ts"]-full["start_ts"])*1000)),
+                       status="error" if full["error_count"] else "ok")
+    return dict(protocol=PROTOCOL, available=bool(rows), trace_id=args["trace_id"], summary=summary,
+                spans=spans, root_span_ids=roots, agent_graph=_build_agent_graph(spans), source="spans",
+                coverage=dict(connected_node=True, truncated=truncated, detail_is_current=True),
+                as_of_ms=round(time.time()*1000))
+
+
+def invalidate_history(store):
+    """Privacy rewrites invalidate even immutable pages, after releasing the writer lock."""
+    with _caches_lock:
+        cache = _caches.get(store)
+    if cache is not None:
+        with cache.lock:
+            cache.entries.clear()

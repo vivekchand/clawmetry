@@ -13,6 +13,18 @@
     </div>
   </div>
 
+  <div id="application-history-controls" hidden>
+    <div class="app-history-toolbar">
+      <div role="group" aria-label="Application history">
+        <button type="button" class="refresh-btn" id="app-history-traces">Traces</button>
+        <button type="button" class="refresh-btn" id="app-history-sessions">Sessions</button>
+      </div>
+      <div id="app-history-period"></div>
+      <span id="app-history-timezone"></span>
+    </div>
+    <p id="app-history-session-context" hidden></p>
+  </div>
+
   <p id="trace-coverage" role="status" hidden style="font-size:12px;color:var(--text-secondary);margin:0 0 12px;"></p>
 
   <!-- TRACE LIST -->

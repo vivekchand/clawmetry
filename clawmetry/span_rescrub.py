@@ -82,6 +82,7 @@ def rescrub_batch(store, *, apply: bool = False, after: str = "",
         [str(after or ""), limit],
     )
     updates: list = []
+    affected = set()
     for row in rows:
         span = dict(zip(_SELECT_COLS, row))
         for col in _BLOB_COLS:
@@ -102,6 +103,7 @@ def rescrub_batch(store, *, apply: bool = False, after: str = "",
         attrs = scrubbed.get("attributes")
         if isinstance(attrs, dict) and _r.REDACTION_MARKER_KEY in attrs:
             out["withheld"] += 1
+        affected.add((span["agent_type"], span["trace_id"]))
         updates.append([after_row[i] for _, i in _CONTENT_COLUMNS] + [before[0]])
     out["done"] = len(rows) < limit
     if apply and updates:
@@ -110,6 +112,9 @@ def rescrub_batch(store, *, apply: bool = False, after: str = "",
         with store._write_lock:
             with _ls._txn(store._conn):
                 store._conn.executemany(sql, updates)
+                store._refresh_history_traces_locked(affected)
+        from clawmetry.application_history import invalidate_history
+        invalidate_history(store)
         log.warning("rescrub: operator rewrote the content of %d stored spans", len(updates))
     return out
 

@@ -4485,4 +4485,29 @@ body.cm-assistant-active #license-expired-banner[data-ending-trial="true"] { dis
 html.cm-app-workspace #alert-banner,
 html.cm-app-workspace #connector-down-banner,
 html.cm-app-workspace #anomaly-engine-banner,
-html.cm-app-workspace #alerts-bell-btn { display: none !important; }
+html.cm-app-workspace #alerts-bell-btn,
+html.cm-app-workspace #cm-waiting-strip-bar { display: none !important; }
+
+/* Dated application investigations share the existing Tracing canvas. */
+.app-history-toolbar {display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px;}
+.app-history-toolbar [role="group"] {display:flex;gap:5px;}
+.app-history-toolbar button[aria-pressed="true"] {background:var(--bg-tertiary);color:var(--text-primary);border-color:var(--accent,#ef4444);}
+#app-history-timezone {color:var(--text-muted);font-size:12px;}
+#app-history-session-context {display:flex;align-items:center;gap:10px;flex-wrap:wrap;overflow-wrap:anywhere;font-size:12px;color:var(--text-secondary);}
+#app-history-session-context[hidden], #application-history-controls[hidden] {display:none;}
+.app-history-heading {display:flex;justify-content:space-between;align-items:center;gap:14px;padding:12px 16px;border-bottom:1px solid var(--border-secondary);font-size:12px;}
+.app-history-row {display:flex;align-items:center;gap:20px;width:100%;padding:14px 16px;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--border-secondary);color:var(--text-primary);cursor:pointer;font:inherit;}
+.app-history-row:hover,.app-history-row:focus-visible {background:var(--bg-tertiary);}
+.app-history-row:focus-visible {outline:2px solid var(--accent,#ef4444);outline-offset:-2px;}
+.app-history-story {flex:1;min-width:0;display:grid;gap:5px;overflow-wrap:anywhere;}
+.app-history-story strong {font-size:13px;font-weight:600;}
+.app-history-row small {display:block;font-size:11px;font-weight:400;color:var(--text-muted);}
+.app-history-stats {display:flex;gap:24px;text-align:right;}
+.app-history-stats>span {min-width:100px;display:grid;gap:5px;}
+.app-history-stats b {font-weight:500;font-size:12px;}
+.app-history-empty {padding:20px;line-height:1.6;color:var(--text-secondary);}
+@media (max-width:760px) {
+  .app-history-row {align-items:stretch;flex-direction:column;gap:14px;}
+  .app-history-stats {justify-content:space-between;text-align:left;gap:12px;}
+  .app-history-stats>span {min-width:0;max-width:34%;overflow-wrap:anywhere;}
+}

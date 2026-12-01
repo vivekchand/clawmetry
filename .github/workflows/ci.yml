@@ -1732,6 +1732,9 @@ jobs:
               'otel extra did not import -- the suite below would silently skip')
           print('OTLP protobuf decoder present')
           "
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "20"
       - name: Run the OTLP receiver suite
         run: |
           python3 -m pytest \
@@ -1752,6 +1755,9 @@ jobs:
             tests/test_otlp_durable_ack.py \
             tests/test_custom_app_tracer.py \
             tests/test_custom_app_http.py \
+            tests/test_application_history.py \
+            tests/test_application_history_dates.py \
+            tests/test_history_protocol.py \
             -q
           # NOT listed: tests/test_e2e_otlp_ingest.py -- it drives a LIVE
           # dashboard over HTTP (BASE_URL), which this job does not boot. It

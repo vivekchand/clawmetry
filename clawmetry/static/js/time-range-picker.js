@@ -76,6 +76,13 @@
         label: quickLabelForSeconds(opts.seconds)
       };
     }
+    if (mode === 'calendar') {
+      var base = opts.now ? new Date(opts.now) : new Date();
+      var end = new Date(base.getFullYear(), base.getMonth(), base.getDate() + (opts.day === 'today' ? 1 : 0));
+      var start = new Date(base.getFullYear(), base.getMonth(), base.getDate() - (opts.day === 'yesterday' ? 1 : 0));
+      return {mode:'calendar', day:opts.day, since:start.toISOString(), until:end.toISOString(),
+        label:opts.day === 'yesterday' ? 'Yesterday' : 'Today'};
+    }
     if (mode === 'absolute') {
       var s = new Date(opts.since);
       var u = new Date(opts.until);
@@ -105,6 +112,7 @@
     options = options || {};
     var name = options.name || (container.id || 'default');
     var showLive = options.showLive !== false;
+    var liveLabel = options.liveLabel || 'Live';
     var initial = options.initial != null ? options.initial : (showLive ? 'live' : 60 * 60);
     var onChange = options.onChange || function () {};
 
@@ -151,9 +159,13 @@
     var quickHtml = '';
     if (showLive) {
       quickHtml += '<button type="button" class="cm-tr-quick-item cm-tr-live" data-live="1">'
-                +    '<span class="cm-tr-live-dot"></span>Live · streaming'
+                +    '<span class="cm-tr-live-dot"></span>' + (options.liveLabel || 'Live · streaming')
                 +  '</button>'
                 +  '<div class="cm-tr-quick-sep"></div>';
+    }
+    if (options.calendarRanges) {
+      quickHtml += '<button type="button" class="cm-tr-quick-item" data-day="today">Today</button>'
+        + '<button type="button" class="cm-tr-quick-item" data-day="yesterday">Yesterday</button>';
     }
     QUICK_RANGES.forEach(function (r) {
       quickHtml += '<button type="button" class="cm-tr-quick-item" data-secs="' + r.seconds + '">'
@@ -168,6 +180,9 @@
       if (state.mode === 'live') {
         var liveEl = quickList.querySelector('[data-live="1"]');
         if (liveEl) liveEl.classList.add('active');
+      } else if (state.mode === 'calendar') {
+        var calendar = quickList.querySelector('[data-day="' + state.day + '"]');
+        if (calendar) calendar.classList.add('active');
       } else if (state.mode === 'quick' && state.seconds) {
         var q = quickList.querySelector('[data-secs="' + state.seconds + '"]');
         if (q) q.classList.add('active');
@@ -187,7 +202,7 @@
       markActiveQuick();
       if (persist !== false) {
         saveState(name, {
-          mode: state.mode, seconds: state.seconds,
+          mode: state.mode, day:state.day, seconds: state.seconds,
           since: state.since, until: state.until
         });
       }
@@ -195,7 +210,7 @@
     }
 
     function selectLive() {
-      applyState(Object.assign(buildRange('live'), { label: 'Live' }), true, true);
+      applyState(Object.assign(buildRange('live'), { label: liveLabel }), true, true);
       closePop();
     }
 
@@ -289,6 +304,10 @@
       var btn = ev.target.closest('.cm-tr-quick-item');
       if (!btn) return;
       if (btn.getAttribute('data-live') === '1') { selectLive(); return; }
+      var day = btn.getAttribute('data-day');
+      if (options.calendarRanges && (day === 'today' || day === 'yesterday')) {
+        applyState(buildRange('calendar', {day:day}), true, true); closePop(); return;
+      }
       var secs = parseInt(btn.getAttribute('data-secs'), 10);
       if (secs > 0) selectQuick(secs);
     });
@@ -304,31 +323,37 @@
     var restored = loadState(name);
     var start;
     if (restored) {
-      if (restored.mode === 'live') start = buildRange('live');
+      if (restored.mode === 'calendar' && options.calendarRanges && ['today','yesterday'].indexOf(restored.day) >= 0) start = buildRange('calendar', {day:restored.day});
+      else if (restored.mode === 'live') start = buildRange('live');
       else if (restored.mode === 'quick' && restored.seconds) start = buildRange('quick', { seconds: restored.seconds });
       else if (restored.mode === 'absolute' && restored.since && restored.until) start = buildRange('absolute', { since: restored.since, until: restored.until });
     }
     if (!start) {
-      if (initial === 'live') start = buildRange('live');
+      if (initial === 'today' && options.calendarRanges) start = buildRange('calendar', {day:'today'});
+      else if (initial === 'live') start = buildRange('live');
       else if (typeof initial === 'number') start = buildRange('quick', { seconds: initial });
       else if (initial && initial.since && initial.until) start = buildRange('absolute', { since: initial.since, until: initial.until });
       else start = buildRange('live');
     }
-    if (start.mode === 'live') start.label = 'Live';
+    if (start.mode === 'live') start.label = liveLabel;
     // Apply without notifying so callers can subscribe after mount() and
     // then read the initial value themselves via getRange().
     applyState(start, false, false);
 
     // Public per-instance API.
     var api = {
-      getRange: function () { return state; },
+      getRange: function () {
+        if (state.mode === 'calendar') return buildRange('calendar', {day:state.day});
+        if (state.mode === 'quick') return buildRange('quick', {seconds:state.seconds});
+        return state;
+      },
       setRange: function (next, notify) {
         var built;
         if (next === 'live') built = buildRange('live');
         else if (typeof next === 'number') built = buildRange('quick', { seconds: next });
         else if (next && next.since && next.until) built = buildRange('absolute', { since: next.since, until: next.until });
         else built = buildRange('live');
-        if (built.mode === 'live') built.label = 'Live';
+        if (built.mode === 'live') built.label = liveLabel;
         applyState(built, true, notify !== false);
       },
       open: openPop,
@@ -338,5 +363,5 @@
     return api;
   }
 
-  window.cmTimeRangePicker = { mount: mount, QUICK_RANGES: QUICK_RANGES };
+  window.cmTimeRangePicker = { mount: mount, QUICK_RANGES: QUICK_RANGES, buildRange:buildRange };
 })();

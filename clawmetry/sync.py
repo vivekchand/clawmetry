@@ -9775,7 +9775,7 @@ _PENDING_SHAPES = {
     # Added in P4 (#2990): new live shapes from P2 materialized rollups.
     "runtimes", "models", "rollup_sessions",
     # Added in P3 (#2989): rollup-backed span/trace shapes.
-    "spans", "traces", "external_calls", "search",
+    "spans", "traces", "external_calls", "search", "application_history",
     # Replay history paging: snapshot carries the capped tail, this shape
     # serves older pages on demand (rendered daemon-side before encryption).
     "transcript_page",
@@ -9790,6 +9790,9 @@ def _canonical_args_hash(args: dict) -> str:
     the cache_key fingerprint so the cloud can detect arg drift even if the
     same `cache_key` label is reused."""
     import hashlib
+    if isinstance(args, dict) and args.get("protocol") == "application-history/1":
+        from clawmetry.history_protocol import validate_envelope
+        return validate_envelope(args)["fingerprint"]
     canonical = json.dumps(args or {}, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -9820,6 +9823,7 @@ def _local_dispatch_fallback(shape: str, args: dict) -> dict:
         "robotics_events": "robotics_events",
         "physical_ai_runs": "query_physical_ai_runs",
         "physical_ai_events": "query_physical_ai_events",
+        "application_history": "query_application_history",
         "events":     "query_events",
         "sessions":   "query_sessions",
         "aggregates": "query_aggregates",
@@ -9861,6 +9865,7 @@ def _local_dispatch_fallback(shape: str, args: dict) -> dict:
 # but defined here so the daemon-only fallback path doesn't need the
 # routes package on sys.path.
 _SHAPE_ALLOWED_KWARGS = {
+    "application_history": {"agent_type", "since_ms", "until_ms", "view", "conversation_id", "trace_id", "span_id", "cursor", "limit"},
     "physical_ai_runs": {"limit", "robot_id", "before_ns", "before_run_id"},
     "physical_ai_events": {"run_id", "after", "limit"},
     "robotics_runs": {"limit", "before_ns", "before_run_id"},
@@ -12755,7 +12760,12 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
             #      decode that was failing here ("Expecting value: line 1 col 1").
             # The browser's `_cm_decryptBrain` reads `dec.events`, which this
             # shape provides directly.
-            if shape == "events" and isinstance(cache_key, str) \
+            if shape == "application_history":
+                from clawmetry.history_protocol import open_request, result_envelope
+                decrypted_args = open_request(args, enc_key, node_id)
+                history = _local_dispatch(shape, decrypted_args)
+                payload = result_envelope(history, args["fingerprint"], node_id)
+            elif shape == "events" and isinstance(cache_key, str) \
                     and cache_key.startswith("brain:"):
                 # Date-time range investigation: when the cloud's enqueue
                 # carries a window (since/until), answer with the ACTUAL
@@ -12800,7 +12810,8 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
                 "blob": blob,
                 "shape": shape,
                 "args_hash": _canonical_args_hash(args),
-                "ttl": (5 if shape in {"robotics_runs", "robotics_events", "physical_ai_runs", "physical_ai_events"} else
+                "ttl": (15 if shape == "application_history" else
+                        5 if shape in {"robotics_runs", "robotics_events", "physical_ai_runs", "physical_ai_events"} else
                         15 if shape in ("incidents", "investigation", "activity", "error_groups", "session_catalog") else 3600),
             }, api_key)
         except Exception as e:

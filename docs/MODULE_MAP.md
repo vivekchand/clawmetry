@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-350 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+352 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -161,6 +161,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/alert_evaluator.py` | large | Local alert-rule evaluator — pure logic, no I/O (PRD #779 PR-D part 2). |
 | `clawmetry/apikeys.py` | medium | scoped, revocable read keys for custom UIs. |
 | `clawmetry/apikeys_public.py` | small | read-side helpers for the keyed public API. |
+| `clawmetry/application_history.py` | medium | Bounded application history projections, independent of legacy sessions. |
 | `clawmetry/approval_binding.py` | small | Strict invocation identity shared by approval readers and writers. |
 | `clawmetry/approval_events.py` | small | The public seam between approvals and whoever delivers them. |
 | `clawmetry/approvals.py` | large | cloud-mediated approval policy engine. |
@@ -249,6 +250,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/harness.py` | small | Resolve installed harnesses when a background service has a minimal PATH. |
 | `clawmetry/harness_bench.py` | medium | Harness Engineering bench: pure scoring math, no I/O. |
 | `clawmetry/harness_templates.py` | medium | Per-harness custom-tab template registry. |
+| `clawmetry/history_protocol.py` | small | Sealed historical query arguments; the relay sees only opaque routing data. |
 | `clawmetry/hook_ownership.py` | medium | Ownership-aware editing of a shared hooks array. |
 | `clawmetry/hooks.py` | medium | Hook lifecycle manager — install manifest and atomic install/uninstall API. |
 | `clawmetry/hooks_claude_code.py` | large | Claude Code hooks → ClawMetry: pre-execution approval gate + phone pushes. |

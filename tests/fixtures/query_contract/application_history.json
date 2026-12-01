@@ -1,0 +1,26 @@
+{
+  "_elapsed_ms": "<volatile>",
+  "_shape": "application_history",
+  "_via": "<volatile>",
+  "agent_type": "custom",
+  "as_of_ms": "<volatile>",
+  "conversation_backfill_complete": true,
+  "conversation_id": null,
+  "history_index_complete": true,
+  "items": [],
+  "message": "Showing retained history on this node. Earlier or uncaptured requests may be unavailable.",
+  "next_cursor": null,
+  "period": {
+    "semantics": "trace_start",
+    "since_ms": 0,
+    "until_ms": 2000000000000
+  },
+  "protocol": "application-history/1",
+  "source": "connected_node",
+  "total": 0,
+  "total_is_complete": true,
+  "totals_scope": "selected_period",
+  "truncated": false,
+  "ungrouped_traces": 0,
+  "view": "traces"
+}
