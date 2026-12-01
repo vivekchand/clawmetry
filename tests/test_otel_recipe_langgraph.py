@@ -67,9 +67,9 @@ APP = "invoice_agent"
 THREAD = "support-42"
 RUN_TOKENS = 120 + 18 + 160 + 9  # what the recipe's stub model reports per run
 PINS = {
-    "langgraph": "1.2.14",
-    "langchain-core": "1.6.3",
-    "opentelemetry-instrumentation-langchain": "0.62.3",
+    "langgraph": "1.2.24",
+    "langchain-core": "1.8.4",
+    "opentelemetry-instrumentation-langchain": "0.63.1",
     "opentelemetry-sdk": "1.45.2",
     "opentelemetry-exporter-otlp-proto-http": "1.45.2",
 }
