@@ -12849,6 +12849,7 @@ function _cmShownTabsForRuntime(rt) {
 function _cmApplyRuntimeTabVisibility() {
   var rt = (typeof _cmRuntimeFilter === 'function') ? _cmRuntimeFilter() : 'all';
   var customApp = _cmIsOtlpRuntime(rt);
+  document.documentElement.classList.toggle('cm-app-workspace', customApp);
   var appNav = document.querySelectorAll('.left-nav-item[data-tab], .nav-tab[data-tab]');
   Array.prototype.forEach.call(appNav, function (item) {
     if (customApp) {

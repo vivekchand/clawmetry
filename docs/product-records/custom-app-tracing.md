@@ -83,3 +83,11 @@ Native-runtime exclusions must serialize without losing a custom application's
 OTLP marker, display name, trace count or recorded-usage flags. The proxy-boundary
 regression fails before the transport correction and passes after it; independent
 review approved the correction on 2026-12-01.
+
+
+APP-7 also excludes node-wide native-runtime alerts from a selected custom
+application workspace. Those alerts do not establish the application's health,
+and their links lead to views outside its capability set. Restore them when
+returning to a native selection; late asynchronous banner updates must not
+resurrect them inside the custom workspace. Account and connection notices stay
+available.
