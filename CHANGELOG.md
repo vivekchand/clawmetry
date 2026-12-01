@@ -1,5 +1,9 @@
 ## Unreleased
 
+### Fixed: complete release build dependencies (#6776)
+
+- Pin and verify the missing transitive build dependency so the custom application tracing release (#6777) can publish successfully. The failed publish stopped before creating an artifact.
+
 ### Added: connect custom AI applications with OpenTelemetry (#6777)
 
 - Python, Java and HTTP starters connect chatbots, predictive assistants and custom agents to the existing receiver and trace store. No named agent runtime is required.
