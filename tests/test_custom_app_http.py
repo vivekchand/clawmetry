@@ -83,7 +83,8 @@ def test_http_starter_runs_and_is_queryable(receiver):
     path = Path(__file__).parents[1] / "examples/otel/custom-app/http_app.py"
     result = subprocess.run([sys.executable, str(path), "--endpoint", url + "/v1/traces"],
                             capture_output=True, text=True, timeout=15, check=True)
-    assert_trace(client, store, json.loads(result.stdout), "support_classifier_http")
+    from clawmetry.custom_operations import application_key
+    assert_trace(client, store, json.loads(result.stdout), application_key("support-classifier-http"))
 
 
 def test_lightweight_python_sdk_reaches_trace_api(receiver):
@@ -131,7 +132,8 @@ def test_http_starter_through_wsgi_and_duckdb(tmp_path, monkeypatch):
     d._otlp_seen_order.clear()
     try:
         result = module.run("http://receiver/v1/traces", "support-classifier-http", "My invoice failed")
-        assert_trace(app.test_client(), store, result, "support_classifier_http")
+        from clawmetry.custom_operations import application_key
+        assert_trace(app.test_client(), store, result, application_key("support-classifier-http"))
     finally:
         store.stop(flush=True)
         d._otlp_seen_ids.clear()
