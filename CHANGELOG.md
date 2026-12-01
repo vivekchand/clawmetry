@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Fixed: discover custom applications in installed dashboards (#6784)
+
+- Custom application discovery now crosses the daemon JSON transport correctly, preserving the application label, trace count and reported usage in the runtime dropdown and inventory.
+- Native node alerts stay outside a selected custom application workspace and return when switching back. They do not imply that the application is unhealthy.
+- A real chatbot request verified the installed receiver, daemon store and encrypted hosted snapshot. Proxy and workspace regressions fail with the original behavior restored and pass with the correction; all 54 feature checks passed.
+
 ### Fixed: complete release build dependencies (#6776)
 
 - Pin and verify the missing transitive build dependency so the custom application tracing release (#6777) can publish successfully. The failed publish stopped before creating an artifact.
