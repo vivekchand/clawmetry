@@ -639,6 +639,10 @@ jobs:
           This PR only syncs \`__version__\` in \`dashboard.py\` with what is already live on PyPI. Safe to squash-merge as-is.
 
           Triggered by: ${TRIGGER_PR}
+
+          No-PRD: automated version bump — this PR only syncs the __version__ string with what release-on-merge.yml already published to PyPI; no product change is introduced.
+
+          Opened with the workflow token, so checks do not start on their own: push an empty commit to this branch (or close and reopen) before merging if \`--admin\` auto-merge was blocked.
           EOF
           PR_URL=$(gh pr create --base main --head "$BRANCH" --title "chore: bump to v${NEW} [skip ci]" --body-file /tmp/pr-body.md)
           echo "Opened version-bump PR: $PR_URL"
