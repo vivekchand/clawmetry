@@ -5,11 +5,34 @@
 * AC-BRAND-001.4: shared variants are editable vectors with no font dependency.
 """
 import struct
+import re
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 NS = {'s': 'http://www.w3.org/2000/svg'}
+
+
+def test_pypi_readme_images_have_absolute_https_sources():
+    """PyPI hosts the README, but does not host repository-relative images."""
+    sources = []
+
+    class Images(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag == 'img':
+                sources.append(dict(attrs).get('src', ''))
+
+    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+    Images().feed(readme)
+    sources.extend(re.findall(r'!\[[^\]]*\]\(([^\s)]+)', readme))
+    assert sources, 'No README images found'
+    for source in sources:
+        url = urlsplit(source)
+        assert url.scheme == 'https' and url.netloc, (
+            f'PyPI cannot serve a repository-relative image: {source}'
+        )
 
 
 def test_every_owned_brand_svg_contains_editable_clawbot_geometry():
