@@ -42,6 +42,8 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from clawmetry import url_guard as _url_guard
+
 log = logging.getLogger("clawmetry.briefs")
 
 BRIEFS_MAX = int(os.environ.get("CLAWMETRY_BRIEFS_MAX", "10"))
@@ -321,11 +323,17 @@ def _load_channel_config() -> dict:
 
 
 def _http_post_json(url: str, payload: dict) -> bool:
+    # urlopen also speaks file:// and ftp://, and serves a file:// URL even
+    # with a data= body, so the configured scheme is checked before the
+    # request is built. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        log.warning("briefs: webhook URL rejected (scheme must be http/https)")
+        return False
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": "clawmetry-briefs"},
         method="POST")
-    with urllib.request.urlopen(req, timeout=_POST_TIMEOUT_SEC) as resp:
+    with urllib.request.urlopen(req, timeout=_POST_TIMEOUT_SEC) as resp:  # nosec B310 - url_guard.is_http_url
         status = getattr(resp, "status", None) or 200
         return 200 <= int(status) < 300
 
