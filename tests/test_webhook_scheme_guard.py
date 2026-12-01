@@ -84,6 +84,38 @@ def test_dashboard_send_webhook_alert_rejects(url, no_urlopen):
     assert no_urlopen == []
 
 
+@pytest.mark.parametrize("url", BAD_URLS)
+def test_briefs_http_post_json_rejects(url, no_urlopen):
+    """A brief's destination channel is a webhook dispatch path too.
+
+    ``post_to_channel`` reads ``webhook_url`` / ``slack_webhook_url`` /
+    ``discord_webhook_url`` off the Alerts-tab config and hands each one
+    straight to ``_http_post_json``, the same operator-supplied string the
+    three paths above already screen.
+    """
+    briefs = importlib.import_module("clawmetry.briefs")
+    assert briefs._http_post_json(url, {"a": 1}) is False
+    assert no_urlopen == []
+
+
+@pytest.mark.parametrize("channel,key", [
+    ("webhook", "webhook_url"),
+    ("slack", "slack_webhook_url"),
+    ("discord", "discord_webhook_url"),
+])
+def test_briefs_post_to_channel_rejects(channel, key, no_urlopen):
+    """Through the caller, not just the helper: each configured channel.
+
+    ``post_to_channel`` never raises, so the assertion that matters is that
+    the rejected URL never reached ``urlopen``.
+    """
+    briefs = importlib.import_module("clawmetry.briefs")
+    ok, _err = briefs.post_to_channel(
+        channel, "t", "x", config={key: "file:///etc/passwd"})
+    assert ok is False
+    assert no_urlopen == []
+
+
 def test_http_url_still_reaches_urlopen(monkeypatch):
     """Positive control: the guard must not block a real webhook.
 
@@ -117,4 +149,8 @@ def test_http_url_still_reaches_urlopen(monkeypatch):
     ia = importlib.import_module("clawmetry.incident_alerts")
     assert ia._post_json("https://hooks.example.com/y", {"a": 1}) is True
 
-    assert len(seen) == 2
+    briefs = importlib.import_module("clawmetry.briefs")
+    assert briefs._http_post_json(
+        "https://hooks.example.com/z", {"a": 1}) is True
+
+    assert len(seen) == 3
