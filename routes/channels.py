@@ -858,7 +858,7 @@ def api_channel_delivery_health():
 
     for lf in log_files:
         try:
-            lines = _d._grep_log_file(lf, r"sendMessage\|messageChannel\|deliver")
+            lines = _d._grep_log_file(lf, r"sendMessage|messageChannel|deliver")
             for raw in lines:
                 raw = raw.strip()
                 if not raw:
@@ -963,7 +963,7 @@ def api_channel_telegram():
         try:
             # Pre-filter: outbound = "sendMessage ok", inbound via JSONL
             _grep_lines = _d._grep_log_file(
-                lf, r"sendMessage ok\|sendMessage failed\|telegram message failed"
+                lf, r"sendMessage ok|sendMessage failed|telegram message failed"
             )
             for line in _grep_lines:
                 line = line.strip()
@@ -1241,7 +1241,7 @@ def api_channel_imessage():
             for lf in sorted(glob.glob(os.path.join(ld, "*.log")), reverse=True)[:2]:
                 try:
                     _grep_lines = _d._grep_log_file(
-                        lf, "imessage\\|iMessage\\|messageChannel=imessage"
+                        lf, "imessage|iMessage|messageChannel=imessage"
                     )
                     for line in _grep_lines:
                         line = line.strip()
@@ -1336,7 +1336,7 @@ def api_channel_whatsapp():
     for lf in log_files:
         try:
             _grep_lines = _d._grep_log_file(
-                lf, "messageChannel=whatsapp\\|whatsapp.*deliver"
+                lf, "messageChannel=whatsapp|whatsapp.*deliver"
             )
             for line in _grep_lines:
                 line = line.strip()
@@ -1479,7 +1479,7 @@ def api_channel_signal():
 
     for lf in log_files:
         try:
-            _grep_lines = _d._grep_log_file(lf, "messageChannel=signal\\|signal.*deliver")
+            _grep_lines = _d._grep_log_file(lf, "messageChannel=signal|signal.*deliver")
             for line in _grep_lines:
                 line = line.strip()
                 if not line:

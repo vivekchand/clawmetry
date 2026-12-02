@@ -23,11 +23,15 @@ def _grep_log_file(filepath, pattern):
     """Cross-platform grep: return list of lines matching pattern (case-insensitive)."""
     results = []
     try:
-        with open(filepath, "r", errors="replace") as _f:
+        regex = re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return results
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as _f:
             for _line in _f:
-                if re.search(pattern, _line, re.IGNORECASE):
+                if regex.search(_line):
                     results.append(_line.rstrip("\n"))
-    except (OSError, IOError):
+    except OSError:
         pass
     return results
 

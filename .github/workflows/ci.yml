@@ -1226,6 +1226,7 @@ jobs:
             tests/test_cost_scan_slim_events.py \
             tests/test_moat_cloud_roundtrip_e2e.py \
             tests/test_channel_event_chokepoint.py \
+            tests/test_channel_log_grep.py \
             tests/test_no_direct_get_store_in_routes.py \
             tests/test_moat_bug_class_v3_event_shape_gate.py \
             tests/test_runtime_count_copy_sync.py \
