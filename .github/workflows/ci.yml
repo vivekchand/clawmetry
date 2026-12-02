@@ -1751,6 +1751,23 @@ jobs:
         run: >-
           python3 -m pytest tests/test_assistant_base_scheme_guard.py
           -v --tb=short
+      # The other half of the same sweep: the two `urlopen` sites whose
+      # scheme is pinned AT the call site, so they were declared reviewed
+      # B310 true-negatives rather than routed through url_guard.
+      # `cursor_connector._get` screens API_BASE against an exact scheme AND
+      # an exact host before building the request, and `doctor.run_doctor`
+      # rebuilds its heartbeat URL from a literal "https://" format string
+      # after reducing the configured endpoint to a hostname and an int port.
+      # A declaration is only true while the code that makes it true stands,
+      # and the connector's half is a runtime `if` a later edit can drop in
+      # silence -- which would turn a comment into a real file:// open
+      # carrying the Cursor bearer token. Registered beside the other legs
+      # for the same reason: CI runs explicit file lists, and a guard listed
+      # in no workflow runs in no job.
+      - name: Scheme pinned at the call site (declared B310 sites)
+        run: >-
+          python3 -m pytest tests/test_b310_scheme_pinned_call_sites.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
