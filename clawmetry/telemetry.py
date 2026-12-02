@@ -50,6 +50,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from clawmetry import url_guard as _url_guard
+
 log = logging.getLogger(__name__)
 
 TELEMETRY_URL_DEFAULT = "https://app.clawmetry.com/api/install"
@@ -215,6 +217,30 @@ def _post(payload: dict, url: str, api_key: str = "") -> None:
     the machine can be listed under "Desktop apps" in its own owner's
     account. The anonymous install ping never sends it."""
     try:
+        # `url` is operator configuration at BOTH call sites:
+        # _resolve_telemetry_url() returns CLAWMETRY_TELEMETRY_URL verbatim
+        # when it is set, and the desktop ping takes
+        # CLAWMETRY_DESKTOP_PING_URL verbatim or else endpoints.app_url()
+        # (CLAWMETRY_APP_BASE > CLAWMETRY_ENDPOINT > CLAWMETRY_INGEST_URL >
+        # the config "endpoint" key). So the SCHEME is configuration too, and
+        # urlopen speaks more than HTTP.
+        #
+        # What is at stake here is the OPEN, not an exfiltration, and the
+        # distinction is worth stating because it is easy to claim the louder
+        # version. Neither non-HTTP scheme carries this request anywhere: a
+        # file:// URL is served even when the Request holds a data= body (the
+        # body is simply discarded and the named path read instead), and
+        # urllib's FTP handler ignores the body too -- ftp_open always ends in
+        # `retrfile`, never a STOR. So the payload and the Authorization
+        # header do not leave. What a configured non-HTTP base DOES buy is an
+        # open on every ping: a file:/// path read, or a DNS lookup plus an
+        # FTP login against a host of the configurer's choosing. This
+        # function is fire-and-forget and swallows every exception, so neither
+        # would ever be reported. Screened before the request is built.
+        # See clawmetry/url_guard.py.
+        if not _url_guard.is_http_url(url):
+            log.debug("telemetry: post skipped, url scheme must be http/https")
+            return
         body = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -229,7 +255,9 @@ def _post(payload: dict, url: str, api_key: str = "") -> None:
             headers=headers,
         )
         ctx = _ssl_context() if url.lower().startswith("https://") else None
-        with urllib.request.urlopen(req, timeout=TELEMETRY_TIMEOUT_SEC, context=ctx) as r:
+        with urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
+            req, timeout=TELEMETRY_TIMEOUT_SEC, context=ctx
+        ) as r:
             r.read()  # drain so the connection releases cleanly
     except Exception as e:
         log.debug("telemetry: post failed: %s", e)

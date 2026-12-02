@@ -341,14 +341,39 @@ def publish(bundle: dict, *, app_url: str | None = None,
             app_url = "https://app.clawmetry.com"
 
     body = _json.dumps(bundle, default=str).encode("utf-8")
+    url = app_url.rstrip("/") + "/api/pr-trace/publish"
+    # `app_url` is operator configuration: the caller may pass one, and
+    # otherwise it is endpoints.app_url() (CLAWMETRY_APP_BASE >
+    # CLAWMETRY_ENDPOINT > CLAWMETRY_INGEST_URL > the "endpoint" key in
+    # ~/.clawmetry/config.json > the managed-cloud literal). So the SCHEME is
+    # configuration, and urlopen speaks more than HTTP.
+    #
+    # This is the strongest of the three sites in this pass, because nothing
+    # below checks a status before trusting the reply. urlopen serves a
+    # file:// URL even when the Request carries a data= body -- the body is
+    # discarded and the named path is read instead -- and the next line hands
+    # `json.loads` of those bytes straight back to the caller as the publish
+    # RESULT. So a configured file:// base does not fail the publish, it
+    # answers it: a local file decides whether the trace was published and
+    # what URL to show for it. (The body is not uploaded anywhere by either
+    # non-HTTP scheme; urllib's FTP handler ignores data= too and always
+    # RETRs. The ftp:// cost is the outbound connection, not an exfiltration
+    # of the bundle.) Screened before the request is built. See
+    # clawmetry/url_guard.py.
+    from clawmetry import url_guard as _url_guard
+    if not _url_guard.is_http_url(url):
+        return {"ok": False,
+                "error": "configured app url scheme must be http/https"}
     req = urllib.request.Request(
-        app_url.rstrip("/") + "/api/pr-trace/publish",
+        url,
         data=body, method="POST",
         headers={"Content-Type": "application/json",
                  "Authorization": "Bearer " + api_key},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
+            req, timeout=timeout
+        ) as resp:
             return _json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         detail = ""
