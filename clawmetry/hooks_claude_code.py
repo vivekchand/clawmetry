@@ -694,13 +694,23 @@ def post_lifecycle(events: list, base: "str | None" = None,
         return False
     try:
         import urllib.request
+        # _dashboard_base() reads CLAWMETRY_URL and ~/.clawmetry/server.json,
+        # so the scheme is configuration rather than a literal. `urlopen`
+        # serves a file:// URL even when the Request carries a data= body, so
+        # a file:// base would read that path and this function would report
+        # the POST as delivered. Refused as the False this never-raising
+        # notifier already returns when it cannot deliver. Same guard as the
+        # _ingest_url() push above; see clawmetry/url_guard.py.
+        intake = base or _dashboard_base()
+        if not _url_guard.is_http_url(intake):
+            return False
         req = urllib.request.Request(
-            f"{base or _dashboard_base()}/api/hooks/claude-code/lifecycle",
+            f"{intake}/api/hooks/claude-code/lifecycle",
             data=json.dumps({"events": events}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout):
+        with urllib.request.urlopen(req, timeout=timeout):  # nosec B310 - url_guard.is_http_url
             return True
     except Exception:
         return False
