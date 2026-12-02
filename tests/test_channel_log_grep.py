@@ -77,10 +77,6 @@ def test_channel_delivery_health_scans_logs_with_python_alternation(monkeypatch,
             {"time": "2026-12-02T10:00:00Z", "1": "telegram sendMessage ok chat=100 message=5"},
         ),
         (
-            "/api/channel/imessage",
-            {"time": "2026-12-02T10:00:00Z", "1": "messageChannel=imessage deliver ok"},
-        ),
-        (
             "/api/channel/whatsapp",
             {"time": "2026-12-02T10:00:00Z", "0": "whatsapp deliver ok", "1": "whatsapp deliver ok"},
         ),
@@ -94,13 +90,22 @@ def test_provider_log_fallbacks_match_without_literal_pipe(monkeypatch, tmp_path
     log_file = tmp_path / "openclaw-2026-12-02.log"
     log_file.write_text(json.dumps(log_line) + "\n", encoding="utf-8")
 
-    # Point HOME at an empty tmp dir so iMessage chat.db / session dirs stay hermetic.
-    monkeypatch.setenv("HOME", str(tmp_path))
     app = _make_channel_app(monkeypatch, tmp_path)
     resp = app.test_client().get(endpoint)
     assert resp.status_code == 200
     data = resp.get_json()
     assert data["total"] >= 1, f"{endpoint} returned no messages for matching log line"
+
+
+def test_imessage_log_grep_pattern_uses_python_alternation(tmp_path):
+    """The iMessage endpoint returns early on non-macOS; test the grep pattern directly."""
+    log_file = tmp_path / "openclaw-2026-12-02.log"
+    log_file.write_text(
+        json.dumps({"time": "2026-12-02T10:00:00Z", "1": "messageChannel=imessage deliver ok"}) + "\n",
+        encoding="utf-8",
+    )
+    matches = _grep_log_file(str(log_file), "imessage|iMessage|messageChannel=imessage")
+    assert len(matches) == 1
 
 
 def test_routes_grep_patterns_do_not_use_bre_escaped_pipes():
