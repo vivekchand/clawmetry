@@ -1734,6 +1734,22 @@ jobs:
         run: >-
           python3 -m pytest tests/test_sync_daemon_base_scheme_guard.py
           -v --tb=short
+      # The two ASSISTANT transports. assistant_relay._post is the fifth
+      # caller of the same INGEST_URL the four daemon fetches above screen --
+      # it POSTs the encrypted journal to /ingest/assistant/exchange and was
+      # left behind by #6796/#6826. assistant_managed._json_request reaches the
+      # Builder at CLAWMETRY_BUILDER_BASE_URL. Both bases are operator
+      # configuration, both requests carry a credential (X-Api-Key; a cmak_
+      # bearer), and both replies are acted on: _post's decides whether a
+      # request is already terminal and can cancel a running job through
+      # _controls, and _json_request's is the capability advertisement and
+      # account balance. Registered beside the other legs for the same reason:
+      # CI runs explicit file lists, and a guard listed in no workflow runs in
+      # no job.
+      - name: Configured-URL scheme guard (assistant bases)
+        run: >-
+          python3 -m pytest tests/test_assistant_base_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
