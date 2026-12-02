@@ -84,10 +84,20 @@ def attention_main(argv: "list | None" = None) -> int:
     try:
         import urllib.request
 
+        # `base` is a --base flag or dashboard_base() (CLAWMETRY_DASHBOARD_BASE
+        # / ~/.clawmetry/server.json), so its scheme is configuration rather
+        # than a literal. `urlopen` serves a file:// URL even when the Request
+        # carries a data= body, so a file:// base would read that path instead
+        # of POSTing. Dropped exactly like any other failed POST — the daemon's
+        # inference pass still covers the session. See clawmetry/url_guard.py.
+        from clawmetry import url_guard
+
+        if not url_guard.is_http_url(base):
+            return 0
         req = urllib.request.Request(
             url, data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=_TIMEOUT_S):
+        with urllib.request.urlopen(req, timeout=_TIMEOUT_S):  # nosec B310 - url_guard.is_http_url
             pass
     except Exception:
         pass  # dashboard down, wrong port, anything — inference still covers it

@@ -71,13 +71,22 @@ def _record_paywall_event(action: str) -> None:
             "harness": f"selfevolve_{action}",
         }).encode("utf-8")
         base = (os.environ.get("CLAWMETRY_URL") or "http://127.0.0.1:8900").rstrip("/")
+        # CLAWMETRY_URL supplies the scheme, so it is configuration rather than
+        # a literal. `urlopen` serves a file:// URL even when the Request
+        # carries a data= body, so a file:// base would read that path and this
+        # beacon would count as sent. Dropped like any other failed beacon.
+        # See clawmetry/url_guard.py.
+        from clawmetry import url_guard
+
+        if not url_guard.is_http_url(base):
+            return
         req = urllib.request.Request(
             f"{base}/api/paywall/event",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        urllib.request.urlopen(req, timeout=1.0).close()
+        urllib.request.urlopen(req, timeout=1.0).close()  # nosec B310 - url_guard.is_http_url
     except Exception:
         pass
 

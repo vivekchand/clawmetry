@@ -1691,6 +1691,18 @@ jobs:
         run: >-
           python3 -m pytest tests/test_ingest_base_url_scheme_guard.py
           -v --tb=short
+      # The three LOCAL-intake POSTs (Claude Code lifecycle hook, the
+      # attention hook, the selfevolve paywall beacon) whose base comes from
+      # CLAWMETRY_URL / CLAWMETRY_DASHBOARD_BASE / ~/.clawmetry/server.json
+      # rather than from a literal. urlopen serves a file:// URL even when the
+      # Request carries a data= body, so an unscreened base turns "POST this"
+      # into "read that path and report success". Registered beside the others
+      # for the same reason: CI runs explicit file lists, and a guard listed in
+      # no workflow runs in no job at all.
+      - name: Configured-URL scheme guard (hook intake base)
+        run: >-
+          python3 -m pytest tests/test_hook_intake_base_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
