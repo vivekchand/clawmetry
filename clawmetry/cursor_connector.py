@@ -196,7 +196,13 @@ def _get(path: str, api_key: str) -> dict[str, Any] | None:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+        # B310: API_BASE is screened immediately above -- urlparse().scheme
+        # must equal "https" AND .netloc must equal "api.cursor.com", or the
+        # function returns None without building a request -- so urlopen can
+        # only ever be handed an https URL here. The scoped declaration on the
+        # call below is true only while that screen stands, which
+        # tests/test_b310_scheme_pinned_call_sites.py pins.
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # nosec B310 - scheme+host pinned above
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         # Status only. The response body of an auth failure can echo the

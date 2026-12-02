@@ -383,7 +383,11 @@ def run_doctor(host: str = None, port: int = 443, out=print) -> int:
         try:
             # Global opener installed by configure_outbound_network() — this
             # exercises the exact transport the daemon heartbeat uses.
-            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+            # B310: `url` is built from the literal "https://" format
+            # strings ten lines up; `host` is already reduced to
+            # urlparse().hostname (or INGEST_HOST_DEFAULT) and `port` to an int,
+            # so no configured scheme is carried into this call.
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:  # nosec B310 - https literal
                 status = getattr(resp, "status", 200)
             out("{0} POST {1} -> HTTP {2}".format(PASS, url, status))
         except urllib.error.HTTPError as e:
