@@ -8,6 +8,8 @@ import base64
 import uuid
 from urllib import error, request
 
+from clawmetry import url_guard as _url_guard
+
 try:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -119,10 +121,22 @@ def _json_request(path: str, *, method: str = "GET", payload: dict | None = None
     if idempotency:
         headers["Idempotency-Key"] = uuid.uuid4().hex
 
-    req = request.Request(_base_url() + path, data=body, headers=headers, method=method)
+    url = _base_url() + path
+    # _base_url() is operator configuration (CLAWMETRY_BUILDER_BASE_URL, else
+    # the DEFAULT_BUILDER_URL literal), so its scheme is untrusted input.
+    # urlopen also speaks file:// and ftp://, and a file:// URL is served even
+    # when the Request carries a data= body -- so an unscreened base turns this
+    # request into a local read whose bytes are then parsed as the Builder's
+    # reply. The guard sits BEFORE the transport branch so the retained-socket
+    # path (assistant_stream.http_response, used when a control is supplied) is
+    # screened by the same check rather than needing a second copy.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        raise ManagedAssistantUnavailable("managed assistant unavailable")
+    req = request.Request(url, data=body, headers=headers, method=method)
     try:
         if control is None:
-            with request.urlopen(req, timeout=60) as response:
+            with request.urlopen(req, timeout=60) as response:  # nosec B310 - url_guard.is_http_url
                 raw = response.read()
         else:
             from clawmetry.assistant_stream import http_response

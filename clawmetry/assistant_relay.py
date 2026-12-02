@@ -18,6 +18,7 @@ import uuid
 import zlib
 
 from clawmetry import assistant_executor as execution
+from clawmetry import url_guard as _url_guard
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -254,10 +255,21 @@ def _post(config, payload):
     # One bounded exchange, no generic ingest retry loop: the next active tick
     # retries identical ciphertext/acks. Provider watchdog runs independently.
     from clawmetry.sync import INGEST_URL
-    req = urllib.request.Request(INGEST_URL.rstrip('/')+'/ingest/assistant/exchange',
+    url = INGEST_URL.rstrip('/')+'/ingest/assistant/exchange'
+    # INGEST_URL is operator configuration (CLAWMETRY_ENDPOINT >
+    # CLAWMETRY_INGEST_URL > the "endpoint" key in ~/.clawmetry/config.json >
+    # the managed-cloud literal), so its scheme is untrusted input. urlopen
+    # also speaks file:// and ftp://, and a file:// URL is served even when the
+    # Request carries a data= body -- so an unscreened base turns this POST
+    # into a local read whose bytes are then parsed as the cloud's reply.
+    # The daemon's own four callers of this same constant screen it; this is
+    # the fifth. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        raise ValueError('unsupported ingest base scheme')
+    req = urllib.request.Request(url,
         data=execution.encode(payload), method='POST', headers={
             'Content-Type': 'application/json', **_headers(config)})
-    with urllib.request.urlopen(req, timeout=3) as response:
+    with urllib.request.urlopen(req, timeout=3) as response:  # nosec B310 - url_guard.is_http_url
         raw = response.read(256*1024+1)
     if len(raw) > 256*1024:
         raise ValueError('exchange response too large')
