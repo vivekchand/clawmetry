@@ -1703,6 +1703,22 @@ jobs:
         run: >-
           python3 -m pytest tests/test_hook_intake_base_scheme_guard.py
           -v --tb=short
+      # The tray's status probe, which the sixth leg's read of `desktop/`
+      # missed: `Supervisor._probe_once` builds both of its probe URLs from
+      # `tray.DASHBOARD_URL`, which is CLAWMETRY_TRAY_URL verbatim when that
+      # is set. Unlike the other desktop sites this one could never answer
+      # "running" on a `file://` base -- a non-HTTP response carries no
+      # `.status`, so the comparison raises into the `except` beside it --
+      # so what the guard removes is the OPEN: `_probe_once` is the body of
+      # a POLL_INTERVAL_SECS loop, which turned a configured `ftp://host/`
+      # into a connection to that host every few seconds for the life of the
+      # tray. Registered beside the others for the same reason: CI runs
+      # explicit file lists, and a guard listed in no workflow runs in no job
+      # at all.
+      - name: Configured-URL scheme guard (tray probe base)
+        run: >-
+          python3 -m pytest tests/test_tray_probe_base_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e

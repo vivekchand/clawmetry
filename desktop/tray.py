@@ -40,6 +40,29 @@ SHUTDOWN_WAIT_SECS = 5.0
 LOCK_PATH = Path.home() / ".clawmetry" / "desktop.lock"
 
 
+def _is_http_url(url) -> bool:
+    """Return True only for an ``http://`` / ``https://`` URL with a host.
+
+    Delegates to the desktop shell's single copy of this predicate,
+    ``onboarding._is_http_url``, rather than adding a third one beside it
+    (``onboarding.py`` carries the long form of why the shell keeps its own
+    copy instead of importing ``clawmetry.url_guard``). ``desktop/app.py``
+    screens its configured ping base through the same function.
+
+    ``onboarding.py`` always ships in this directory, so if this module was
+    importable then so is that one. The two spellings cover the two ways the
+    shell runs: ``python -m desktop.tray``, where this module is
+    ``desktop.tray`` and ``onboarding`` is its sibling, and the frozen
+    bundle, whose specs put ``desktop/`` on ``pathex`` and list
+    ``onboarding`` as a top-level hidden import.
+    """
+    try:
+        from . import onboarding as _onb
+    except ImportError:  # frozen bundle: `onboarding` is top-level
+        import onboarding as _onb
+    return _onb._is_http_url(url)
+
+
 CHILD_ROLE_FLAG = "--role=clawmetry"
 
 
@@ -159,18 +182,43 @@ class Supervisor:
         self.start()
 
     def _probe_once(self) -> str:
-        try:
-            with urllib.request.urlopen(DASHBOARD_URL + "/api/version", timeout=2) as r:
-                if 200 <= r.status < 300:
-                    return "running"
-        except Exception:
-            pass
-        try:
-            with urllib.request.urlopen(DASHBOARD_URL, timeout=2) as r:
-                if 200 <= r.status < 400:
-                    return "running"
-        except Exception:
-            pass
+        # DASHBOARD_URL is CLAWMETRY_TRAY_URL verbatim when that is set, so
+        # the SCHEME of both probes below is operator configuration rather
+        # than a literal -- and `urlopen` opens `file://` and `ftp://` as
+        # well as HTTP.
+        #
+        # Neither probe can be made to report "running" on one: a non-HTTP
+        # response carries no `.status`, so `200 <= r.status` raises
+        # TypeError into the `except Exception` beside it and the call falls
+        # through. The open itself is what this screens. `_probe_once` is
+        # the body of the tray's poll loop, so a configured `ftp://host/`
+        # turns the status check into a connection to that host every
+        # POLL_INTERVAL_SECS for as long as the tray runs, and a
+        # `file:///...` one opens that path on the same cadence -- neither
+        # of which is a thing the tray is meant to do, and neither of which
+        # a user who mistyped the variable would see.
+        #
+        # A refusal takes the same path an unreachable dashboard already
+        # takes (the process-liveness fallback below), so this reports
+        # "stopped"/"starting" rather than a probe result -- which is the
+        # truth when the configured base names no HTTP receiver.
+        if _is_http_url(DASHBOARD_URL):
+            try:
+                with urllib.request.urlopen(  # nosec B310 - onboarding._is_http_url
+                    DASHBOARD_URL + "/api/version", timeout=2
+                ) as r:
+                    if 200 <= r.status < 300:
+                        return "running"
+            except Exception:
+                pass
+            try:
+                with urllib.request.urlopen(  # nosec B310 - onboarding._is_http_url
+                    DASHBOARD_URL, timeout=2
+                ) as r:
+                    if 200 <= r.status < 400:
+                        return "running"
+            except Exception:
+                pass
         return "starting" if self.proc and self.proc.poll() is None else "stopped"
 
     def _poll_loop(self) -> None:
