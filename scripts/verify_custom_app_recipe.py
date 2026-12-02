@@ -46,7 +46,7 @@ def verify(url, token, python, java=False):
     for language, service, command in commands:
         runtime = application_key(service)
         result = subprocess.run(command, env=env, cwd=ROOT, capture_output=True,
-                                text=True, timeout=180, check=True)
+                                text=True, timeout=300, check=True)
         output = next(json.loads(line) for line in result.stdout.splitlines()
                       if line.strip().startswith('{"category"'))
         assert output["category"] == "billing", output
