@@ -1820,6 +1820,18 @@ def _post(path: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
     if not api_key:
         return {"_no_account": True, "sync_allowed": False}
     url = INGEST_URL.rstrip("/") + path
+    # INGEST_URL is operator configuration (CLAWMETRY_ENDPOINT >
+    # CLAWMETRY_INGEST_URL > the "endpoint" key in ~/.clawmetry/config.json >
+    # the managed-cloud literal), so its SCHEME is configuration too. urlopen
+    # also speaks file:// and ftp://, and serves a file:// URL even when the
+    # Request carries a data= body -- so an unscreened base turns this POST
+    # into "read that path and hand the bytes back as the cloud's answer",
+    # with the account's X-Api-Key on the request. Screened before the request
+    # is built. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        raise RuntimeError(
+            f"POST {path} refused: configured endpoint scheme must be http/https"
+        )
     body = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json", "X-Api-Key": api_key}
     if payload.get("node_id"):
@@ -1833,7 +1845,9 @@ def _post(path: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
     last_err: Exception = RuntimeError(f"POST {url} never attempted")
     for attempt in range(1, _HTTP_MAX_ATTEMPTS + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
+                req, timeout=timeout
+            ) as resp:
                 # /ingest/cache (and other write endpoints) may answer 204/200
                 # with an EMPTY body meaning "stored, nothing to return". Don't
                 # let json.loads("") raise a spurious "cache post failed" — an
@@ -8076,6 +8090,14 @@ def _wake_wait(config: dict, wait_secs: float, *, assistant_epoch=None, control=
     )
     if assistant_epoch is not None:
         url += "&assistant_epoch=" + urllib.parse.quote(assistant_epoch, safe="")
+    # Same configured base as _post, so the same screen, before either
+    # transport below is chosen. A non-HTTP endpoint takes the "no wake this
+    # tick" path the function already documents, rather than letting urlopen
+    # read a local path and json.loads it as the cloud's wake answer.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        log.debug("wake poll skipped: endpoint scheme must be http/https")
+        return None
     from clawmetry.assistant_relay import _headers
     req = urllib.request.Request(url, headers=_headers(config), method="GET")
     try:
@@ -8087,7 +8109,9 @@ def _wake_wait(config: dict, wait_secs: float, *, assistant_epoch=None, control=
             response = http_response(url, payload=None, headers=dict(req.header_items()),
                                      method="GET", control=control, timeout=25)
         else:
-            response = urllib.request.urlopen(req, timeout=min(25, wait_secs + 5))
+            response = urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
+                req, timeout=min(25, wait_secs + 5)
+            )
         with response as resp:
             raw = resp.read(1024 * 1024 + 1)
         if control is not None:
@@ -26034,8 +26058,19 @@ def _cloud_get_json(path: str, timeout: float = 4.0, api_key: str = ""):
     try:
         import urllib.request as _ur
         headers = {"X-Api-Key": api_key} if api_key else {}
-        req = _ur.Request(_APP_BASE + path, headers=headers, method="GET")
-        with _ur.urlopen(req, timeout=timeout) as r:
+        url = _APP_BASE + path
+        # _APP_BASE resolves through clawmetry.endpoints.app_url()
+        # (CLAWMETRY_APP_BASE > CLAWMETRY_ENDPOINT > CLAWMETRY_INGEST_URL >
+        # the config "endpoint" key > the managed-cloud literal), so the
+        # scheme is configuration. Screened before the request is built, so a
+        # non-HTTP base takes this function's documented None rather than
+        # returning a local file's bytes as an account lookup. The X-Api-Key
+        # above is the account credential this request would have carried to
+        # it. See clawmetry/url_guard.py.
+        if not _url_guard.is_http_url(url):
+            return None
+        req = _ur.Request(url, headers=headers, method="GET")
+        with _ur.urlopen(req, timeout=timeout) as r:  # nosec B310 - url_guard.is_http_url
             return json.loads(r.read() or b"{}")
     except Exception:
         return None

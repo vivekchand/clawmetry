@@ -1719,6 +1719,21 @@ jobs:
         run: >-
           python3 -m pytest tests/test_tray_probe_base_scheme_guard.py
           -v --tb=short
+      # The daemon's OWN three fetches: the _post that uploads every cloud
+      # payload, the /ingest/wake long poll, and the _cloud_get_json account
+      # lookup. Their bases are INGEST_URL and _APP_BASE, both resolved
+      # through clawmetry.endpoints from CLAWMETRY_ENDPOINT /
+      # CLAWMETRY_INGEST_URL / CLAWMETRY_APP_BASE / the config "endpoint" key,
+      # so the scheme is operator configuration rather than a literal. Each
+      # request carries the account's X-Api-Key and each reply is parsed as
+      # the cloud's answer -- _post's is fed to _update_trial_state and
+      # _record_server_caps, which is what decides whether this node may sync
+      # at all. Registered beside the other legs for the same reason: CI runs
+      # explicit file lists, and a guard listed in no workflow runs in no job.
+      - name: Configured-URL scheme guard (sync daemon bases)
+        run: >-
+          python3 -m pytest tests/test_sync_daemon_base_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
