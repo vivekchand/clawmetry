@@ -5173,14 +5173,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 FROM signal_turns
                 WHERE turn_ms >= ?{rt_clause}
                 GROUP BY 1, 2, 3, 4, 5
-            """, params)
+            """, params)  # nosec B608 - the only interpolation is {rt_clause}, one of two string literals chosen by a bool in this method; the runtime label binds as a ? placeholder
             m_rows = self._fetch(f"""
                 SELECT agent_type, signal, model, runtime_version,
                        CAST(turn_ms / 86400000 AS BIGINT) AS day, COUNT(*)
                 FROM signal_matches
                 WHERE turn_ms >= ?{rt_clause}
                 GROUP BY 1, 2, 3, 4, 5
-            """, params)
+            """, params)  # nosec B608 - the only interpolation is {rt_clause}, one of two string literals chosen by a bool in this method; the runtime label binds as a ? placeholder
         except Exception as e:  # noqa: BLE001
             log.debug("signals: query_signal_grouped failed: %s", e)
             return {}
@@ -5288,7 +5288,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 GROUP BY m.session_id
                 ORDER BY n DESC, MAX(m.turn_ms) DESC
                 LIMIT ?
-            """, params)
+            """, params)  # nosec B608 - the only interpolation is {rt_clause}, one of two string literals chosen by a bool in this method; the runtime label binds as a ? placeholder
         except Exception as e:  # noqa: BLE001
             log.debug("signals: query_signal_sessions failed: %s", e)
             return []
@@ -5322,11 +5322,11 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             turns = self._fetch(f"""
                 SELECT COUNT(*) FROM signal_turns
                 WHERE side = ? AND turn_ms >= ?{rt_clause}
-            """, [side, since] + extra)
+            """, [side, since] + extra)  # nosec B608 - the only interpolation is {rt_clause}, one of two string literals chosen by a bool in this method; the runtime label binds as a ? placeholder
             matches = self._fetch(f"""
                 SELECT COUNT(*), ANY_VALUE(model) FROM signal_matches
                 WHERE signal = ? AND turn_ms >= ?{rt_clause}
-            """, [sig, since] + extra)
+            """, [sig, since] + extra)  # nosec B608 - the only interpolation is {rt_clause}, one of two string literals chosen by a bool in this method; the runtime label binds as a ? placeholder
         except Exception as e:  # noqa: BLE001
             log.debug("signals: query_signal_rate_window failed: %s", e)
             return {}
