@@ -971,22 +971,25 @@ jobs:
       # OSV. Same one-way ratchet as condition 3, over the feed condition 3
       # cannot see.
       #
-      # OSV_ADVISORY_BASELINE is 1. Five of the six committed lockfiles are
-      # at zero; the one is a published HIGH advisory against a pinned
-      # dependency of .github/actions/setup-openclaw, which OSV reports and
-      # the registry feed does not. It is baselined because the only release
-      # line that fixes it is a major API rewrite this tree's consumers
-      # cannot call yet, so there is no fix available here today.
+      # OSV_ADVISORY_BASELINE is 0. All six committed lockfiles are at zero,
+      # so this condition is closed: the next advisory OSV reports against
+      # any of them is red on the run that finds it.
       #
-      # The analysis behind that -- which consumers, which call paths, what
-      # an override would and would not reach -- is deliberately NOT recorded
-      # in this public file while the advisory is unfixed. It is held with
-      # the maintainer, with the upstream work it depends on. The advisory id
-      # is in the job's own OSV report in the actions-security-audit
-      # artifact, and in the published Scorecard report.
+      # It was 1 for the few hours between the two merges that bracket it.
+      # The one was GHSA-25mm-r35j-6hgm, a HIGH advisory against tar 7.5.23
+      # in .github/actions/setup-openclaw -- an advisory OSV carried and the
+      # registry feed did not, which is the whole reason this condition
+      # exists beside condition 3. The entry that baselined it recorded no
+      # fix as available. That was wrong, and #6812 is the correction: moving
+      # the lockfile's tar override to 8.0.4 clears it, with no API move
+      # needed from any caller of the action. Naming it here is safe now
+      # because it is fixed on main; the entry it replaces deliberately
+      # withheld the id while it was not.
       #
-      # Lower it the moment that changes. Raising it needs the same thing
-      # this entry is: the advisory named, and why no fix fits.
+      # Raising this again needs what that entry should have carried: the
+      # advisory named, the fix that was tried, and why it does not fit.
+      # A baseline above zero here is a HIGH advisory the repository has
+      # agreed to ship, so it is worth that much friction.
       #
       # Skipped when the query did not complete -- red condition 1 already
       # owns that case, and a missing report must not read here as "no
@@ -994,7 +997,7 @@ jobs:
       - name: OSV advisory ratchet (committed lockfiles)
         if: always()
         env:
-          OSV_ADVISORY_BASELINE: "1"
+          OSV_ADVISORY_BASELINE: "0"
         run: |
           if [ -f audit/osv.failed ]; then
             echo "the OSV query produced no usable report; the outage gate above owns this. Skipping ratchet."
