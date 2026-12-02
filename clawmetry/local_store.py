@@ -5530,7 +5530,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 SELECT {", ".join(self._ISSUE_COLS)} FROM signal_issues
                 WHERE signal = ? AND agent_type = ?
                 ORDER BY opened_at DESC LIMIT 1
-            """, [sig, rt])
+            """, [sig, rt])  # nosec B608 - the only interpolation is a comma-joined list of column identifiers taken from a class-level constant; every value binds as a ? placeholder
         except Exception as e:  # noqa: BLE001
             log.warning("signals: upsert_signal_issue read failed: %s", e)
             return {"action": "none", "issue": None}
@@ -5585,7 +5585,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
     def get_signal_issue(self, *, issue_id: str) -> dict | None:
         try:
             rows = self._fetch(
-                f"SELECT {', '.join(self._ISSUE_COLS)} FROM signal_issues WHERE id = ?",
+                f"SELECT {', '.join(self._ISSUE_COLS)} FROM signal_issues WHERE id = ?",  # nosec B608 - the only interpolation is a comma-joined list of column identifiers taken from a class-level constant; every value binds as a ? placeholder
                 [str(issue_id or "")])
         except Exception:
             return None
@@ -5680,7 +5680,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
     def get_brief(self, *, brief_id: str) -> dict | None:
         try:
             rows = self._fetch(
-                f"SELECT {', '.join(self._BRIEF_COLS)} FROM briefs WHERE id = ?",
+                f"SELECT {', '.join(self._BRIEF_COLS)} FROM briefs WHERE id = ?",  # nosec B608 - the only interpolation is a comma-joined list of column identifiers taken from a class-level constant; every value binds as a ? placeholder
                 [str(brief_id or "")])
         except Exception:
             return None
@@ -7414,7 +7414,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             cols += ", summary_markdown, transcript_text"
         try:
             rows = self._fetch(
-                f"SELECT {cols} FROM meeting_transcripts "
+                f"SELECT {cols} FROM meeting_transcripts "  # nosec B608 - the only interpolation is a literal string of column identifiers chosen in this function; every value binds as a ? placeholder
                 "ORDER BY COALESCE(stopped_at, started_at) DESC NULLS LAST "
                 "LIMIT ?", [int(limit)])
         except Exception:
@@ -7474,7 +7474,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         )
         with self._write_lock:
             self._conn.execute(
-                f"INSERT INTO run_ledger ({cols}, updated_at) "
+                f"INSERT INTO run_ledger ({cols}, updated_at) "  # nosec B608 - every interpolation ({cols}, {ph}, {upd}) is derived from _RUN_LEDGER_COLS, a class-level constant of column identifiers; the row values bind as ? placeholders
                 f"VALUES ({ph}, ?) "
                 f"ON CONFLICT (task_id) DO UPDATE SET {upd}, updated_at = excluded.updated_at",
                 [*vals, now_ms],
@@ -7545,7 +7545,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         )
         with self._write_lock:
             self._conn.execute(
-                f"INSERT INTO tool_policy ({cols}, updated_at) "
+                f"INSERT INTO tool_policy ({cols}, updated_at) "  # nosec B608 - every interpolation ({cols}, {ph}, {upd}) is derived from _TOOL_POLICY_COLS, a class-level constant of column identifiers; the row values bind as ? placeholders
                 f"VALUES ({ph}, ?) "
                 f"ON CONFLICT (agent_id) DO UPDATE SET {upd}, updated_at = excluded.updated_at",
                 [*vals, now_ms],
@@ -8281,7 +8281,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                     [key]).fetchone()
                 baseline = seen is None
                 prev = self._agent_component_dicts(self._conn.execute(
-                    f"SELECT {cols} FROM agent_components "
+                    f"SELECT {cols} FROM agent_components "  # nosec B608 - the only interpolation is a comma-joined list of column identifiers taken from a class-level constant; every value binds as a ? placeholder
                     "WHERE scope = ? AND workspace = ?",
                     [str(scope or ""), str(workspace or "")]).fetchall())
                 rows, changes = _inv.diff_inventory(
@@ -8332,7 +8332,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         try:
             where, params = ("WHERE changed_at >= ? ", [since]) if since else ("", [])
             rows = self._fetch(
-                "SELECT " + ", ".join(self._AGENT_COMPONENT_COLS) +
+                "SELECT " + ", ".join(self._AGENT_COMPONENT_COLS) +  # nosec B608 - the interpolations are a comma-joined list of column identifiers taken from a class-level constant and a WHERE fragment that is a string literal; every value binds as a ? placeholder
                 " FROM agent_components " + where +
                 "ORDER BY changed_at DESC, kind, name LIMIT ?", params + [lim])
             scopes = self._fetch(
@@ -9370,7 +9370,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 "measured_files", "scan_secs", "last_scanned_at")
         try:
             rows = self._fetch(
-                f"SELECT {', '.join(cols)} FROM git_repos "
+                f"SELECT {', '.join(cols)} FROM git_repos "  # nosec B608 - the only interpolation is a comma-joined list of column identifiers from a local literal tuple; every value binds as a ? placeholder
                 "ORDER BY last_scanned_at DESC", [])
         except Exception:
             return []
@@ -10734,7 +10734,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             limit = max(1, min(int(limit), 1000))
         except (TypeError, ValueError):
             limit = 100
-        sql = ("SELECT " + ", ".join(self._GROUND_TRUTH_COLS)
+        sql = ("SELECT " + ", ".join(self._GROUND_TRUTH_COLS)  # nosec B608 - the interpolations are a comma-joined list of column identifiers taken from a class-level constant and a WHERE fragment that is a string literal; every value binds as a ? placeholder
                + " FROM session_ground_truth"
                + (" WHERE " + " AND ".join(where) if where else "")
                + " ORDER BY reported_at DESC LIMIT ?")
@@ -11059,7 +11059,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         """Return one asset detail by id, or None."""
         if not asset_id:
             return None
-        sql = f"SELECT {', '.join(self._ASSET_COLS)} FROM assets WHERE id = ?"
+        sql = f"SELECT {', '.join(self._ASSET_COLS)} FROM assets WHERE id = ?"  # nosec B608 - the only interpolation is a comma-joined list of column identifiers taken from a class-level constant; every value binds as a ? placeholder
         out = self._decode_asset_rows(self._fetch(sql, [str(asset_id)]))
         return out[0] if out else None
 
