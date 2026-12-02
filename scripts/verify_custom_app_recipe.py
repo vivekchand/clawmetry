@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -16,8 +17,32 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from clawmetry.custom_operations import application_key
 
+# `urlopen` opens whatever scheme has a handler registered -- file:, ftp:,
+# data: -- and it serves a file: URL even when the Request carries a body. The
+# receiver `--url` names is operator input, so a mistyped or hostile base would
+# turn this verifier's reads into local file reads and then assert on, and
+# print, whatever came back. Same guard, same spelling, as the four sibling
+# scripts pinned by tests/test_scripts_url_scheme_guard.py.
+_ALLOWED_URL_SCHEMES = ("http", "https")
+
+
+def _require_web_url(url):
+    """Return ``url`` unchanged, or raise when it is not http(s)."""
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in _ALLOWED_URL_SCHEMES:
+        raise ValueError(
+            "refusing to open {0!r}: expected an http(s) URL, got scheme {1!r}".format(
+                url, scheme or "(none)"
+            )
+        )
+    return url
+
 
 def verify(url, token, python, java=False):
+    # Screened once, here, rather than only at the fetch: `url` is also handed
+    # to each recipe subprocess as its OTLP endpoint, so the scheme has to be
+    # refused before anything is spawned, not just before `get()` runs.
+    _require_web_url(url)
     env = os.environ.copy()
     env.update({"OTEL_EXPORTER_OTLP_ENDPOINT": url,
                 "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": url.rstrip("/") + "/v1/traces",
@@ -38,8 +63,9 @@ def verify(url, token, python, java=False):
 
     def get(path):
         headers = {"Authorization": "Bearer " + token} if token else {}
-        request = urllib.request.Request(url.rstrip("/") + path, headers=headers)
-        with urllib.request.urlopen(request, timeout=15) as response:
+        request = urllib.request.Request(_require_web_url(url.rstrip("/") + path),
+                                         headers=headers)
+        with urllib.request.urlopen(request, timeout=15) as response:  # nosec B310 - _require_web_url
             return json.load(response)
 
     evidence = []
