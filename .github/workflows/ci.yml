@@ -1880,6 +1880,18 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+      # Maven downloads OTel 1.68.0 + its transitive closure (~120 JARs) on the
+      # first run; without caching this exceeds the 180s subprocess timeout and
+      # fails. Cache ~/.m2/repository keyed on pom.xml so a dependency change
+      # still re-downloads, but unchanged runs reuse the warm cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('examples/otel/custom-app/java/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+      - name: Pre-warm Maven dependencies (offline resolve before timeout-sensitive verify)
+        run: mvn -q -f examples/otel/custom-app/java/pom.xml dependency:go-offline
       - name: Install the dashboard (with the otel extra)
         run: |
           pip install --require-hashes -r .github/requirements/ci-tests.txt
