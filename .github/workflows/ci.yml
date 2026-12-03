@@ -1768,6 +1768,22 @@ jobs:
         run: >-
           python3 -m pytest tests/test_b310_scheme_pinned_call_sites.py
           -v --tb=short
+      # The three remaining `urlopen` sites whose BASE is operator
+      # configuration, which is the class #6834's handoff named. proxy's
+      # upstream base is PATCHable at runtime through /proxy/config and its
+      # reply is handed to the agent as the model's answer; the custom judge
+      # base decides a session's score; the NAT exporter's CLAWMETRY_URL is
+      # only an open, and degrades to its documented JSONL mode rather than
+      # raising. The exporter carries its own copy of the predicate because
+      # its package declares no dependencies, so one case here pins the two
+      # copies together -- a duplicate that drifts is worse than no guard,
+      # since the comment still claims the screen. Registered beside the
+      # other legs for the same reason: CI runs explicit file lists, and a
+      # guard listed in no workflow runs in no job.
+      - name: Configured-URL scheme guard (proxy, judge, NAT bases)
+        run: >-
+          python3 -m pytest tests/test_proxy_eval_nat_base_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e

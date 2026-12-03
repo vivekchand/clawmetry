@@ -1884,11 +1884,33 @@ def create_proxy_app(config: ProxyConfig = None) -> "Flask":
         )
 
     def _get_upstream_url(provider: str, path: str) -> str:
-        """Build the upstream URL for a provider."""
+        """Build the upstream URL for a provider.
+
+        The base is operator configuration (``ProviderConfig.base_url``, which
+        ``/proxy/config`` can PATCH at runtime), so its SCHEME is configuration
+        too -- and this proxy hands whatever comes back to the agent as the
+        model's reply. ``urlopen`` also speaks ``file://``, and serves it even
+        when the ``Request`` carries a ``data=`` body, so an unscreened base
+        here is the difference between "the upstream answered" and "a local
+        file answered". Screened once in this builder rather than at each
+        ``urlopen``: both the streaming and non-streaming forwards get their
+        URL from here, and a third one added later inherits the check instead
+        of needing to remember it. See clawmetry/url_guard.py.
+
+        Refuses by raising ``ValueError``, which is the idiom this function
+        already uses for an unusable base -- an unconfigured one takes the
+        same path, so the refusal is not a new failure mode for the caller.
+        """
+        from clawmetry import url_guard as _url_guard
+
         prov_config = config.providers.get(provider)
         if not prov_config or not prov_config.base_url:
             raise ValueError(f"No base URL configured for provider '{provider}'")
         base = prov_config.base_url.rstrip("/")
+        if not _url_guard.is_http_url(base):
+            raise ValueError(
+                f"Upstream base URL for provider '{provider}' is not http(s)"
+            )
         clean_path = path
         if base.endswith("/v1") and clean_path.startswith("/v1"):
             clean_path = clean_path[3:]
@@ -1937,7 +1959,7 @@ def create_proxy_app(config: ProxyConfig = None) -> "Flask":
         req = Request(upstream_url, data=body_bytes, headers=headers, method="POST")
 
         try:
-            resp = urlopen(req, timeout=300)
+            resp = urlopen(req, timeout=300)  # nosec B310 - url_guard.is_http_url
             resp_body = resp.read()
             resp_status = resp.status
             resp_headers = dict(resp.headers)
@@ -2511,7 +2533,7 @@ def create_proxy_app(config: ProxyConfig = None) -> "Flask":
                     method="POST",
                 )
                 try:
-                    resp = urlopen(req, timeout=300)
+                    resp = urlopen(req, timeout=300)  # nosec B310 - url_guard.is_http_url
                 except HTTPError as e:
                     error_body = e.read()
                     yield error_body
