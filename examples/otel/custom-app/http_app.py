@@ -12,11 +12,35 @@ import urllib.parse
 import urllib.request
 
 
+# `urllib.request.urlopen` opens whatever scheme has a handler registered --
+# file:, ftp:, data: -- and it serves a file: URL even when the Request carries
+# a data= body, so a POST against `file:///etc/passwd` reads the file and
+# reports success. This example's endpoint comes from `--endpoint` or
+# `OTEL_EXPORTER_OTLP_{TRACES_,}ENDPOINT`, so its scheme is operator input and
+# has to be screened before the request is built. Written inline with
+# `urllib.parse` rather than importing `clawmetry.url_guard`: this file is a
+# standalone stdlib recipe a reader copies into their own application, and it
+# must keep running with no clawmetry package installed.
+ALLOWED_SCHEMES = ("http", "https")
+
+
+def require_web_endpoint(endpoint):
+    """Return ``endpoint`` unchanged, or exit when it is not http(s)."""
+    scheme = urllib.parse.urlsplit(endpoint).scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise SystemExit(
+            "refusing to export to {0!r}: expected an http(s) OTLP endpoint, "
+            "got scheme {1!r}".format(endpoint, scheme or "(none)")
+        )
+    return endpoint
+
+
 def classify(text):
     return "billing" if any(w in text.lower() for w in ("invoice", "payment")) else "general"
 
 
 def run(endpoint, service, text):
+    require_web_endpoint(endpoint)
     trace_id, root_id = secrets.token_hex(16), secrets.token_hex(8)
     start = time.time_ns()
     child_start = time.time_ns()
@@ -46,7 +70,7 @@ def run(endpoint, service, text):
         if sep:
             headers[key.strip()] = urllib.parse.unquote(value.strip())
     request = urllib.request.Request(endpoint, data=json.dumps(body).encode(), headers=headers)
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=5) as response:  # nosec B310 - require_web_endpoint
         outcome = json.loads(response.read(65536) or b"{}")
     if int(outcome.get("partialSuccess", {}).get("rejectedSpans", 0)):
         raise RuntimeError("The receiver refused part of this trace. Check its intake status.")
