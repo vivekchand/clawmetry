@@ -11934,7 +11934,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         cols = list(self._OTLP_RECORD_COLS)
         sql = (
-            f"SELECT {', '.join(cols)} FROM otlp_records {where} "
+            f"SELECT {', '.join(cols)} FROM otlp_records {where} "  # nosec B608 - the only interpolations are {', '.join(cols)}, the class constant _OTLP_RECORD_COLS, and {where}, joined from clause fragments that are source literals (the filter column names are literals in the loop tuple above); every value binds as a ? placeholder
             "ORDER BY ts DESC LIMIT ?"
         )
         params.append(int(limit))
@@ -15086,7 +15086,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             clauses.append(_rt_clause)
             params.extend(_rt_params)
         where = "WHERE " + " AND ".join(clauses)
-        sql = f"SELECT cost_usd, data FROM events {where} LIMIT 200000"
+        sql = f"SELECT cost_usd, data FROM events {where} LIMIT 200000"  # nosec B608 - the only interpolation is {where}, joined from string-literal clause fragments (including _runtime_session_id_clause, which returns literals only); every value binds as a ? placeholder
         try:
             rows = self._fetch(sql, params)
         except Exception:
@@ -16381,7 +16381,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         cols = list(self._RUN_LEDGER_COLS) + ["updated_at"]
         sql = (
-            f"SELECT {', '.join(cols)} FROM run_ledger {clause} "
+            f"SELECT {', '.join(cols)} FROM run_ledger {clause} "  # nosec B608 - the only interpolations are {', '.join(cols)}, the class constant _RUN_LEDGER_COLS plus one literal, and {clause}, joined from string-literal fragments; every value binds as a ? placeholder
             f"ORDER BY COALESCE(last_event_at, created_at, 0) DESC LIMIT ?"
         )
         params.append(int(limit))
@@ -16432,7 +16432,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         cols = list(self._TOOL_POLICY_COLS) + ["updated_at"]
         sql = (
-            f"SELECT {', '.join(cols)} FROM tool_policy {clause} "
+            f"SELECT {', '.join(cols)} FROM tool_policy {clause} "  # nosec B608 - the only interpolations are {', '.join(cols)}, the class constant _TOOL_POLICY_COLS plus one literal, and {clause}, joined from string-literal fragments; every value binds as a ? placeholder
             f"ORDER BY COALESCE(observed_at, 0) DESC, agent_id LIMIT ?"
         )
         params.append(int(limit))
@@ -17707,7 +17707,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             where_g += " AND owner_hash = ?"
             params_g.append(owner_hash)
         trig = self._fetch(
-            f"SELECT COUNT(*) FROM guardrail_events {where_g}",
+            f"SELECT COUNT(*) FROM guardrail_events {where_g}",  # nosec B608 - the only interpolation is {where_g}, built in this method from two string literals chosen by a bool; since_24h and owner_hash bind as ? placeholders
             params_g,
         )
         triggers_24h = int((trig[0][0] if trig else 0) or 0)
@@ -19712,7 +19712,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             more = " AND " if conds else "WHERE "
 
             sessions = _scalar(
-                f"SELECT COUNT(DISTINCT session_id) FROM events {wsql}",
+                f"SELECT COUNT(DISTINCT session_id) FROM events {wsql}",  # nosec B608 - the only interpolation is {wsql}, joined from string-literal fragments (_runtime_session_id_clause returns literals only); every value binds as a ? placeholder
                 list(base_params))
             if not sessions:
                 # Runtime absent from this store. Emitting a zero row would
@@ -19720,14 +19720,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 continue
 
             compactions = _scalar(
-                f"SELECT COUNT(*) FROM events {wsql}{more}event_type = 'compaction'",
+                f"SELECT COUNT(*) FROM events {wsql}{more}event_type = 'compaction'",  # nosec B608 - the only interpolations are {wsql} and {more}, both joined or chosen from string literals in this method; every value binds as a ? placeholder
                 list(base_params))
 
             # Utilization: does this runtime record prompt-side tokens at all?
             turns_with_tokens = 0
             try:
                 for (raw,) in self._fetch(
-                    f"SELECT data FROM events {wsql}{more}event_type IN {ev_in} "
+                    f"SELECT data FROM events {wsql}{more}event_type IN {ev_in} "  # nosec B608 - the only interpolations are {wsql}/{more} (string literals), {ev_in} from _sql_in_clause over the module constant _ASSISTANT_EVENT_TYPES, and an int() row limit; every value binds as a ? placeholder
                     f"ORDER BY ts DESC LIMIT {int(sample_per_runtime)}",
                     list(base_params),
                 ):
@@ -19742,7 +19742,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             overflows = 0
             try:
                 for (raw,) in self._fetch(
-                    f"SELECT data FROM events {wsql}{more}"
+                    f"SELECT data FROM events {wsql}{more}"  # nosec B608 - the only interpolations are {wsql}/{more} (string literals) and an int() row limit on the last line of this statement; every value binds as a ? placeholder
                     f"(event_type = 'compaction' OR lower(event_type) LIKE '%error%') "
                     f"ORDER BY ts DESC LIMIT {int(sample_per_runtime)}",
                     list(base_params),
