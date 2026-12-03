@@ -402,3 +402,143 @@ def test_unverifiable_start_with_foreign_cmdline_is_still_stale(
         "daemon kept a stale foreign-process lock held when start was "
         "unverifiable and cmdline was clearly not ours (#6548)"
     )
+
+
+# ── Cross-platform POSIX zombie + ps-error regressions (#6595) ──────────────
+@pytest.mark.skipif(os.name == "nt", reason="POSIX zombie state check")
+def test_posix_zombie_pid_with_matching_start_and_fresh_heartbeat_is_reclaimed(
+        home, monkeypatch):
+    """Field-failure #6595: daemon_lock_refused on Darwin (and Linux).
+
+    On POSIX, ``os.kill(pid, 0)`` succeeds for a zombie (exited process awaiting
+    parent reap). When the holder exits into a zombie state with a fresh
+    heartbeat and matching start token — and ``_proc_cmdline`` returns ``[]``
+    (e.g. psutil on Darwin) — ``_lock_holder_verdict`` previously fell through
+    to ``("held", "daemon_running")`` and refused the lock.
+    """
+    zombie = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        # Wait briefly for the child to exit without reaping it so it becomes a real OS zombie.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            state = subprocess.run(
+                ["ps", "-o", "state=", "-p", str(zombie.pid)],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            if state.startswith("Z"):
+                break
+            time.sleep(0.02)
+        assert state.startswith("Z"), f"expected zombie child, got state={state!r}"
+
+        _write_lock(home, {"pid": zombie.pid,
+                           "start": "epoch:1",
+                           "owner": "clawmetry-sync"})
+        (home / ".clawmetry" / "sync.heartbeat").write_text("1")
+        # Simulate Darwin where start matches (same exited process) and cmdline is empty.
+        monkeypatch.setattr(
+            "clawmetry.process_control.verify_pid",
+            lambda pid, start: (True, "verified"),
+        )
+        monkeypatch.setattr(
+            "clawmetry.process_control._proc_cmdline",
+            lambda pid: [],
+        )
+        assert sync._acquire_pid_lock() is True, (
+            "daemon was locked out by an unreaped zombie holder (#6595)"
+        )
+    finally:
+        zombie.wait(timeout=10)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ps fallback check")
+def test_ps_failure_under_pressure_does_not_mark_live_daemon_zombie_or_gone(
+        home, lookalike_daemon, monkeypatch):
+    """When ``ps`` exits non-zero under resource pressure while the holder is
+    still alive, neither ``_is_zombie_process`` nor ``_process_is_gone`` may
+    treat the empty stdout as proof that the daemon exited."""
+    import builtins
+    import types
+
+    real_import = builtins.__import__
+
+    def no_psutil(name, *args, **kwargs):
+        if name == "psutil":
+            raise ImportError("psutil unavailable")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_psutil)
+    monkeypatch.setattr(sync.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        sync.subprocess,
+        "run",
+        lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr=""),
+    )
+
+    assert sync._is_zombie_process(lookalike_daemon.pid) is False
+    assert sync._process_is_gone(lookalike_daemon.pid) is False
+
+
+def test_process_is_gone_does_not_treat_psutil_access_denied_as_gone(
+        lookalike_daemon, monkeypatch):
+    """``psutil.AccessDenied`` means the process exists under another owner,
+    not that it exited."""
+    import types
+
+    class _AccessDenied(Exception):
+        pass
+
+    class _NoSuchProcess(Exception):
+        pass
+
+    class _ZombieProcess(Exception):
+        pass
+
+    class _Proc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def status(self):
+            raise _AccessDenied("denied")
+
+    fake_psutil = types.SimpleNamespace(
+        STATUS_ZOMBIE="zombie",
+        AccessDenied=_AccessDenied,
+        NoSuchProcess=_NoSuchProcess,
+        ZombieProcess=_ZombieProcess,
+        Process=_Proc,
+    )
+    monkeypatch.setitem(sys.modules, "psutil", fake_psutil)
+    assert sync._is_zombie_process(lookalike_daemon.pid) is False
+    assert sync._process_is_gone(lookalike_daemon.pid) is False
+
+
+def test_is_zombie_process_parses_linux_proc_stat_with_parens_in_comm(
+        tmp_path, monkeypatch):
+    """Linux ``/proc/<pid>/stat`` parser handles spaces and ``)`` in comm."""
+    import builtins
+    from pathlib import Path as _RealPath
+
+    real_import = builtins.__import__
+
+    def no_psutil(name, *args, **kwargs):
+        if name == "psutil":
+            raise ImportError("psutil unavailable")
+        return real_import(name, *args, **kwargs)
+
+    proc_stat = tmp_path / "stat"
+    proc_stat.write_text("12345 (python (sync) worker) Z 1 1 1 0 -1\n")
+
+    class _FakePath(_RealPath):
+        def __new__(cls, *args, **kwargs):
+            if args and str(args[0]) == "/proc/12345/stat":
+                return _RealPath(proc_stat)
+            return _RealPath(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_psutil)
+    monkeypatch.setattr(sync.os, "name", "posix")
+    monkeypatch.setattr(sync.sys, "platform", "linux")
+    monkeypatch.setattr(sync, "Path", _FakePath)
+
+    assert sync._is_zombie_process(12345) is True
+    proc_stat.write_text("12345 (python (sync) worker) S 1 1 1 0 -1\n")
+    assert sync._is_zombie_process(12345) is False
