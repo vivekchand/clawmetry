@@ -8162,7 +8162,22 @@ def _auto_discover_gateway(token):
                 },
                 method="POST",
             )
-            with _urllib_req.urlopen(req, timeout=2) as resp:
+            # B310: the scheme and host here are literals, not
+            # configuration. `url` is the f-string `http://127.0.0.1:{port}`
+            # built at the top of this loop, and every member of
+            # `common_ports` passes through `int()` before it is appended --
+            # the env port, each config-file port, and the computed
+            # 18700+offset range -- so nothing a configurer writes can reach
+            # the scheme or the host, only the digits after the colon.
+            #
+            # The one configurable base this function has,
+            # OPENCLAW_GATEWAY_URL, is RETURNED before the loop is entered
+            # and is never opened here; its caller validates it. That early
+            # return is what makes this a declaration rather than a guard,
+            # so tests/test_b310_literal_base_prefix_sites.py pins both
+            # halves: no urlopen for a configured URL, and a loopback http
+            # URL for every hostile port value.
+            with _urllib_req.urlopen(req, timeout=2) as resp:  # nosec B310 - http://127.0.0.1 literal, int port
                 result = json.loads(resp.read())
                 if result.get("ok"):
                     return url
