@@ -409,3 +409,73 @@ def test_watcher_guard_empty_without_marker(monkeypatch, tmp_path):
     monkeypatch.setattr(ap, "_HOOKS_MARKER_PATH", tmp_path / "absent.json")
     monkeypatch.setattr(ap, "_hooks_marker_cache", (0.0, frozenset()))
     assert ap._hook_covered_runtimes() == frozenset()
+
+
+# ── CLAUDE_CONFIG_DIR & settings.json robustness ─────────────────────────
+
+def test_install_status_uninstall_honor_claude_config_dir(monkeypatch, tmp_path):
+    custom_dir = tmp_path / "claude-profile"
+    marker = tmp_path / "hooks_installed.json"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_dir))
+    monkeypatch.setattr(h, "_MARKER_PATH", str(marker))
+    monkeypatch.setattr(h, "_load_api_key", lambda: "")
+
+    probe = {ev: False for ev in h.LIFECYCLE_EVENTS}
+    res = h.install(probe=probe)
+    expected = str(custom_dir / "settings.json")
+    assert res["status"] == "installed"
+    assert res["path"] == expected
+    assert (custom_dir / "settings.json").is_file()
+    assert not (tmp_path / ".claude" / "settings.json").exists()
+
+    st = h.status()
+    assert st["settings_path"] == expected
+    assert "PreToolUse" in st["installed_events"]
+    assert "settings_error" not in st
+
+    un = h.uninstall()
+    assert un["status"] == "uninstalled"
+    assert un["path"] == expected
+    assert "PreToolUse" in un["removed"]
+    assert h.status()["installed_events"] == []
+
+
+def test_hooks_and_gate_expand_tilde_in_claude_config_dir(monkeypatch, tmp_path):
+    from clawmetry import claude_code_gate as gate
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~/work-claude")
+    expected = os.path.join(str(tmp_path), "work-claude", "settings.json")
+
+    assert h._resolve_settings_path() == expected
+    assert gate._settings_path() == expected
+
+
+def test_write_settings_handles_bare_relative_filename(monkeypatch, tmp_path):
+    marker = tmp_path / "hooks_installed.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(h, "_MARKER_PATH", str(marker))
+
+    res = h.install(settings_path="settings.json",
+                    probe={ev: False for ev in h.LIFECYCLE_EVENTS})
+    assert res["status"] == "installed"
+    assert (tmp_path / "settings.json").is_file()
+
+
+def test_status_ignores_malformed_non_list_hook_entries(monkeypatch, tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({
+        "hooks": {
+            "PreToolUse": "corrupt-string",
+            "Stop": ["not-a-dict", {"hooks": "also-not-a-list"}],
+            "Notification": [{
+                "hooks": [{"type": "command", "command": h._HOOK_CMD_NOTIFICATION}],
+            }],
+        }
+    }))
+    monkeypatch.setattr(h, "_load_api_key", lambda: "")
+
+    st = h.status(settings_path=str(settings))
+    assert "settings_error" not in st
+    assert st["installed_events"] == ["Notification"]

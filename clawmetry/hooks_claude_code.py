@@ -101,7 +101,19 @@ _CONFIG_PATH = os.path.expanduser("~/.clawmetry/config.json")
 _MARKER_PATH = os.path.expanduser("~/.clawmetry/hooks_installed.json")
 _POLICY_CACHE_PATH = os.path.expanduser("~/.clawmetry/hooks_policy_cache.json")
 _POLICY_CACHE_TTL_S = 60
-_SETTINGS_PATH = os.path.expanduser("~/.claude/settings.json")
+_DEFAULT_SETTINGS_PATH = os.path.expanduser("~/.claude/settings.json")
+_SETTINGS_PATH = _DEFAULT_SETTINGS_PATH
+
+
+def _resolve_settings_path(settings_path: "str | None" = None) -> str:
+    """Resolve Claude Code's settings.json, honoring ``CLAUDE_CONFIG_DIR``."""
+    if settings_path:
+        return os.path.expanduser(settings_path)
+    if _SETTINGS_PATH != _DEFAULT_SETTINGS_PATH:
+        return os.path.expanduser(_SETTINGS_PATH)
+    custom = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    base = os.path.expanduser(custom) if custom else os.path.expanduser("~/.claude")
+    return os.path.join(base, "settings.json")
 
 _HOOK_CMD_PRETOOL = "clawmetry hooks run pretooluse"
 _HOOK_CMD_NOTIFICATION = "clawmetry hooks run notification"
@@ -807,7 +819,7 @@ def _read_settings(path: str) -> dict:
 
 
 def _write_settings(path: str, settings: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(settings, f, indent=2)
@@ -841,8 +853,17 @@ def _drop_stale_our_hooks(entries: list) -> bool:
 
 
 def _has_our_hook(entries: list) -> bool:
-    for entry in entries or []:
-        for h in (entry.get("hooks") or []):
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        hooks = entry.get("hooks")
+        if not isinstance(hooks, list):
+            continue
+        for h in hooks:
+            if not isinstance(h, dict):
+                continue
             cmd = h.get("command") or ""
             if hook_ownership.hook_is_ours(h, _HOOK_CMD_MARKERS):
                 if _cmd_binary_exists(cmd):
@@ -885,7 +906,7 @@ def install(settings_path: "str | None" = None, matcher: str = "*",
     here is what tells the daemon's reactive watcher to stop double-gating
     claude_code sessions (approvals._hook_covered_runtimes).
     """
-    path = settings_path or _SETTINGS_PATH
+    path = _resolve_settings_path(settings_path)
     try:
         settings = _read_settings(path)
         hooks = settings.setdefault("hooks", {})
@@ -974,7 +995,7 @@ def install(settings_path: "str | None" = None, matcher: str = "*",
 
 
 def uninstall(settings_path: "str | None" = None) -> dict:
-    path = settings_path or _SETTINGS_PATH
+    path = _resolve_settings_path(settings_path)
     try:
         settings = _read_settings(path)
         hooks = settings.get("hooks") or {}
@@ -1009,7 +1030,7 @@ def uninstall(settings_path: "str | None" = None) -> dict:
 
 
 def status(settings_path: "str | None" = None) -> dict:
-    path = settings_path or _SETTINGS_PATH
+    path = _resolve_settings_path(settings_path)
     out = {"settings_path": path, "installed_events": [],
            "api_key_present": bool(_load_api_key()), "policies": 0}
     try:

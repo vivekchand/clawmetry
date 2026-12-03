@@ -213,8 +213,8 @@ def _timeout_from_policies(policies) -> int:
 # ── settings.json plumbing ─────────────────────────────────────────────────
 
 def _settings_path() -> str:
-    base = os.environ.get("CLAUDE_CONFIG_DIR", "").strip() \
-        or os.path.expanduser("~/.claude")
+    custom = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    base = os.path.expanduser(custom) if custom else os.path.expanduser("~/.claude")
     return os.path.join(base, "settings.json")
 
 
