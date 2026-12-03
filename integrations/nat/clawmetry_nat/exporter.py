@@ -28,6 +28,7 @@ import queue
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -53,6 +54,28 @@ def _env_int(name: str, default: int) -> int:
         return int(os.environ.get(name, str(default)))
     except (TypeError, ValueError):
         return default
+
+
+def _is_http_url(url: str) -> bool:
+    """Return True only for an ``http://`` / ``https://`` URL with a host.
+
+    This duplicates ``clawmetry.url_guard.is_http_url`` on purpose. That
+    module is the canonical copy and the one to change if the policy moves,
+    but this package declares ``dependencies = []`` ("No hard dependencies --
+    stdlib only" in its pyproject) and is installable without the clawmetry
+    package present, so importing it here would turn a stdlib-only
+    integration into one that fails at import on a NAT-only install. Six
+    lines of ``urlparse`` is the cheaper half of that trade.
+
+    Never raises: anything unparseable, empty or carrying another scheme is
+    False, and a missing host is rejected too since ``http:///x`` parses but
+    names no receiver.
+    """
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +126,19 @@ class ClawMetryNATExporter:
         self.url = (
             clawmetry_url or _env("CLAWMETRY_URL", "https://ingest.clawmetry.com")
         ).rstrip("/")
+        # The base is operator configuration (CLAWMETRY_URL, or the
+        # constructor/NAT-config override), so its SCHEME is configuration
+        # too, and `urllib.request.urlopen` also speaks file:// and ftp://.
+        # Dropping an unusable base rather than raising is deliberate: _send
+        # already routes to _write_jsonl whenever there is no URL, so a
+        # misconfigured scheme degrades to the documented offline mode with
+        # the events KEPT on disk, instead of taking down the workflow the
+        # exporter is only observing. See clawmetry/url_guard.py.
+        if self.url and not _is_http_url(self.url):
+            log.warning(
+                "CLAWMETRY_URL is not an http(s) URL; falling back to JSONL output"
+            )
+            self.url = ""
         self.api_key = api_key or _env("CLAWMETRY_API_KEY")
         self.batch_size = batch_size or _env_int("CLAWMETRY_NAT_BATCH_SIZE", 50)
         self.flush_sec = flush_interval_sec or float(
@@ -130,7 +166,16 @@ class ClawMetryNATExporter:
         )
         self._flush_thread.start()
 
-        mode = "HTTP → " + self.url if self.api_key else f"JSONL → {self.jsonl_dir}"
+        # Routed on the same condition `_send` uses, not on the key alone: an
+        # emptied `url` (unset, or refused by the scheme screen above) means
+        # events go to JSONL, and a startup line that announced "HTTP" for
+        # that case would be the one place an operator looks to confirm where
+        # their telemetry went.
+        mode = (
+            "HTTP → " + self.url
+            if (self.api_key and self.url)
+            else f"JSONL → {self.jsonl_dir}"
+        )
         log.info(
             f"ClawMetryNATExporter started (session={self.session_id}, mode={mode})"
         )
@@ -250,7 +295,7 @@ class ClawMetryNATExporter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:  # nosec B310 - _is_http_url
                 log.debug(f"Flushed {len(events)} events → HTTP {resp.status}")
         except urllib.error.HTTPError as exc:
             body = exc.read()[:200].decode("utf-8", errors="replace")
