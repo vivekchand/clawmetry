@@ -1818,6 +1818,24 @@ jobs:
         run: >-
           python3 -m pytest tests/test_proxy_eval_nat_base_scheme_guard.py
           -v --tb=short
+      # The last two B310 sites outside local_store.py's B608 block, and the
+      # two origins neither of the legs above covers.
+      # pr_provenance.upsert_pr_comment takes its base from the CI
+      # environment's GITHUB_API_URL (a GHES runner points it at the
+      # enterprise API), and screening `base` once covers all four of its
+      # _call sites because each builds f"{base}/...". secure._http_get is a
+      # THIRD origin: two of its three callers pass a browser_download_url
+      # read out of the numbat release JSON, so the scheme is a field of a
+      # third-party API response rather than anything an operator wrote --
+      # and the checksums.txt fetch sits UPSTREAM of install_numbat's
+      # SHA-256 comparison, so that check does not cover it. Registered
+      # beside the other legs for the same reason: CI runs explicit file
+      # lists, and a guard listed in no workflow runs in no job at all.
+      - name: Configured-URL scheme guard (PR-provenance and numbat bases)
+        run: >-
+          python3 -m pytest
+          tests/test_pr_provenance_secure_base_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e
