@@ -1768,6 +1768,23 @@ jobs:
         run: >-
           python3 -m pytest tests/test_b310_scheme_pinned_call_sites.py
           -v --tb=short
+      # Three more configured bases, each reached from a different surface:
+      # telemetry._post (the install and desktop pings, whose url is
+      # CLAWMETRY_TELEMETRY_URL / CLAWMETRY_DESKTOP_PING_URL verbatim or else
+      # endpoints.app_url()), security_posture.openclaw_posture's strategy-3
+      # gateway read (gw_url from _load_gw_config()), and
+      # trace_capture.publish (the app_url argument or endpoints.app_url()).
+      # Only the last of the three could return a local file's bytes to its
+      # caller as a RESULT -- it checks no status before json.loads -- and the
+      # test file records that asymmetry rather than claiming all three are
+      # the same bug. Registered beside the other legs for the same reason:
+      # CI runs explicit file lists, and a guard listed in no workflow runs in
+      # no job at all.
+      - name: Configured-URL scheme guard (telemetry, posture, trace bases)
+        run: >-
+          python3 -m pytest
+          tests/test_telemetry_posture_trace_base_scheme_guard.py
+          -v --tb=short
       - name: Replay the corpus through the audit (exit-code contract)
         run: |
           set +e

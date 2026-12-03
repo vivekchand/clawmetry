@@ -300,14 +300,50 @@ def openclaw_posture() -> dict:
             if gw_url and gw_token:
                 import urllib.request
 
+                from clawmetry import url_guard as _url_guard
+
+                url = f"{gw_url}/api/config"
+                # `gw_url` is the gateway base `_load_gw_config()` resolved
+                # -- the live openclaw.json, the running gateway's /proc env,
+                # a --gateway CLI flag, or the cached
+                # ~/.clawmetry-gateway.json -- so its SCHEME is configuration,
+                # not a literal, and urlopen also opens file:// and ftp://.
+                #
+                # What the guard removes here is the OPEN, not a wrong report,
+                # and that is the same shape as the tray probe in #6824 rather
+                # than the stronger case in clawmetry/trace_capture.py. The
+                # `resp.status == 200` below is already enough to stop a local
+                # file being ADOPTED as `config_data`: a file:// response is
+                # an `addinfourl` whose `.status` is None, so the comparison
+                # is False and the strategy records nothing. Measured, not
+                # assumed -- and a test pins it, because it is the kind of
+                # incidental screen a later edit removes without noticing.
+                # What is left is that an unscreened base made this scan read
+                # a configured file:/// path, or do a DNS lookup plus an FTP
+                # login against a configured host, every time the posture tab
+                # was opened. Screened before the request is built. See
+                # clawmetry/url_guard.py.
+                if not _url_guard.is_http_url(url):
+                    # Logged, then raised into the `except Exception: pass`
+                    # that already wraps this whole strategy, so a refusal
+                    # takes the same "strategy 3 found nothing" path as an
+                    # unreachable gateway. The log line is the difference
+                    # between that and a silent disappearance.
+                    logger.debug(
+                        "posture: gateway read skipped, url scheme must be "
+                        "http/https"
+                    )
+                    raise ValueError("gateway url scheme must be http/https")
                 req = urllib.request.Request(
-                    f"{gw_url}/api/config",
+                    url,
                     headers={
                         "Authorization": f"Bearer {gw_token}",
                         "Accept": "application/json",
                     },
                 )
-                with urllib.request.urlopen(req, timeout=8) as resp:
+                with urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
+                    req, timeout=8
+                ) as resp:
                     if resp.status == 200:
                         config_data = json.loads(resp.read().decode())
                         config_path = f"gateway:{gw_url}"
