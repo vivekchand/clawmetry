@@ -160,8 +160,32 @@ def drain_hooks_for_uninstall() -> tuple[bool, str]:
 
 
 def _http_get(url: str) -> bytes:
+    from clawmetry import url_guard as _url_guard
+
+    # A third origin, different from both the literal and the
+    # operator-config cases elsewhere in this tree: only the first caller
+    # passes a literal (`_API_LATEST`). The other two pass a URL read out of
+    # the numbat release JSON (`browser_download_url`), so the scheme is a
+    # field of a third-party API response rather than anything this repo or
+    # its operator wrote. `urlopen` also speaks file:// and ftp://, so an
+    # unscreened value turns a release download into a local-file read or an
+    # FTP login.
+    #
+    # The checksums.txt fetch is the one to look at twice. Its bytes ARE the
+    # expected hash that every other download is verified against, so it
+    # sits UPSTREAM of the SHA-256 check in install_numbat and is not
+    # covered by it -- unlike the asset fetch, where a swapped body is
+    # caught by that comparison.
+    #
+    # Raised as RuntimeError, the idiom install_numbat already uses for an
+    # unusable release, so cmd_enable's existing `except Exception` reports
+    # it as an install failure and leaves the machine untouched. The message
+    # names no path, so a misconfigured file:// URL is not echoed back.
+    # See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(url):
+        raise RuntimeError("numbat release URL is not an http(s) URL")
     req = urllib.request.Request(url, headers=_UA)
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=60) as resp:  # nosec B310 - url_guard.is_http_url
         return resp.read()
 
 
