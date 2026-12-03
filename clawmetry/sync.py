@@ -258,6 +258,9 @@ def _lock_holder_verdict(rec, pid_path: Path = None) -> tuple:
     if not _pid_alive(int(pid)):
         return "stale", "pid_not_alive"
 
+    if _is_zombie_process(int(pid)):
+        return "stale", "pid_zombie"
+
     recorded_start = rec.get("start")
     if recorded_start:
         from clawmetry.process_control import verify_pid as _verify_pid
@@ -338,6 +341,53 @@ def _lock_holder_verdict(rec, pid_path: Path = None) -> tuple:
     return "held", "daemon_running"
 
 
+def _is_zombie_process(pid: int) -> bool:
+    """True when ``pid`` is a POSIX zombie (exited, awaiting parent reap).
+
+    On POSIX (both Linux and Darwin), the signal-0 probe succeeds for a
+    zombie, so ``is_alive()`` returns True even though the process can no
+    longer execute or hold a daemon lock (field-failure #6595). Conservative:
+    returns False when process state cannot be read (e.g. ``AccessDenied`` or
+    ``ps`` failure under resource pressure) so a live daemon is never falsely
+    declared dead.
+    """
+    if os.name == "nt":
+        return False
+    try:
+        import psutil  # type: ignore
+
+        try:
+            return psutil.Process(int(pid)).status() == psutil.STATUS_ZOMBIE
+        except psutil.ZombieProcess:
+            return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return False
+        except Exception:  # noqa: BLE001
+            pass
+    except ImportError:
+        pass
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{int(pid)}/stat").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                return raw[rparen + 1 :].lstrip().startswith("Z")
+        except OSError:
+            pass
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "state=", "-p", str(int(pid))],
+            capture_output=True, text=True, timeout=5,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip().startswith("Z")
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def _process_is_gone(pid: int) -> bool:
     """True when ``pid`` can no longer run code.
 
@@ -356,24 +406,9 @@ def _process_is_gone(pid: int) -> bool:
         pass
     if not _pid_alive(int(pid)):
         return True
-    try:
-        import psutil  # type: ignore
-
-        return psutil.Process(int(pid)).status() == psutil.STATUS_ZOMBIE
-    except ImportError:
-        pass
-    except Exception:  # noqa: BLE001 - no such process / access
+    if _is_zombie_process(int(pid)):
         return True
-    if os.name == "nt":
-        return False
-    try:
-        out = subprocess.run(
-            ["ps", "-o", "state=", "-p", str(int(pid))],
-            capture_output=True, text=True, timeout=5,
-        ).stdout.strip()
-        return out.startswith("Z") or not out
-    except Exception:  # noqa: BLE001
-        return False
+    return not _pid_alive(int(pid))
 
 
 def _stop_wedged_holder(pid: int) -> bool:
