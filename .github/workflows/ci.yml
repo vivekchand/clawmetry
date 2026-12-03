@@ -1768,6 +1768,23 @@ jobs:
         run: >-
           python3 -m pytest tests/test_b310_scheme_pinned_call_sites.py
           -v --tb=short
+      # The last two of that same class, and a different shape again: at
+      # these the base is a LITERAL PREFIX in the source rather than a
+      # screened runtime value. `dashboard._auto_discover_gateway` builds
+      # `http://127.0.0.1:{port}` and passes every candidate port through
+      # `int()`, so only the digits vary; `.claude/sf_client.call` builds
+      # `BASE + path` from a literal https base that carries a path
+      # component, which closes the authority against a caller's `path`.
+      # Both declarations rest on properties a later edit can remove without
+      # touching the nosec comment -- a raw value appended to `common_ports`,
+      # a BASE trimmed back to its bare host -- so the properties are
+      # asserted rather than reviewed once. Registered beside the other legs
+      # for the same reason: CI runs explicit file lists, and a guard listed
+      # in no workflow runs in no job.
+      - name: Literal base prefix (declared B310 sites)
+        run: >-
+          python3 -m pytest tests/test_b310_literal_base_prefix_sites.py
+          -v --tb=short
       # Three more configured bases, each reached from a different surface:
       # telemetry._post (the install and desktop pings, whose url is
       # CLAWMETRY_TELEMETRY_URL / CLAWMETRY_DESKTOP_PING_URL verbatim or else
