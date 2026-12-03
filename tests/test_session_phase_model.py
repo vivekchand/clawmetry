@@ -690,3 +690,52 @@ def test_an_adapter_supplied_launch_directory_wins_over_the_current_one(store):
     row = st.query_session_phases(session_ids=["codex:a"])[0]
     assert row["initialCwd"] == "/where/it/started"
     assert row["cwd"] == "/where/it/is/now"
+
+
+def test_env_windows_reject_nonfinite_floats(monkeypatch):
+    for bad in ("inf", "+inf", "nan"):
+        monkeypatch.setenv("CLAWMETRY_PHASE_WORKING_SECS", bad)
+        assert ph.working_window_secs() == ph.DEFAULT_WORKING_SECS
+        monkeypatch.setenv("CLAWMETRY_PHASE_STALE_SECS", bad)
+        assert ph.stale_window_secs() == ph.DEFAULT_STALE_SECS
+
+
+def test_whitespace_phase_falls_through_like_status_and_end_reason():
+    verdict = ph.resolve(now=1000.0, phase="   ", last_activity_at=990.0)
+    assert verdict.phase == ph.PHASE_WORKING
+    assert verdict.basis == "recency"
+
+
+def test_bool_and_nonpositive_pids_are_not_passed_to_pid_alive():
+    probed = []
+
+    def _probe(pid):
+        probed.append(pid)
+        return False
+
+    for invalid_pid in (True, False, 0, -1, "-5"):
+        verdict = ph.resolve(
+            now=1000.0,
+            pid=invalid_pid,
+            pid_alive=_probe,
+            last_activity_at=995.0,
+        )
+        assert verdict.phase == ph.PHASE_WORKING
+        assert verdict.basis == "recency"
+    assert probed == []
+
+
+def test_nonfinite_or_malformed_timestamps_never_report_working():
+    # NaN / Inf timestamps must fail toward no-signal, never PHASE_WORKING.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        verdict = ph.resolve(now=1000.0, last_activity_at=bad)
+        assert verdict.phase is None
+        assert verdict.basis == "no-signal"
+
+    assert ph.resolve(now=float("nan"), last_activity_at=995.0).phase is None
+    assert ph.resolve(now=float("inf"), last_activity_at=995.0).phase is None
+
+    # A malformed last_activity_at falls back to a valid started_at.
+    verdict = ph.resolve(now=1000.0, last_activity_at="bad", started_at=990.0)
+    assert verdict.phase == ph.PHASE_WORKING
+    assert verdict.basis == "recency"
