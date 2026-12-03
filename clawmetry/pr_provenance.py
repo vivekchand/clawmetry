@@ -1011,7 +1011,27 @@ def upsert_pr_comment(*, repository: str, pr_number: int, token: str, body: str,
     import urllib.error
     import urllib.request
 
+    from clawmetry import url_guard as _url_guard
+
     base = api_url.rstrip("/")
+    # `api_url` is the CI environment's GITHUB_API_URL (a GitHub Enterprise
+    # Server install points it at its own API), so its scheme is
+    # configuration rather than a literal -- and `urlopen` also speaks
+    # file:// and ftp://, serving a file:// URL even when the Request carries
+    # a data= body. Screening `base` once covers all four `_call` sites,
+    # because each builds its URL as f"{base}/..." and appending a path
+    # cannot change the scheme; a fifth added later inherits the check.
+    #
+    # Scope, stated so a reader does not over-read it: this screens the
+    # scheme CLASS. http:// stays allowed, deliberately -- url_guard's own
+    # policy is the scheme half only, and a self-hosted GHES reached over
+    # http is a real setup we do not break by default. It is NOT a guarantee
+    # that the Bearer token below travels over TLS.
+    #
+    # Reported in the {"ok": False, "error"} shape, because this function
+    # documents that it never raises. See clawmetry/url_guard.py.
+    if not _url_guard.is_http_url(base):
+        return {"ok": False, "error": "configured GitHub API base is not an http(s) URL"}
     headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
                "User-Agent": "clawmetry-pr-provenance", "X-GitHub-Api-Version": "2022-11-28"}
 
@@ -1019,7 +1039,7 @@ def upsert_pr_comment(*, repository: str, pr_number: int, token: str, body: str,
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers=dict(
             headers, **({"Content-Type": "application/json"} if data else {})))
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - url_guard.is_http_url
             raw = resp.read().decode("utf-8", "replace")
             return json.loads(raw) if raw else None
 
