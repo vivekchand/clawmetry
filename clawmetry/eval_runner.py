@@ -942,7 +942,13 @@ def _judge_http_post_json(url: str, payload: dict, headers: dict, timeout: float
         url, data=body, method="POST",
         headers={**(headers or {}), "Content-Type": "application/json"},
     )
-    with _ur.urlopen(req, timeout=timeout) as resp:
+    # Declared on the line below, not here: a bare `nosec` opening a comment
+    # line is a real directive that waives EVERY test on it, which is what
+    # scripts/check_blanket_nosec.py exists to reject. Every caller's URL
+    # is either a literal "https://" built in _judge_request, or the
+    # custom-provider base that _judge_request screens through
+    # url_guard.is_http_url before composing this URL.
+    with _ur.urlopen(req, timeout=timeout) as resp:  # nosec B310 - url_guard.is_http_url
         return _json.loads(resp.read() or b"{}")
 
 
@@ -1030,9 +1036,23 @@ def _judge_request(
             raise RuntimeError("no OpenRouter judge key configured (set OPENROUTER_API_KEY or add a key in the dashboard)")
         limit_field = "max_tokens"
     elif provider == "custom":
+        from clawmetry import url_guard as _url_guard
+
         base = (base_url or judge_base_url()).rstrip("/")
         if not base:
             raise RuntimeError("no base URL configured for the custom judge provider")
+        # The only judge base that is CONFIGURATION rather than a literal:
+        # CLAWMETRY_JUDGE_BASE_URL, else the base_url saved through the
+        # dashboard. The other three providers above build their URL from a
+        # literal "https://", so this is the one site in this function whose
+        # scheme is untrusted input. It matters more here than at a
+        # fire-and-forget ping: _judge_http_post_json RETURNS the parsed
+        # response, and that response is the judge's verdict on a session.
+        # `urlopen` serves a file:// URL even when the Request carries a
+        # data= body, so an unscreened base does not make the judge fail --
+        # it makes a local file the score. See clawmetry/url_guard.py.
+        if not _url_guard.is_http_url(base):
+            raise RuntimeError("custom judge base URL must be http(s)")
         url = f"{base}/chat/completions"
         limit_field = "max_tokens"
     else:

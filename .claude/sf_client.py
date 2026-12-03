@@ -51,7 +51,20 @@ def call(method, path, body=None, params=None):
     req.add_header("Content-Type", "application/json")
     try:
         ctx = ssl.create_default_context(cafile=certifi.where() if certifi else None)
-        with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
+        # B310: `url` is `BASE + path`, and BASE is the module literal
+        # "https://api.factory.8090.dev/v2/external-api". Because that
+        # literal already carries a PATH component, the authority is closed
+        # before any caller string is appended: a `path` of "@evil.test/x" or
+        # "//evil.test/x" lands in the path, not the host, and no `path` can
+        # reach the scheme at all. So the scheme urlopen sees is https and
+        # the host is this one API, whatever the caller passes.
+        #
+        # That matters here specifically because the request carries the
+        # Software Factory API key in an X-API-Key header, so a scheme or
+        # host that moved would move the key with it.
+        # tests/test_b310_literal_base_prefix_sites.py pins the BASE shape
+        # the claim rests on, not just the constant's value.
+        with urllib.request.urlopen(req, timeout=60, context=ctx) as r:  # nosec B310 - https literal BASE with a path component
             return json.loads(r.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         return {"_http_error": e.code, "_body": e.read().decode()[:2000]}
