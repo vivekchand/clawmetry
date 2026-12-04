@@ -2942,7 +2942,7 @@ def _assistant_timestamptz_cast_query(
         )
         projection.append(f"{expression} AS {quoted}")
     return (
-        "SELECT " + ", ".join(projection)
+        "SELECT " + ", ".join(projection)  # nosec B608 - the interpolations are {projection}, built only from DuckDB's own DESCRIBE schema for this result (each column name re-quoted with its embedded double quotes doubled), and {bounded_sql}, the statement the caller already validated and this only wraps; no caller text enters that was not already proved to parse as one SELECT
         + " FROM (" + bounded_sql + ") AS _assistant_result"
     )
 
@@ -21682,7 +21682,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                     }
 
                 bounded_sql = (
-                    "SELECT * FROM ("
+                    "SELECT * FROM ("  # nosec B608 - the interpolations are {execution_sql} and {row_limit + 1}; execution_sql is the caller SQL only after _assistant_validate_sql_ast proved it parses as exactly one SELECT_NODE or SET_OPERATION_NODE, prefixed by the literal CTE text _assistant_runtime_ctes returns, and row_limit is an int clamped to 1.._ASSISTANT_MAX_QUERY_ROWS
                     + execution_sql
                     + f") AS _assistant_result LIMIT {row_limit + 1}"
                 )
