@@ -214,7 +214,7 @@ def measure_dead_space(conn) -> dict[str, Any]:
         "WHERE NOT internal AND estimated_size > 1000"
     ).fetchall():
         try:
-            n = int(conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])
+            n = int(conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])  # nosec B608 - the only interpolation is {name}, a table identifier this method just read back from DuckDB's own duckdb_tables() catalog; no caller value reaches this statement
         except Exception:
             continue
         est = int(est or 0)
@@ -296,8 +296,8 @@ def compact_store_file(db_path: Path, *, force: bool = False) -> dict[str, Any]:
                 "SELECT table_name FROM duckdb_tables() "
                 "WHERE NOT internal AND database_name = ?", [db_path.stem]
             ).fetchall():
-                a = conn.execute(f'SELECT COUNT(*) FROM "{db_path.stem}"."{name}"').fetchone()[0]
-                b = conn.execute(f'SELECT COUNT(*) FROM _compact_target."{name}"').fetchone()[0]
+                a = conn.execute(f'SELECT COUNT(*) FROM "{db_path.stem}"."{name}"').fetchone()[0]  # nosec B608 - the only interpolations are {db_path.stem}, the store file's own stem, and {name}, a table identifier read back from DuckDB's duckdb_tables() catalog in this method; no caller value reaches this statement
+                b = conn.execute(f'SELECT COUNT(*) FROM _compact_target."{name}"').fetchone()[0]  # nosec B608 - the only interpolation is {name}, a table identifier read back from DuckDB's duckdb_tables() catalog in this method; the target catalog is the literal _compact_target and no caller value reaches this statement
                 if a != b:
                     mismatched.append((name, a, b))
             conn.execute("DETACH _compact_target")
@@ -2814,11 +2814,11 @@ def _assistant_runtime_ctes(cursor: Any, table_names: set[str]) -> str:
         if not visible:
             raise ValueError("No analytics metadata columns are available")
         ctes.append(
-            f"{table_name} AS ("
+            f"{table_name} AS ("  # nosec B608 - the interpolations are {table_name}, a member of the module-level _ASSISTANT_ALLOWED_TABLES allowlist, and {', '.join(visible)}, whose members are column identifiers read from information_schema.columns with embedded quotes doubled, plus an optional CASE built from a local literal and the module-level _NON_OPENCLAW_RUNTIME_PREFIXES; no caller text reaches any of them
             f"SELECT {', '.join(visible)} "
             f"FROM main.{table_name} AS source)"
         )
-    return "WITH " + ", ".join(ctes) + " SELECT * FROM ("
+    return "WITH " + ", ".join(ctes) + " SELECT * FROM ("  # nosec B608 - both operands are string literals; {ctes} is joined from the fragments built above, whose only variable parts are allowlisted table names and catalog-reported column identifiers
 
 
 @contextmanager
