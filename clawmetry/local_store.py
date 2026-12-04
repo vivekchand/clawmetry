@@ -18037,8 +18037,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                   FROM sessions
                  WHERE eval_score IS NOT NULL
                    AND eval_scored_at IS NOT NULL
-                   AND eval_scored_at >= ?""" + _rt_sql + """
-                """,
+                   AND eval_scored_at >= ?"""
+                + _rt_sql,  # nosec B608 - the only interpolation is {_rt_sql}, which is either "" or " AND " plus a clause from `_runtime_session_id_clause`, whose three shapes are string literals ("split_part(session_id, ':', 1) NOT IN (?, ...)", "session_id LIKE ?", "1 = 0"); the cutoff and every runtime value bind as ? placeholders
                 [cutoff_ms, *_rt_params],
             )
             for r in rows:
@@ -18068,9 +18068,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                  WHERE outcome IS NOT NULL
                    AND outcome <> 'ongoing'
                    AND outcome_classified_at IS NOT NULL
-                   AND outcome_classified_at >= ?""" + _rt_sql + """
-                 GROUP BY outcome
-                """,
+                   AND outcome_classified_at >= ?"""
+                + _rt_sql + " GROUP BY outcome",  # nosec B608 - the only interpolation is {_rt_sql}, which is either "" or " AND " plus a clause from `_runtime_session_id_clause`, whose three shapes are string literals ("split_part(session_id, ':', 1) NOT IN (?, ...)", "session_id LIKE ?", "1 = 0"); the cutoff and every runtime value bind as ? placeholders
                 [cutoff_ms, *_rt_params],
             )
             for r in rows:
@@ -18099,8 +18098,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                  WHERE outcome IS NOT NULL
                    AND outcome <> 'ongoing'
                    AND outcome_classified_at IS NOT NULL
-                   AND outcome_classified_at >= ?""" + _rt_sql + """
-                """,
+                   AND outcome_classified_at >= ?"""
+                + _rt_sql,  # nosec B608 - the only interpolation is {_rt_sql}, which is either "" or " AND " plus a clause from `_runtime_session_id_clause`, whose three shapes are string literals ("split_part(session_id, ':', 1) NOT IN (?, ...)", "session_id LIKE ?", "1 = 0"); the cutoff and every runtime value bind as ? placeholders
                 [cutoff_ms, *_rt_params],
             )
             if rows and rows[0] and rows[0][0] is not None:
