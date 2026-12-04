@@ -3342,7 +3342,7 @@ def _migrate_rollup_session_runtime(conn) -> None:
            SET runtime = split_part(session_id, ':', 1)
          WHERE split_part(session_id, ':', 1) IN ({prefixes})
            AND runtime IS DISTINCT FROM split_part(session_id, ':', 1)
-        """
+        """  # nosec B608 - the only interpolation is {prefixes}, a comma-joined list of single-quoted literals this function builds from the module-level _NON_OPENCLAW_RUNTIME_PREFIXES; the migration takes only a connection, so no caller value reaches this statement
     )
 
 
@@ -3514,7 +3514,7 @@ def _run_dedup_migration_v7(conn) -> int:
             )
             WHERE rowid != keep_rowid
         )
-    """
+    """  # nosec B608 - the only interpolation is {_DEDUP_KEY_SQL}, a module-level SQL literal built from fixed regexes over the id column; the migration takes only a connection, so no caller value reaches this statement
     cur = conn.execute(delete_sql)
     # DuckDB's executemany doesn't surface affected-row count cleanly; do a
     # follow-up COUNT to compute a delta. The DELETE is the slow part; this
@@ -4880,7 +4880,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                              WHERE agent_type = 'openclaw'
                                AND split_part(session_id, ':', 1)
                                    IN ({_prefix_list})
-                            """
+                            """  # nosec B608 - the only interpolation is {_prefix_list}, a comma-joined list of single-quoted literals this branch builds from the module-level _NON_OPENCLAW_RUNTIME_PREFIXES; the v11 to v12 migration takes no caller value, so none reaches this statement
                         )
                         _n = self._conn.execute(
                             "SELECT COUNT(*) FROM sessions WHERE agent_type <>"
