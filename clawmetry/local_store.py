@@ -6051,7 +6051,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 with _txn(self._conn):
                     self._conn.execute(
                         f"UPDATE sessions SET {', '.join(sets)} "
-                        "WHERE agent_type = ? AND session_id = ?",
+                        "WHERE agent_type = ? AND session_id = ?",  # nosec B608 - the only interpolation is {', '.join(sets)}, whose members are the literals "cwd = ?" and "git_branch = ?" appended in this method; both values bind as ? placeholders
                         params,
                     )
             return True
@@ -7992,7 +7992,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                     raise ValueError("An exact policy ladder requires node_id and runtime")
                 where, params = "WHERE node_id = ? AND runtime = ? ", [node, rt]
             rows = self._fetch(
-                "SELECT session_id, policy_id, MAX(step_index) AS last_step, "
+                "SELECT session_id, policy_id, MAX(step_index) AS last_step, "  # nosec B608 - the only interpolation is {where}, which is either "" or the literal "WHERE node_id = ? AND runtime = ? "; both values bind as ? placeholders
                 "MAX(created_at) AS last_fired_at FROM policy_actions " + where +
                 "GROUP BY session_id, policy_id "
                 "ORDER BY last_fired_at DESC LIMIT ?", params + [lim])
@@ -8213,7 +8213,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             rows = self._fetch(
                 "SELECT session_id, agent_type, runs, agreement_pct, "
                 "outcomes_json, updated_at FROM session_replay_stats "
-                + where + "ORDER BY updated_at DESC LIMIT ?", params)
+                + where + "ORDER BY updated_at DESC LIMIT ?", params)  # nosec B608 - the only interpolation is {where}, which is either "" or a literal WHERE whose IN list is comma-joined "?" placeholders sized by len(ids); every id binds as a parameter
         except Exception:
             return []
         out = []
@@ -8629,7 +8629,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                    resolved_at, resolver, decision_reason
             FROM approvals WHERE {' AND '.join(clauses)}
             ORDER BY COALESCE(resolved_at, created_at) DESC LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is {clauses}, joined from string literals in this method ("status = 'denied'" and a literal session-id disjunction); every value binds as a ? placeholder
         params.append(lim)
         cols = ["id", "session_id", "action", "status", "created_at",
                 "resolved_at", "resolver", "decision_reason"]
@@ -8687,7 +8687,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             params.extend([rt, rt + ":%"])
         sql = (f"SELECT session_id, agent_type, cwd, last_active_at FROM sessions "
                f"WHERE {' AND '.join(clauses)} ORDER BY last_active_at DESC NULLS LAST "
-               f"LIMIT 400")
+               f"LIMIT 400")  # nosec B608 - the only interpolation is {clauses}, joined from string literals in this method; the optional runtime term is the literal "(agent_type = ? OR session_id LIKE ?)" and its values bind as ? placeholders
         try:
             rows = self._fetch(sql, params)
         except Exception:
@@ -8822,7 +8822,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                        AVG(write_files), stddev_pop(write_files), MAX(write_files)
                 FROM guard_session_stats
                 WHERE cohort = ? AND updated_at >= ?{excl}
-            """, params)
+            """, params)  # nosec B608 - the only interpolation is {excl}, which is either "" or the literal " AND session_id <> ?"; the cohort, the cutoff and the excluded session all bind as ? placeholders
         except Exception:
             return {}
         row = row[0] if row else None
@@ -9452,7 +9452,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         try:
             srows = self._fetch(
                 "SELECT session_id, cost_usd, cwd, git_branch, metadata "
-                "FROM sessions WHERE " + " AND ".join(clauses), params)
+                "FROM sessions WHERE " + " AND ".join(clauses), params)  # nosec B608 - the only interpolation is {clauses}, joined from string literals in this method ("1 = 1", `day_expr_sql` over the literal column name, and `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         except Exception:
             srows = []
 
@@ -14788,7 +14788,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
 
         pre_chain_count = self._fetch(
             "SELECT COUNT(*) FROM events WHERE chain_hash IS NULL"
-            + (" AND node_id = ?" if node_id else ""),
+            + (" AND node_id = ?" if node_id else ""),  # nosec B608 - both operands are string literals; the optional node filter is the literal " AND node_id = ?" and the node id binds as a ? placeholder
             [node_id] if node_id else [],
         )
         pre_chain = pre_chain_count[0][0] if pre_chain_count else 0
@@ -20211,7 +20211,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             WHERE {" AND ".join(clauses)}
             ORDER BY ts ASC, id ASC
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is {clauses}, joined from string literals in this method (`_sql_in_clause` renders a module-level event-type constant tuple; the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         params.append(int(max(1, limit_events)))
         rows = self._fetch(sql, params)
 
@@ -20584,7 +20584,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             FROM events
             WHERE {" AND ".join(clauses)}
             GROUP BY 1, 2
-        """
+        """  # nosec B608 - the interpolations are the module constants _DAY_EXPR and _HOUR_EXPR plus {clauses}, joined from string literals in this method (the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         grid: dict[str, list[int]] = {}
         for i in range(n_days - 1, -1, -1):
             grid[(now - timedelta(days=i)).strftime("%Y-%m-%d")] = [0] * 24
