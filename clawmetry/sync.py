@@ -8696,7 +8696,9 @@ def _bm_env_has_keyname(names, *extra_files) -> bool:
                     s = line.strip()
                     if s.startswith("#") or "=" not in s:
                         continue
-                    key = s.split("=", 1)[0].strip().lstrip("export").strip()
+                    key = s.split("=", 1)[0].strip()
+                    if key.startswith("export") and len(key) > 6 and key[6].isspace():
+                        key = key[6:].strip()
                     if key in names:
                         return True
         except Exception:
@@ -8728,7 +8730,9 @@ def _detect_billing_claude_code(home: Path) -> dict:
     """claude_code per spec §2.1. Precedence: cloud-routing env > API-key env >
     apiKeyHelper/env-key in settings.json > customApiKeyResponses.approved >
     oauthAccount subscription marker > token-blob existence > unknown."""
-    cfg_dir = Path(_bm_env("CLAUDE_CONFIG_DIR")) if _bm_env("CLAUDE_CONFIG_DIR") else home
+    custom_cfg = _bm_env("CLAUDE_CONFIG_DIR")
+    claude_dir = Path(os.path.expanduser(custom_cfg)) if custom_cfg else (home / ".claude")
+    claude_json = (claude_dir / ".claude.json") if custom_cfg else (home / ".claude.json")
     # STEP 1 — cloud-provider routing env outranks everything.
     for v in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
         if _bm_env(v):
@@ -8738,8 +8742,8 @@ def _detect_billing_claude_code(home: Path) -> dict:
         return _bm("metered", label="API key (env)")
     # STEP 3 — apiKeyHelper / env.ANTHROPIC_* in settings.json (READ KEY ONLY).
     for sp in (
-        cfg_dir / ".claude" / "settings.json",
-        cfg_dir / ".claude" / "settings.local.json",
+        claude_dir / "settings.json",
+        claude_dir / "settings.local.json",
     ):
         s = _bm_read_json(sp)
         if isinstance(s, dict):
@@ -8748,8 +8752,8 @@ def _detect_billing_claude_code(home: Path) -> dict:
             env_blk = s.get("env") if isinstance(s.get("env"), dict) else {}
             if env_blk.get("ANTHROPIC_API_KEY") or env_blk.get("ANTHROPIC_AUTH_TOKEN"):
                 return _bm("metered", label="API key (settings)")
-    # STEP 4 — ~/.claude.json (non-secret read).
-    data = _bm_read_json(cfg_dir / ".claude.json")
+    # STEP 4 — ~/.claude.json (or $CLAUDE_CONFIG_DIR/.claude.json) (non-secret read).
+    data = _bm_read_json(claude_json)
     if isinstance(data, dict):
         approved = data.get("customApiKeyResponses", {})
         if isinstance(approved, dict):
@@ -8777,7 +8781,7 @@ def _detect_billing_claude_code(home: Path) -> dict:
             # oauthAccount present but looks like a console/api-usage org.
             return _bm("metered", label="Console org")
     # STEP 5 — token-blob existence (low confidence; only if no override above).
-    if _bm_keychain_item_exists("Claude Code-credentials") or (cfg_dir / ".claude" / ".credentials.json").exists():
+    if _bm_keychain_item_exists("Claude Code-credentials") or (claude_dir / ".credentials.json").exists():
         return _bm("subscription", tier_key="default_subscription")
     return _bm("unknown")
 
