@@ -29,6 +29,7 @@ discipline as Guard's ``threshold_source`` and ``spend_basis``.
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -107,9 +108,19 @@ def _env_secs(name: str, default: float) -> float:
         if not raw:
             return default
         val = float(raw)
-        return val if val > 0 else default
+        return val if math.isfinite(val) and val > 0 else default
     except (TypeError, ValueError):
         return default
+
+
+def _finite_positive(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) and num > 0 else None
 
 
 def working_window_secs() -> float:
@@ -250,7 +261,8 @@ def resolve(
     session observed once, at its start, has exactly one thing known about it.
     """
     explicit = normalize_phase(phase)
-    if phase and explicit is None:
+    raw_phase = str(phase).strip() if phase is not None else ""
+    if raw_phase and explicit is None:
         # Sent something, but not something we know. Refuse it loudly-in-data.
         return PhaseVerdict(None, normalize_status(status),
                             str(end_reason or ""), "unmapped-phase")
@@ -269,22 +281,22 @@ def resolve(
     if reason:
         return PhaseVerdict(PHASE_ENDED, None, reason, "asserted-end")
 
-    if pid and callable(pid_alive):
+    if pid is not None and not isinstance(pid, bool) and callable(pid_alive):
         try:
-            if not pid_alive(int(pid)):
-                return PhaseVerdict(PHASE_ENDED, None, END_DEAD_PID, "dead-pid")
-        except (TypeError, ValueError):
-            pass  # unusable pid is no evidence either way
+            pid_int = int(pid)
+        except (TypeError, ValueError, OverflowError):
+            pid_int = 0
+        if pid_int > 0 and not pid_alive(pid_int):
+            return PhaseVerdict(PHASE_ENDED, None, END_DEAD_PID, "dead-pid")
 
     if archived:
         return PhaseVerdict(PHASE_ENDED, None, END_ARCHIVED, "archived")
 
-    last = last_activity_at or started_at or 0.0
-    try:
-        last = float(last or 0.0)
-    except (TypeError, ValueError):
-        last = 0.0
-    if last <= 0:
+    last = _finite_positive(last_activity_at)
+    if last is None:
+        last = _finite_positive(started_at)
+    now_f = _finite_positive(now)
+    if last is None or now_f is None:
         return PhaseVerdict(None, None, "", "no-signal")
 
     work = working_secs if working_secs is not None else working_window_secs()
@@ -292,7 +304,7 @@ def resolve(
     # A last-activity in the future is clock skew between the node writing the
     # transcript and the process reading it. Treat it as "just now" rather than
     # letting a negative age fall through to a stale verdict.
-    age = max(0.0, float(now) - last)
+    age = max(0.0, now_f - last)
     if age <= work:
         return PhaseVerdict(PHASE_WORKING, None, "", "recency")
     if age <= stale:
