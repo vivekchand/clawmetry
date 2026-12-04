@@ -118,7 +118,7 @@ def _finite_positive(value: object) -> float | None:
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return num if math.isfinite(num) and num > 0 else None
 
@@ -284,7 +284,7 @@ def resolve(
     if pid is not None and not isinstance(pid, bool) and callable(pid_alive):
         try:
             pid_int = int(pid)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pid_int = 0
         if pid_int > 0 and not pid_alive(pid_int):
             return PhaseVerdict(PHASE_ENDED, None, END_DEAD_PID, "dead-pid")

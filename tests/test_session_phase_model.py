@@ -693,17 +693,22 @@ def test_an_adapter_supplied_launch_directory_wins_over_the_current_one(store):
 
 
 def test_env_windows_reject_nonfinite_floats(monkeypatch):
-    for bad in ("inf", "+inf", "nan"):
+    for bad in ("inf", "+inf", "-inf", "nan"):
         monkeypatch.setenv("CLAWMETRY_PHASE_WORKING_SECS", bad)
         assert ph.working_window_secs() == ph.DEFAULT_WORKING_SECS
         monkeypatch.setenv("CLAWMETRY_PHASE_STALE_SECS", bad)
         assert ph.stale_window_secs() == ph.DEFAULT_STALE_SECS
+    monkeypatch.setenv("CLAWMETRY_PHASE_WORKING_SECS", "inf")
+    verdict = ph.resolve(now=1000.0, last_activity_at=700.0)
+    assert verdict.phase == ph.PHASE_IDLE
+    assert verdict.basis == "recency"
 
 
 def test_whitespace_phase_falls_through_like_status_and_end_reason():
     verdict = ph.resolve(now=1000.0, phase="   ", last_activity_at=990.0)
     assert verdict.phase == ph.PHASE_WORKING
     assert verdict.basis == "recency"
+    assert ph.resolve(now=1000.0, phase="   ") == ph.resolve(now=1000.0, phase=None)
 
 
 def test_bool_and_nonpositive_pids_are_not_passed_to_pid_alive():
@@ -713,7 +718,7 @@ def test_bool_and_nonpositive_pids_are_not_passed_to_pid_alive():
         probed.append(pid)
         return False
 
-    for invalid_pid in (True, False, 0, -1, "-5"):
+    for invalid_pid in (True, False, 0, -1, "-5", float("nan"), float("inf"), float("-inf")):
         verdict = ph.resolve(
             now=1000.0,
             pid=invalid_pid,
@@ -726,16 +731,24 @@ def test_bool_and_nonpositive_pids_are_not_passed_to_pid_alive():
 
 
 def test_nonfinite_or_malformed_timestamps_never_report_working():
-    # NaN / Inf timestamps must fail toward no-signal, never PHASE_WORKING.
-    for bad in (float("nan"), float("inf"), float("-inf")):
+    # NaN / Inf / zero / bool / overflow timestamps must fail toward no-signal, never PHASE_WORKING.
+    for bad in (0.0, -1.0, True, "bad", float("nan"), float("inf"), float("-inf"), 10**400):
         verdict = ph.resolve(now=1000.0, last_activity_at=bad)
         assert verdict.phase is None
         assert verdict.basis == "no-signal"
 
     assert ph.resolve(now=float("nan"), last_activity_at=995.0).phase is None
     assert ph.resolve(now=float("inf"), last_activity_at=995.0).phase is None
+    assert ph.resolve(now=10**400, last_activity_at=995.0).phase is None
+    assert ph._finite_positive(0.0) is None
+    assert ph._finite_positive(1e308) == 1e308
+    assert ph.resolve(now=1e308, last_activity_at=1000.0).phase == ph.PHASE_ENDED
 
-    # A malformed last_activity_at falls back to a valid started_at.
+    # A malformed last_activity_at falls back to a valid started_at, or no-signal if started_at is also bad/missing.
     verdict = ph.resolve(now=1000.0, last_activity_at="bad", started_at=990.0)
     assert verdict.phase == ph.PHASE_WORKING
     assert verdict.basis == "recency"
+    for bad_start in (None, 0.0, True, "bad", float("nan"), float("inf"), 10**400):
+        fallback = ph.resolve(now=1000.0, last_activity_at="bad", started_at=bad_start)
+        assert fallback.phase is None
+        assert fallback.basis == "no-signal"
