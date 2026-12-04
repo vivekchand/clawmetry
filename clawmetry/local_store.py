@@ -5455,14 +5455,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 WHERE agent_type = ? AND side = ? AND turn_ms >= ? AND turn_ms <= ?
                 GROUP BY 1, 2, 3, 4
                 ORDER BY 5 DESC LIMIT ?
-            """, [short_start, rt, side, hist_start, now, int(max_sessions)])
+            """, [short_start, rt, side, hist_start, now, int(max_sessions)])  # nosec B608 - the only interpolation is {period_sql}, a method-local literal assigned eight lines above ("CASE WHEN turn_ms >= ? THEN 'during' ELSE 'before' END") and never reassigned; its own cutoff is a ? placeholder, and short_start, rt, side, hist_start, now and max_sessions all bind as ? placeholders
             m_rows = self._fetch(f"""
                 SELECT session_id, model, runtime_version, {period_sql} AS period, COUNT(*)
                 FROM signal_matches
                 WHERE agent_type = ? AND signal = ? AND turn_ms >= ? AND turn_ms <= ?
                 GROUP BY 1, 2, 3, 4
                 ORDER BY 5 DESC LIMIT ?
-            """, [short_start, rt, sig, hist_start, now, int(max_sessions)])
+            """, [short_start, rt, sig, hist_start, now, int(max_sessions)])  # nosec B608 - the only interpolation is {period_sql}, the same method-local literal declared on the statement above; sig is rejected unless it is a key of behaviour_signals.SIGNALS, and short_start, rt, sig, hist_start, now and max_sessions all bind as ? placeholders
         except Exception as e:  # noqa: BLE001
             log.debug("signals: query_signal_shift_breakdown failed: %s", e)
             return {}
@@ -12016,7 +12016,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             GROUP BY {dim}
             ORDER BY cost_usd DESC NULLS LAST, records DESC
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolations are {dim} and {' AND '.join(clauses)}; dim raises ValueError unless it is one of the eight literal column names in _OTLP_ROLLUP_DIMENSIONS, and clauses holds only fragments this method builds from that validated dim plus the literals "source IS NULL", "ts >= ?" and "ts <= ?"; since, until and limit bind as ? placeholders
         params.append(int(limit))
         cols = ("key", "records", "sessions", "cost_usd", "tokens",
                 "tokens_input", "tokens_output", "records_with_cost",
