@@ -6442,7 +6442,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             {where}
             ORDER BY COALESCE(last_active_at, started_at) DESC NULLS LAST
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is {where}, every clause joined into it is a string literal in this method (the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         params.append(int(limit))
         cols = ["session_id", "title", "last_active_at", "ended_at",
                 "status", "cost_usd", "total_tokens",
@@ -6546,7 +6546,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             {qualify}
             ORDER BY COALESCE(cost_usd, 0) DESC NULLS LAST
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolations are {where} and {qualify}, both joined from string literals in this method; the per-runtime row cap and every other caller value bind as ? placeholders
         if per_runtime_limit:
             params.append(int(per_runtime_limit))
         params.append(int(limit))
@@ -13118,7 +13118,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             {where}
             ORDER BY ts DESC
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is {where}, every clause joined into it is a string literal in this method ({host_in} is `_sql_in_clause` over two module-level event-type constants; the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         params.append(lim)
 
         out: list[dict[str, Any]] = []
@@ -14481,7 +14481,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 {where}
                 ORDER BY ts DESC, id DESC
                 LIMIT ?
-            """
+            """  # nosec B608 - the only interpolation is {where}, every clause joined into it is a string literal in this method (the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         else:
             sql = f"""
                 SELECT id, agent_type, node_id, agent_id, session_id, workspace_id,
@@ -14494,7 +14494,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                     LIMIT ?
                 )
                 ORDER BY ts DESC, id DESC
-            """
+            """  # nosec B608 - the only interpolation is {where}, every clause joined into it is a string literal in this method (the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         params.append(int(limit))
         return [_row_to_event(r, _EVENT_COLS) for r in self._fetch(sql, params)]
 
@@ -16176,7 +16176,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             {where}
             ORDER BY spawned_at DESC
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is {where}, joined from string literals in this method; the parent-id terms are comma-joined "?" placeholders sized by len() and every value binds as a parameter
         params.append(int(limit))
         cols = ["agent_type", "subagent_id", "parent_session_id", "spawned_at",
                 "ended_at", "task", "status", "cost_usd", "token_count",
@@ -17691,7 +17691,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 )                                                              AS avg_latency_secs
             FROM approvals
             {where_a}
-        """, params_a)
+        """, params_a)  # nosec B608 - the only interpolation is {where_a}, which is either "" or the literal "WHERE owner_hash = ?"; the owner hash binds as a ? placeholder
         agg = row[0] if row else (0, 0, 0, None)
         total = int(agg[0] or 0)
         approved = int(agg[1] or 0)
@@ -19289,7 +19289,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             {util_where}
             ORDER BY ts DESC, id DESC
             LIMIT ?
-            """,
+            """,  # nosec B608 - the only interpolation is {util_where}, every clause joined into it is a string literal in this method (the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
             util_params,
         )
         utilization: list[dict[str, Any]] = []
@@ -19331,7 +19331,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             {comp_where}
             ORDER BY ts DESC
             LIMIT ?
-            """,
+            """,  # nosec B608 - the only interpolation is {comp_where}, which is a literal plus an optional " AND " and a literal from `_runtime_session_id_clause`; every value binds as a ? placeholder
             comp_params,
         )
         # First post-compaction context reading per session, so we can derive
@@ -20134,7 +20134,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             {where}
             ORDER BY ts ASC, id ASC
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is {where}, every clause joined into it is a string literal in this method (the runtime scope comes from `_runtime_session_id_clause`, whose three shapes are literals); every caller value binds as a ? placeholder
         params.append(int(max(1, limit_events)))
         rows = self._fetch(sql, params)
 
