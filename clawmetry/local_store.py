@@ -8570,7 +8570,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             WHERE {' AND '.join(clauses)}
             ORDER BY l.last_seen DESC, l.session_id, l.signature
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is {' AND '.join(clauses)}, whose members are string literals in this method (the list starts at the literal signature LIKE 'daemon_detect_%'); the window, runtime, session id and row cap all bind as ? placeholders
         params.append(lim)
         cols = ["session_id", "signature", "repeat_count", "first_seen",
                 "last_seen", "severity", "agent_type", "details", "model"]
@@ -12367,7 +12367,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                        COALESCE(SUM(COALESCE(tokens_input,0)+COALESCE(tokens_output,0)),0) AS total_toks
                 FROM spans {ts_where}
                 GROUP BY atype, aid ORDER BY span_count DESC LIMIT ?
-            """
+            """  # nosec B608 - the only interpolation is {ts_where}, joined from string literals in this method; the time bounds, the runtime label and the LiteLLM gateway source all bind as ? placeholders
             for r in self._fetch(agg_sql, ts_params + [int(limit)]):
                 nodes.append({
                     "id": f"{r[0]}:{r[1]}",
@@ -12413,7 +12413,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 JOIN spans ps ON ps.span_id = cs.parent_span_id
                 WHERE {" AND ".join(spawn_parts)}
                 LIMIT 200
-            """
+            """  # nosec B608 - the only interpolation is the join of spawn_parts, whose members are string literals in this method; the time bounds, the runtime label and the LiteLLM gateway source all bind as ? placeholders
             for r in self._fetch(spawn_sql, spawn_params):
                 src, dst = f"{r[0]}:{r[1]}", f"{r[2]}:{r[3]}"
                 if src != dst:
@@ -17221,7 +17221,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             WHERE {" AND ".join(clauses)}
             ORDER BY kind, first_ts, sha256
             LIMIT ?
-        """
+        """  # nosec B608 - the only interpolation is the join of clauses, whose members are string literals in this method; the session id, its prefix pattern, the agent type and the row cap all bind as ? placeholders
         params.append(int(limit))
         cols = ["agent_type", "session_id", "node_id", "kind", "sha256",
                 "size_bytes", "content", "summary", "first_ts", "last_ts",
@@ -20531,7 +20531,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
               ON ds.day = r.day AND ds.agent_id IS NOT DISTINCT FROM r.agent_id
             GROUP BY r.day, r.agent_id, ds.cost_usd_d, ds.token_count_d
             ORDER BY r.day DESC
-        """
+        """  # nosec B608 - the interpolations are the module constants _DAY_EXPR and _EVENT_TURN_KEY_EXPR plus {where}, joined from string literals in this method (the runtime scope comes from _runtime_session_id_clause, whose three shapes are literals); every caller value binds as a ? placeholder
         _rows = [_row_to_dict(r, ["day","agent_id","event_count","cost_usd","token_count"])
                  for r in self._fetch(sql, params)]
         if _AGG_CACHE_TTL > 0:
