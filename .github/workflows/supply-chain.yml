@@ -812,11 +812,9 @@ jobs:
       # ratchet then locks in has to be one a reviewer could see. Nothing is
       # declared or suppressed by THIS change; it only records the number.
       #
-      # #6859 is open against the same file and declares the last two. It
-      # deliberately leaves this number alone, so it stays green against a
-      # baseline of 2 (the count falls to 0) and this change needs no
-      # ordering against it; when it lands, the ratchet can be closed at zero
-      # in a PR of its own.
+      # #6859 declared the last two B608 findings (local_store.py:2945 and
+      # :21686), bringing the count to 0. This closes the ratchet at zero:
+      # any new finding is now a gate failure rather than a notice.
       #
       # HIGH severity is held at zero outright rather than ratcheted: there
       # are none today, and a first one is a finding to fix, not a number to
@@ -828,7 +826,7 @@ jobs:
       - name: Bandit findings ratchet (medium+ count, zero HIGH)
         if: always()
         env:
-          BANDIT_MEDIUM_BASELINE: "2"
+          BANDIT_MEDIUM_BASELINE: "0"
         run: |
           if [ -f audit/bandit.failed ] || [ ! -f audit/bandit.json ]; then
             echo "bandit produced no usable report; the outage gate above owns this. Skipping ratchet."
