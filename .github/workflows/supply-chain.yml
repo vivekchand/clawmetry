@@ -792,6 +792,22 @@ jobs:
       # (bandit -ll, with the step's exclusions). Lower it when findings are
       # fixed or declared. Raising it needs a reason in the PR body.
       #
+      # 42 is the count this job measured on main at bb36d16. The slack this
+      # closes is not theoretical: the count has been worked down over the
+      # last six main runs (66 -> 64 -> 59 -> 53 -> 53 -> 42) while the
+      # baseline sat at 59 throughout, so a regression could have added
+      # seventeen medium findings back with this gate still green. That is
+      # the exact case the step's own `::notice::` asks to be closed each
+      # time the count falls, and it had been printing it on every run.
+      #
+      # The remaining 42 are all B608 (SQL built as a string); B310 is now
+      # zero, cleared by #6843. The 9 B608 that left between 53 and 42 were
+      # declared with named `# nosec B608` directives in #6845, not removed
+      # -- which is why the blanket-nosec guard two steps up matters: a
+      # declaration the ratchet then locks in has to be one a reviewer could
+      # see. Nothing is declared or suppressed by THIS change; it only
+      # records the number.
+      #
       # HIGH severity is held at zero outright rather than ratcheted: there
       # are none today, and a first one is a finding to fix, not a number to
       # record.
@@ -802,7 +818,7 @@ jobs:
       - name: Bandit findings ratchet (medium+ count, zero HIGH)
         if: always()
         env:
-          BANDIT_MEDIUM_BASELINE: "59"
+          BANDIT_MEDIUM_BASELINE: "42"
         run: |
           if [ -f audit/bandit.failed ] || [ ! -f audit/bandit.json ]; then
             echo "bandit produced no usable report; the outage gate above owns this. Skipping ratchet."
