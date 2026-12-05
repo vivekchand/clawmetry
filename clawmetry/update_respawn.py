@@ -26,11 +26,14 @@ Usage (spawned by routes/update_check.py, not humans):
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
 import sys
 import time
+
+_IS_WINDOWS = os.name == "nt"
 
 _DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 # This helper runs DETACHED (no console). Any console-subsystem child it
@@ -42,33 +45,75 @@ _NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 
 def _wait_for_pid_exit(pid: int, timeout_secs: float = 60.0) -> bool:
     """Block until ``pid`` is gone (True) or the timeout passes (False)."""
-    if os.name == "nt":
+    if pid is None or isinstance(pid, bool):
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        timeout_val = float(timeout_secs)
+    except (TypeError, ValueError):
+        timeout_val = 0.0
+    if not math.isfinite(timeout_val) or timeout_val < 0:
+        timeout_val = 0.0
+    if _IS_WINDOWS:
+        if pid_int > 0xFFFFFFFF:
+            return False
         try:
             import ctypes
+            from ctypes import wintypes
 
             SYNCHRONIZE = 0x00100000
-            h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            ERROR_ACCESS_DENIED = 5
+            WAIT_OBJECT_0 = 0
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.argtypes = [
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.WaitForSingleObject.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+            ]
+            k.WaitForSingleObject.restype = wintypes.DWORD
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
+            h = k.OpenProcess(SYNCHRONIZE, False, pid_int)
             if not h:
+                get_last_error = getattr(ctypes, "get_last_error", None)
+                if (
+                    callable(get_last_error)
+                    and get_last_error() == ERROR_ACCESS_DENIED
+                ):
+                    return False
                 return True  # already gone
             try:
-                # WAIT_OBJECT_0 == 0 means the process terminated.
-                rc = ctypes.windll.kernel32.WaitForSingleObject(
-                    h, int(timeout_secs * 1000)
-                )
-                return rc == 0
+                timeout_ms = min(0xFFFFFFFE, int(timeout_val * 1000))
+                rc = k.WaitForSingleObject(h, timeout_ms)
+                return rc == WAIT_OBJECT_0
             finally:
-                ctypes.windll.kernel32.CloseHandle(h)
+                k.CloseHandle(h)
         except Exception:
-            pass
-    # POSIX / fallback: poll for existence.
-    deadline = time.time() + timeout_secs
-    while time.time() < deadline:
+            return False
+    # POSIX: poll for existence.
+    deadline = time.time() + timeout_val
+    while True:
         try:
-            os.kill(int(pid), 0)
+            os.kill(int(pid_int), 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
         except OSError:
             return True
-        time.sleep(0.5)
-    return False
+        if time.time() >= deadline:
+            return False
+        time.sleep(min(0.5, max(0.0, deadline - time.time())))
 
 
 def _prune_stale_dist_info(target: str, say) -> None:
@@ -121,7 +166,9 @@ def main(argv=None) -> int:
     parent_pid, target, log_path = argv[0], argv[1], argv[2]
     relaunch_cmd = argv[3:]
     try:
-        int(parent_pid)
+        parent_pid_int = int(parent_pid)
+        if parent_pid_int <= 0:
+            raise ValueError("parent_pid must be positive")
     except (TypeError, ValueError):
         print(f"update_respawn: invalid parent pid {parent_pid!r}")
         return 2
@@ -138,8 +185,8 @@ def main(argv=None) -> int:
         except Exception:
             pass
 
-    _say(f"[update-respawn] waiting for parent pid {parent_pid} to exit")
-    if not _wait_for_pid_exit(int(parent_pid), timeout_secs=90.0):
+    _say(f"[update-respawn] waiting for parent pid {parent_pid_int} to exit")
+    if not _wait_for_pid_exit(parent_pid_int, timeout_secs=90.0):
         _say("[update-respawn] parent did not exit in 90s; aborting (no relaunch, "
              "the still-running parent keeps serving)")
         # Release the cross-process update lock the parent handed off to us:
