@@ -511,7 +511,7 @@ def _proc_start_epoch(pid: int) -> Optional[float]:
       the raw string comparison path for macOS in ``_proc_start_token`` because
       lstart has 1s resolution and parsing locale-dependent dates is brittle.
     """
-    if pid is None or pid <= 0:
+    if pid is None or isinstance(pid, bool) or pid <= 0:
         return None
     if _psutil is not None:
         try:
@@ -600,11 +600,11 @@ def _win_kernel32():
     several times per action.
     """
     global _WIN_K32, _WIN_K32_TRIED
+    if not _IS_WINDOWS:
+        return None
     if _WIN_K32 is not None or _WIN_K32_TRIED:
         return _WIN_K32
     _WIN_K32_TRIED = True
-    if not _IS_WINDOWS:
-        return None
     try:
         import ctypes
         from ctypes import wintypes
@@ -616,6 +616,11 @@ def _win_kernel32():
         k.CloseHandle.restype = wintypes.BOOL
         k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         k.TerminateProcess.restype = wintypes.BOOL
+        k.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k.GetExitCodeProcess.restype = wintypes.BOOL
         k.GetProcessTimes.argtypes = [
             wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
             ctypes.POINTER(wintypes.FILETIME),
@@ -667,7 +672,7 @@ def _win_proc_start_epoch(pid: int) -> Optional[float]:
     with ``start_unverifiable``, and every control action is refused — the
     actuators below would be reachable but permanently blocked.
     """
-    if not _IS_WINDOWS or pid is None or int(pid) <= 0:
+    if not _IS_WINDOWS or pid is None or isinstance(pid, bool) or int(pid) <= 0:
         return None
     try:
         import ctypes
@@ -1107,33 +1112,50 @@ def is_alive(pid: int) -> bool:
     detached process, and group-leader all return without error). Windows
     must ask the Win32 API instead.
     """
-    if pid is None or pid <= 0:
+    if pid is None or isinstance(pid, bool):
         return False
-    pid = int(pid)
-    if os.name == "nt":
+    try:
+        if isinstance(pid, float):
+            import math
+
+            if not math.isfinite(pid) or not pid.is_integer():
+                return False
+        pid = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if pid <= 0:
+        return False
+    if _IS_WINDOWS:
+        if pid > 0xFFFFFFFF:
+            return False
+        k = _win_kernel32()
+        if k is None:
+            return False
         try:
             import ctypes
+            from ctypes import wintypes
 
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
             ERROR_ACCESS_DENIED = 5
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+            handle = k.OpenProcess(
+                _WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid
             )
             if not handle:
                 # Access denied means the pid exists (another user/session);
                 # anything else (invalid parameter) means no such process.
-                return kernel32.GetLastError() == ERROR_ACCESS_DENIED
+                get_last_error = getattr(ctypes, "get_last_error", None)
+                if callable(get_last_error):
+                    return get_last_error() == ERROR_ACCESS_DENIED
+                return False
             try:
-                exit_code = ctypes.c_ulong()
-                if not kernel32.GetExitCodeProcess(
+                exit_code = wintypes.DWORD()
+                if not k.GetExitCodeProcess(
                     handle, ctypes.byref(exit_code)
                 ):
                     return False
                 return exit_code.value == STILL_ACTIVE
             finally:
-                kernel32.CloseHandle(handle)
+                _win_close_handle(handle)
         except Exception:  # noqa: BLE001
             return False
     try:
