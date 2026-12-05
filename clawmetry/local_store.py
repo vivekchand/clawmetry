@@ -3718,6 +3718,53 @@ _DUCKDB_MEMORY_RAM_FRACTION = 0.5
 _DUCKDB_OOM_BUMP_MULTIPLIER = 1.5
 
 
+_WIN_MEM_K32 = None
+
+
+def _win_physical_ram_bytes() -> int | None:
+    """Query total physical RAM on Windows via a private prototyped WinDLL.
+
+    Uses ctypes.WinDLL (never the process-wide ctypes.windll cache) with an
+    atomically cached (MEMORYSTATUSEX, WinDLL, GlobalMemoryStatusEx) tuple so
+    argtypes never collide across callers or concurrent threads.
+    """
+    global _WIN_MEM_K32
+    import ctypes
+    from ctypes import wintypes
+
+    cached = _WIN_MEM_K32
+    if cached is None:
+
+        class _WinMemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn = k.GlobalMemoryStatusEx
+        fn.argtypes = [ctypes.POINTER(_WinMemoryStatusEx)]
+        fn.restype = wintypes.BOOL
+        cached = (_WinMemoryStatusEx, k, fn)
+        _WIN_MEM_K32 = cached
+
+    struct_cls, _k, fn = cached
+    st = struct_cls()
+    st.dwLength = ctypes.sizeof(struct_cls)
+    if fn(ctypes.byref(st)):
+        total = int(st.ullTotalPhys)
+        if total > 0:
+            return total
+    return None
+
+
 def _physical_ram_bytes() -> int | None:
     """Total physical RAM, or None when the platform will not say.
     sysconf covers Linux and macOS; Windows goes through kernel32."""
@@ -3730,28 +3777,7 @@ def _physical_ram_bytes() -> int | None:
         pass
     if sys.platform.startswith("win"):
         try:
-            import ctypes
-
-            class _MemStatus(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_uint32),
-                    ("dwMemoryLoad", ctypes.c_uint32),
-                    ("ullTotalPhys", ctypes.c_uint64),
-                    ("ullAvailPhys", ctypes.c_uint64),
-                    ("ullTotalPageFile", ctypes.c_uint64),
-                    ("ullAvailPageFile", ctypes.c_uint64),
-                    ("ullTotalVirtual", ctypes.c_uint64),
-                    ("ullAvailVirtual", ctypes.c_uint64),
-                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
-                ]
-
-            st = _MemStatus()
-            st.dwLength = ctypes.sizeof(_MemStatus)
-            fn = ctypes.windll.kernel32.GlobalMemoryStatusEx
-            fn.argtypes = [ctypes.POINTER(_MemStatus)]
-            fn.restype = ctypes.c_int
-            if fn(ctypes.byref(st)):
-                return int(st.ullTotalPhys)
+            return _win_physical_ram_bytes()
         except Exception:
             pass
     return None

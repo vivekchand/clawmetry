@@ -8257,6 +8257,51 @@ def _machine_specs() -> dict:
     return {k: v for k, v in specs.items() if v not in ("", None)}
 
 
+_WIN_RAM_K32 = None
+
+
+def _win_total_ram_bytes() -> int:
+    """Query total physical RAM on Windows via a private prototyped WinDLL.
+
+    Avoids mutating or depending on the process-wide ctypes.windll.kernel32
+    cache, where another caller's local MEMORYSTATUSEX argtypes triggers
+    ctypes.ArgumentError.
+    """
+    global _WIN_RAM_K32
+    import ctypes
+    from ctypes import wintypes
+
+    cached = _WIN_RAM_K32
+    if cached is None:
+
+        class _WinMemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn = k.GlobalMemoryStatusEx
+        fn.argtypes = [ctypes.POINTER(_WinMemoryStatusEx)]
+        fn.restype = wintypes.BOOL
+        cached = (_WinMemoryStatusEx, k, fn)
+        _WIN_RAM_K32 = cached
+
+    struct_cls, _k, fn = cached
+    st = struct_cls()
+    st.dwLength = ctypes.sizeof(struct_cls)
+    if fn(ctypes.byref(st)) and st.ullTotalPhys > 0:
+        return int(st.ullTotalPhys)
+    return 0
+
+
 def _total_ram_gb() -> float:
     """Installed RAM in GB, or 0.0 when it cannot be read.
 
@@ -8273,25 +8318,9 @@ def _total_ram_gb() -> float:
             out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=2)
             return round(int(out.strip()) / 1024 / 1024 / 1024, 1)
         elif system == "Windows":
-            import ctypes
-
-            class _MemStatus(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            st = _MemStatus()
-            st.dwLength = ctypes.sizeof(_MemStatus)
-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
-            return round(st.ullTotalPhys / 1024 / 1024 / 1024, 1)
+            total = _win_total_ram_bytes()
+            if total > 0:
+                return round(total / 1024 / 1024 / 1024, 1)
     except Exception:
         pass
     return 0.0
