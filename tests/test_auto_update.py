@@ -584,6 +584,130 @@ def test_update_respawn_helper_releases_lock(monkeypatch, tmp_path):
     assert not lock.exists(), "helper must release the lock even on pip failure"
 
 
+def test_update_respawn_wait_windows_declares_prototypes_and_handles_errors(monkeypatch):
+    """Win64 _wait_for_pid_exit must declare 64-bit HANDLE prototypes on
+    WinDLL(..., use_last_error=True), treat ERROR_ACCESS_DENIED as still alive,
+    clamp negative/non-finite timeouts, and never fall back to os.kill(pid, 0)."""
+    import ctypes
+    from ctypes import wintypes
+    from clawmetry import update_respawn as ur
+
+    BIG_HANDLE = 0x00000001_00000042
+    state = {"handle": BIG_HANDLE, "last_error": 0, "wait_rc": 0, "raise_open": False}
+    seen = {"timeouts": [], "closed": [], "dlls": [], "kills": []}
+
+    class _Fn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class _FakeKernel32:
+        def __init__(self, name, use_last_error=False):
+            seen["dlls"].append((name, use_last_error))
+            self.OpenProcess = _Fn(self._open)
+            self.WaitForSingleObject = _Fn(self._wait)
+            self.CloseHandle = _Fn(self._close)
+
+        def _open(self, access, inherit, pid):
+            assert access == 0x00100000
+            assert inherit is False
+            if state["raise_open"]:
+                raise OSError("kernel32 failure")
+            return state["handle"]
+
+        def _wait(self, handle, timeout_ms):
+            assert handle == BIG_HANDLE
+            seen["timeouts"].append(timeout_ms)
+            return state["wait_rc"]
+
+        def _close(self, handle):
+            seen["closed"].append(handle)
+            return 1
+
+    created = []
+
+    def _make_dll(name, use_last_error=False):
+        dll = _FakeKernel32(name, use_last_error=use_last_error)
+        created.append(dll)
+        return dll
+
+    monkeypatch.setattr(ur, "_IS_WINDOWS", True, raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", _make_dll, raising=False)
+    monkeypatch.setattr(
+        ctypes, "get_last_error", lambda: state["last_error"], raising=False
+    )
+    monkeypatch.setattr(
+        ur.os, "kill", lambda pid, sig: seen["kills"].append((pid, sig))
+    )
+
+    # Normal wait: 64-bit handle preserved, prototypes declared, WAIT_OBJECT_0 -> True.
+    assert ur._wait_for_pid_exit(4242, timeout_secs=5.0) is True
+    assert seen["dlls"][-1] == ("kernel32", True)
+    assert created[-1].OpenProcess.restype is wintypes.HANDLE
+    assert created[-1].WaitForSingleObject.argtypes == [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    assert created[-1].CloseHandle.argtypes == [wintypes.HANDLE]
+    assert seen["timeouts"][-1] == 5000
+    assert seen["closed"][-1] == BIG_HANDLE
+
+    # Negative and non-finite timeouts clamp to 0 ms (never underflow to INFINITE).
+    assert ur._wait_for_pid_exit(4242, timeout_secs=-10.0) is True
+    assert seen["timeouts"][-1] == 0
+    assert ur._wait_for_pid_exit(4242, timeout_secs=float("inf")) is True
+    assert seen["timeouts"][-1] == 0
+    assert ur._wait_for_pid_exit(4242, timeout_secs=float("nan")) is True
+    assert seen["timeouts"][-1] == 0
+
+    # OpenProcess returning 0 with ERROR_ACCESS_DENIED (5) means still alive -> False.
+    state["handle"] = 0
+    state["last_error"] = 5
+    assert ur._wait_for_pid_exit(4242, timeout_secs=1.0) is False
+
+    # OpenProcess returning 0 with ERROR_INVALID_PARAMETER (87) means gone -> True.
+    state["last_error"] = 87
+    assert ur._wait_for_pid_exit(4242, timeout_secs=1.0) is True
+
+    # Unexpected Win32 error must return False without falling back to os.kill(pid, 0).
+    state["raise_open"] = True
+    assert ur._wait_for_pid_exit(4242, timeout_secs=0.0) is False
+    assert seen["kills"] == []
+
+
+def test_update_respawn_wait_posix_permission_error_and_invalid_pids(monkeypatch, tmp_path):
+    """POSIX PermissionError (EPERM) means the process is still alive (False on
+    timeout), while ProcessLookupError (ESRCH) means gone (True). Non-positive
+    and bool PIDs are rejected."""
+    from clawmetry import update_respawn as ur
+
+    monkeypatch.setattr(ur, "_IS_WINDOWS", False, raising=False)
+    monkeypatch.setattr(ur.time, "sleep", lambda s: None)
+
+    def _eperm(pid, sig):
+        raise PermissionError("owned by another user")
+
+    monkeypatch.setattr(ur.os, "kill", _eperm)
+    assert ur._wait_for_pid_exit(4242, timeout_secs=0.01) is False
+    assert ur._wait_for_pid_exit(4242, timeout_secs=0.0) is False
+
+    def _esrch(pid, sig):
+        raise ProcessLookupError("gone")
+
+    monkeypatch.setattr(ur.os, "kill", _esrch)
+    assert ur._wait_for_pid_exit(4242, timeout_secs=0.0) is True
+
+    assert ur._wait_for_pid_exit(0, timeout_secs=0.0) is False
+    assert ur._wait_for_pid_exit(-1, timeout_secs=0.0) is False
+    assert ur._wait_for_pid_exit(True, timeout_secs=0.0) is False
+    assert ur.main(["0", "0.12.99", str(tmp_path / "r.log"), "x.exe"]) == 2
+    assert ur.main(["-5", "0.12.99", str(tmp_path / "r.log"), "x.exe"]) == 2
+
+
 # ── CI runners never self-update ─────────────────────────────────────────────
 # The visual-diff harness death (2026-07-29, #4181/#4182): whenever a
 # [RELEASE] had just published, the PR-branch dashboard saw the newer wheel
