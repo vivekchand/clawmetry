@@ -163,8 +163,14 @@ def _read_lock_record(pid_path: Path):
     pid = None
     if raw.startswith("{"):
         try:
-            pid = int(json.loads(raw).get("pid"))
-        except (ValueError, TypeError):
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return None
+            raw_pid = data.get("pid")
+            if isinstance(raw_pid, bool) or not isinstance(raw_pid, (int, str)):
+                return None
+            pid = int(raw_pid)
+        except (ValueError, TypeError, OverflowError):
             return None
     else:
         try:
@@ -174,9 +180,15 @@ def _read_lock_record(pid_path: Path):
     start = None
     try:
         ident = json.loads(_lock_identity_file().read_text())
-        if int(ident.get("pid")) == pid:
-            start = ident.get("start") or None
-    except (OSError, ValueError, TypeError):
+        if isinstance(ident, dict):
+            ident_pid = ident.get("pid")
+            if (
+                not isinstance(ident_pid, bool)
+                and isinstance(ident_pid, (int, str))
+                and int(ident_pid) == pid
+            ):
+                start = ident.get("start") or None
+    except (OSError, ValueError, TypeError, OverflowError):
         pass
     return {"pid": pid, "start": start}
 

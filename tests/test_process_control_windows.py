@@ -166,3 +166,106 @@ def test_win_primitives_are_inert_off_windows():
     assert pc._win_proc_start_epoch(1) is None
     assert pc._win_ctrl_c(1) == (False, "not_windows")
     assert pc._win_ntdll_call("NtSuspendProcess", 1) is False
+
+
+def test_win_kernel32_declares_get_exit_code_process_prototype(monkeypatch):
+    """_win_kernel32 must declare 64-bit HANDLE prototypes including
+    GetExitCodeProcess so Win64 is_alive never truncates handles to c_int."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _Fn:
+        argtypes = None
+        restype = None
+
+    class _FakeDLL:
+        def __init__(self, name, use_last_error=False):
+            self.name = name
+            self.use_last_error = use_last_error
+            self.OpenProcess = _Fn()
+            self.CloseHandle = _Fn()
+            self.TerminateProcess = _Fn()
+            self.GetExitCodeProcess = _Fn()
+            self.GetProcessTimes = _Fn()
+            self.CreateToolhelp32Snapshot = _Fn()
+            self.Process32FirstW = _Fn()
+            self.Process32NextW = _Fn()
+
+    monkeypatch.setattr(pc, "_IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "_WIN_K32", None)
+    monkeypatch.setattr(pc, "_WIN_K32_TRIED", False)
+    monkeypatch.setattr(ctypes, "WinDLL", _FakeDLL, raising=False)
+
+    k = pc._win_kernel32()
+    assert k is not None
+    assert k.use_last_error is True
+    assert k.OpenProcess.restype is wintypes.HANDLE
+    assert k.GetExitCodeProcess.argtypes == [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    assert k.GetExitCodeProcess.restype is wintypes.BOOL
+    assert k.CloseHandle.argtypes == [wintypes.HANDLE]
+
+
+def test_is_alive_windows_uses_prototyped_kernel32_and_last_error(monkeypatch):
+    """Windows is_alive must route through _win_kernel32 (preserving 64-bit
+    handles) and ctypes.get_last_error() rather than raw ctypes.windll."""
+    import ctypes
+
+    BIG_HANDLE = 0x00000001_00000042
+    closed = []
+    state = {"handle": BIG_HANDLE, "last_error": 0, "exit_ok": True, "exit_code": 259}
+
+    class _FakeKernel32:
+        def OpenProcess(self, access, inherit, pid):
+            assert access == pc._WIN_PROCESS_QUERY_LIMITED_INFORMATION
+            assert inherit is False
+            return state["handle"]
+
+        def GetExitCodeProcess(self, handle, out_ptr):
+            assert handle == BIG_HANDLE
+            if not state["exit_ok"]:
+                return 0
+            out_ptr._obj.value = state["exit_code"]
+            return 1
+
+        def CloseHandle(self, handle):
+            closed.append(handle)
+            return 1
+
+    monkeypatch.setattr(pc, "_IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "_WIN_K32", _FakeKernel32())
+    monkeypatch.setattr(pc, "_WIN_K32_TRIED", True)
+    monkeypatch.setattr(
+        ctypes, "get_last_error", lambda: state["last_error"], raising=False
+    )
+
+    assert pc.is_alive(4242) is True
+    assert closed == [BIG_HANDLE]
+
+    # Exited process (exit_code != STILL_ACTIVE) returns False and closes handle.
+    state["exit_code"] = 0
+    assert pc.is_alive(4242) is False
+    assert closed == [BIG_HANDLE, BIG_HANDLE]
+
+    # OpenProcess failure: ERROR_ACCESS_DENIED (5) means alive; invalid param (87) means dead.
+    state["handle"] = 0
+    state["last_error"] = 5
+    assert pc.is_alive(4242) is True
+    state["last_error"] = 87
+    assert pc.is_alive(4242) is False
+
+    # Out-of-range DWORD pid must not wrap around modulo 2**32.
+    state["handle"] = BIG_HANDLE
+    state["exit_code"] = 259
+    assert pc.is_alive(0x1_0000_0004) is False
+
+
+def test_is_alive_never_raises_and_rejects_bool_and_malformed_pids():
+    assert pc.is_alive(True) is False
+    assert pc.is_alive(False) is False
+    assert pc.is_alive("not-a-pid") is False
+    assert pc.is_alive(float("nan")) is False
+    assert pc.is_alive(float("inf")) is False
+    assert pc.is_alive(12.5) is False

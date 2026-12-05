@@ -542,3 +542,25 @@ def test_is_zombie_process_parses_linux_proc_stat_with_parens_in_comm(
     assert sync._is_zombie_process(12345) is True
     proc_stat.write_text("12345 (python (sync) worker) S 1 1 1 0 -1\n")
     assert sync._is_zombie_process(12345) is False
+
+
+def test_read_lock_record_handles_non_object_sidecar_and_bool_pid(home):
+    """A corrupt non-dict sync.lock.json or bool pid in JSON sync.pid must
+    never crash _read_lock_record / _acquire_pid_lock with AttributeError or
+    treat True as PID 1."""
+    pid_path = home / ".clawmetry" / "sync.pid"
+    ident_path = home / ".clawmetry" / "sync.lock.json"
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Non-dict sidecar must not raise AttributeError; fall back to start=None.
+    pid_path.write_text("99999991")
+    for bad_sidecar in ("[]", "null", '"corrupt"', '{"pid": true, "start": "epoch:1"}'):
+        ident_path.write_text(bad_sidecar)
+        assert sync._read_lock_record(pid_path) == {"pid": 99999991, "start": None}
+
+    # Bool pid or non-dict JSON in sync.pid must be treated as unreadable/stale.
+    for bad_pid in ('{"pid": true}', "[]", "null"):
+        pid_path.write_text(bad_pid)
+        assert sync._read_lock_record(pid_path) is None
+        assert sync._acquire_pid_lock() is True
+        pid_path.unlink(missing_ok=True)
