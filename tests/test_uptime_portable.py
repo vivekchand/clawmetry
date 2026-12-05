@@ -88,3 +88,169 @@ def test_uptime_pretty_round_trip():
     # have a supported path), but if a future runner lacks all 4 backends
     # we should still degrade gracefully rather than crash.
     assert out == "unknown" or out.startswith("up ")
+
+
+def _make_fake_kernel32(state):
+    """Build a fake WinDLL('kernel32', use_last_error=True) capturing prototypes."""
+    import ctypes
+
+    class _Fn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class _FakeKernel32:
+        def __init__(self, name, use_last_error=False):
+            state["dlls"].append((name, use_last_error))
+            self.GetTickCount64 = _Fn(self._tick64)
+            self.GlobalMemoryStatusEx = _Fn(self._mem)
+            self.GetSystemTimes = _Fn(self._times)
+
+        def _tick64(self):
+            val = state["tick_ms"]
+            # Simulate ctypes default signed 32-bit c_int truncation when
+            # restype was not explicitly declared as c_uint64.
+            if self.GetTickCount64.restype is not ctypes.c_uint64:
+                return ctypes.c_int32(val).value
+            return val
+
+        def _mem(self, ptr):
+            if not state["mem_ok"]:
+                return 0
+            st = ptr._obj
+            assert st.dwLength == ctypes.sizeof(sys_helpers._MEMORYSTATUSEX)
+            st.ullTotalPhys = state["total_phys"]
+            st.ullAvailPhys = state["avail_phys"]
+            return 1
+
+        def _times(self, idle_p, kern_p, user_p):
+            if not state["times_ok"]:
+                return 0
+            idle_val, kern_val, user_val = state["times_queue"].pop(0)
+            for ptr, val in ((idle_p, idle_val), (kern_p, kern_val), (user_p, user_val)):
+                ft = ptr._obj
+                ft.dwLowDateTime = val & 0xFFFFFFFF
+                ft.dwHighDateTime = (val >> 32) & 0xFFFFFFFF
+            return 1
+
+    created = []
+
+    def _factory(name, use_last_error=False):
+        dll = _FakeKernel32(name, use_last_error=use_last_error)
+        created.append(dll)
+        return dll
+
+    return _factory, created
+
+
+def test_windows_kernel32_declares_prototypes_and_handles_64bit_uptime(monkeypatch):
+    """Win64 GetTickCount64 must declare c_uint64 restype on a private WinDLL
+    so uptimes past 24.85 days (> 2^31 ms) and 49.7 days (> 2^32 ms) never
+    overflow signed 32-bit c_int."""
+    import ctypes
+    from ctypes import wintypes
+
+    # 60 days in ms > 2^32 (overflows both signed and unsigned 32-bit).
+    sixty_days_ms = 60 * 86400 * 1000
+    state = {
+        "dlls": [],
+        "tick_ms": sixty_days_ms,
+        "mem_ok": True,
+        "total_phys": 16 * (1024 ** 3),
+        "avail_phys": 4 * (1024 ** 3),
+        "times_ok": True,
+        "times_queue": [],
+    }
+    factory, created = _make_fake_kernel32(state)
+
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(sys_helpers.sys, "platform", "win32")
+    monkeypatch.setattr(sys_helpers, "_is_windows", lambda: True)
+    monkeypatch.setattr(sys_helpers, "_WIN_K32", None)
+    monkeypatch.setattr(sys_helpers, "_WIN_K32_TRIED", False)
+    monkeypatch.setattr(ctypes, "WinDLL", factory, raising=False)
+    monkeypatch.setattr(sys_helpers.time, "time", lambda: 1_800_000_000.0)
+
+    bt = sys_helpers.boot_time()
+    assert bt == pytest.approx(1_800_000_000.0 - 60 * 86400)
+    assert sys_helpers.uptime_seconds() == 60 * 86400
+    assert sys_helpers.uptime_pretty() == "up 60 days"
+
+    assert state["dlls"] == [("kernel32", True)]
+    assert len(created) == 1
+    k = created[0]
+    assert k.GetTickCount64.argtypes == []
+    assert k.GetTickCount64.restype is ctypes.c_uint64
+    assert k.GlobalMemoryStatusEx.argtypes == [
+        ctypes.POINTER(sys_helpers._MEMORYSTATUSEX)
+    ]
+    assert k.GlobalMemoryStatusEx.restype is wintypes.BOOL
+    assert k.GetSystemTimes.argtypes == [
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    assert k.GetSystemTimes.restype is wintypes.BOOL
+
+
+def test_windows_memory_usage_and_cpu_percent_use_prototyped_kernel32(monkeypatch):
+    """Windows memory_usage() guards zero/inverted totals and cpu_percent()
+    reads 64-bit FILETIME high+low halves via prototyped GetSystemTimes."""
+    import ctypes
+
+    base = 1 << 35  # forces non-zero dwHighDateTime
+    state = {
+        "dlls": [],
+        "tick_ms": 1000,
+        "mem_ok": True,
+        "total_phys": 8 * (1024 ** 3),
+        "avail_phys": 2 * (1024 ** 3),
+        "times_ok": True,
+        "times_queue": [
+            # Poll 1: idle=base+1000, kernel=base+1300 (incl idle), user=base+200 -> busy=base+500
+            (base + 1000, base + 1300, base + 200),
+            # Poll 2: d_idle=400, d_kernel=700, d_user=300 -> d_busy=600, total=1000 -> 60.0%
+            (base + 1400, base + 2000, base + 500),
+        ],
+    }
+    factory, _ = _make_fake_kernel32(state)
+
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(sys_helpers.sys, "platform", "win32")
+    monkeypatch.setattr(sys_helpers, "_is_windows", lambda: True)
+    monkeypatch.setattr(sys_helpers, "_WIN_K32", None)
+    monkeypatch.setattr(sys_helpers, "_WIN_K32_TRIED", False)
+    monkeypatch.setattr(sys_helpers, "_cpu_prev", None)
+    monkeypatch.setattr(ctypes, "WinDLL", factory, raising=False)
+
+    mem = sys_helpers.memory_usage()
+    assert mem == {
+        "total_mb": 8192,
+        "used_mb": 6144,
+        "available_mb": 2048,
+        "pct": 75.0,
+    }
+
+    # Zero total returns None (consistent with Linux/macOS branches).
+    state["total_phys"] = 0
+    assert sys_helpers.memory_usage() is None
+
+    # Avail > total clamps used to 0 instead of returning negative percentages.
+    state["total_phys"] = 4 * (1024 ** 3)
+    state["avail_phys"] = 5 * (1024 ** 3)
+    clamped = sys_helpers.memory_usage()
+    assert clamped["used_mb"] == 0
+    assert clamped["pct"] == 0.0
+
+    # CPU delta across 64-bit FILETIME counters.
+    assert sys_helpers.cpu_percent() is None  # first call primes sample
+    assert sys_helpers.cpu_percent() == 60.0
+
+    # Failure returns None cleanly and reuses the single cached WinDLL handle.
+    state["times_ok"] = False
+    assert sys_helpers.cpu_percent() is None
+    assert len(state["dlls"]) == 1

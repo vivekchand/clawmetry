@@ -1014,6 +1014,9 @@ jobs:
       - name: Billing detection honors CLAUDE_CONFIG_DIR and exact export prefixes
         run: python3 -m pytest tests/test_billing_detection.py -q
 
+      - name: Portable system uptime, memory, and CPU helpers
+        run: python3 -m pytest tests/test_uptime_portable.py -q
+
       # The module map is generated from each module's docstring, and the
       # generator took the first LINE, so a docstring whose opening sentence
       # wrapped produced a row cut mid-clause. Nothing failed: the generator

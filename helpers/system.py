@@ -26,6 +26,69 @@ import sys
 import time
 
 
+class _MEMORYSTATUSEX(ctypes.Structure):
+    """Win32 MEMORYSTATUSEX — ctypes is stdlib on every platform, so the
+    struct definition is harmless where it is never instantiated."""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+_WIN_K32 = None
+_WIN_K32_TRIED = False
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _win_kernel32():
+    """Return a private kernel32 WinDLL with explicit Win32 prototypes, or None.
+
+    Declaring argtypes/restype is mandatory on Win64: ctypes defaults restype
+    to signed 32-bit c_int, which silently overflows GetTickCount64() negative
+    after 24.85 days of uptime. Using a private WinDLL(..., use_last_error=True)
+    also avoids mutating the process-wide ctypes.windll cache.
+    """
+    global _WIN_K32, _WIN_K32_TRIED
+    if _WIN_K32 is not None or _WIN_K32_TRIED:
+        return _WIN_K32
+    _WIN_K32_TRIED = True
+    if not _is_windows():
+        return None
+    try:
+        from ctypes import wintypes
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetTickCount64.argtypes = []
+        k.GetTickCount64.restype = ctypes.c_uint64
+        k.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+        k.GlobalMemoryStatusEx.restype = wintypes.BOOL
+        k.GetSystemTimes.argtypes = [
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        k.GetSystemTimes.restype = wintypes.BOOL
+        _WIN_K32 = k
+        return k
+    except Exception:
+        return None
+
+
+def _filetime_to_int(ft) -> int:
+    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+
 def boot_time() -> float | None:
     """Return the POSIX timestamp the host booted at, or None if unknown.
 
@@ -65,13 +128,14 @@ def boot_time() -> float | None:
         except Exception:
             pass
 
-    # 4. Windows: GetTickCount64 via ctypes (no extra deps).
-    if os.name == "nt":
+    # 4. Windows: GetTickCount64 via prototyped WinDLL (no extra deps).
+    if _is_windows():
         try:
-            import ctypes  # type: ignore
-
-            ms = ctypes.windll.kernel32.GetTickCount64()  # type: ignore[attr-defined]
-            return time.time() - (ms / 1000.0)
+            k = _win_kernel32()
+            if k is not None:
+                ms = int(k.GetTickCount64())
+                if ms >= 0:
+                    return time.time() - (ms / 1000.0)
         except Exception:
             pass
 
@@ -144,7 +208,7 @@ def uptime_pretty() -> str:
 def _system_root() -> str:
     """Root path to measure for "disk used" — ``/`` on POSIX, the system
     drive (usually ``C:\\``) on Windows."""
-    if os.name == "nt":
+    if _is_windows():
         return os.environ.get("SystemDrive", "C:") + "\\"
     return "/"
 
@@ -174,23 +238,6 @@ def disk_usage(path: str | None = None) -> dict | None:
     }
 
 
-class _MEMORYSTATUSEX(ctypes.Structure):
-    """Win32 MEMORYSTATUSEX — ctypes is stdlib on every platform, so the
-    struct definition is harmless where it is never instantiated."""
-
-    _fields_ = [
-        ("dwLength", ctypes.c_ulong),
-        ("dwMemoryLoad", ctypes.c_ulong),
-        ("ullTotalPhys", ctypes.c_ulonglong),
-        ("ullAvailPhys", ctypes.c_ulonglong),
-        ("ullTotalPageFile", ctypes.c_ulonglong),
-        ("ullAvailPageFile", ctypes.c_ulonglong),
-        ("ullTotalVirtual", ctypes.c_ulonglong),
-        ("ullAvailVirtual", ctypes.c_ulonglong),
-        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-    ]
-
-
 def memory_usage() -> dict | None:
     """Portable replacement for parsing ``free -h`` / ``free -m``.
 
@@ -210,20 +257,23 @@ def memory_usage() -> dict | None:
     except Exception:
         pass
 
-    # 2. Windows: GlobalMemoryStatusEx via ctypes.
-    if os.name == "nt":
+    # 2. Windows: GlobalMemoryStatusEx via prototyped WinDLL.
+    if _is_windows():
         try:
+            k = _win_kernel32()
             stat = _MEMORYSTATUSEX()
             stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+            if k is not None and k.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 total = int(stat.ullTotalPhys)
                 avail = int(stat.ullAvailPhys)
-                return {
-                    "total_mb": int(total / (1024 ** 2)),
-                    "used_mb": int((total - avail) / (1024 ** 2)),
-                    "available_mb": int(avail / (1024 ** 2)),
-                    "pct": round((total - avail) * 100.0 / total, 1) if total else 0.0,
-                }
+                if total > 0:
+                    used = max(0, total - avail)
+                    return {
+                        "total_mb": int(total / (1024 ** 2)),
+                        "used_mb": int(used / (1024 ** 2)),
+                        "available_mb": int(avail / (1024 ** 2)),
+                        "pct": round(used * 100.0 / total, 1),
+                    }
         except Exception:
             pass
 
@@ -314,17 +364,20 @@ def cpu_percent() -> float | None:
 
     busy = idle = None
 
-    if os.name == "nt":
+    if _is_windows():
         try:
-            idle_t = ctypes.c_ulonglong()
-            kern_t = ctypes.c_ulonglong()
-            user_t = ctypes.c_ulonglong()
-            if ctypes.windll.kernel32.GetSystemTimes(  # type: ignore[attr-defined]
+            from ctypes import wintypes
+
+            k = _win_kernel32()
+            idle_t = wintypes.FILETIME()
+            kern_t = wintypes.FILETIME()
+            user_t = wintypes.FILETIME()
+            if k is not None and k.GetSystemTimes(
                 ctypes.byref(idle_t), ctypes.byref(kern_t), ctypes.byref(user_t)
             ):
                 # kernel time already includes idle time.
-                idle = float(idle_t.value)
-                busy = float(kern_t.value) + float(user_t.value) - idle
+                idle = float(_filetime_to_int(idle_t))
+                busy = float(_filetime_to_int(kern_t)) + float(_filetime_to_int(user_t)) - idle
         except Exception:
             return None
     elif sys.platform.startswith("linux"):
