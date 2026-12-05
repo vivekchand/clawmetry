@@ -801,6 +801,13 @@ jobs:
             tests/test_auto_update.py::test_entitled_plan_respects_stored_optout \
             -q
 
+      - name: Update respawn wait handles and PID guards
+        run: |
+          python3 -m pytest \
+            tests/test_auto_update.py::test_update_respawn_wait_windows_declares_prototypes_and_handles_errors \
+            tests/test_auto_update.py::test_update_respawn_wait_posix_permission_error_and_invalid_pids \
+            -q
+
       # The conversion funnel's two blind spots, both silent by construction:
       # the onboarding gate's free-runtimes escape (markup + handler +
       # endpoint must agree or it is a dead link) and the paywall beacons
