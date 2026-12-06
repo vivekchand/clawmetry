@@ -77,13 +77,13 @@ def _render_plist(
         present and runnable. Prevents a partial-install state from
         firing the uninstall again after we already ran it.
     """
-    # Quote each path for a POSIX shell double-quoted context. The paths
-    # come from Python's Path objects and can contain spaces
-    # (``Application Support``) but not double-quotes on any sane macOS
-    # setup, so a simple str() is safe.
-    app = str(app_path)
-    cli = str(venv_clawmetry)
-    marker = str(runtime_dir)
+    import shlex
+
+    # Quote each path safely for POSIX sh so spaces, quotes, and `$` in
+    # usernames or custom install paths are preserved literally.
+    app = shlex.quote(str(app_path))
+    cli = shlex.quote(str(venv_clawmetry))
+    marker = shlex.quote(str(runtime_dir))
     # Two-layer teardown so this still works when the venv is half-broken:
     #   1. Preferred path — ``clawmetry uninstall --unattended`` in the
     #      runtime venv. Gets the full teardown (server-side unregister,
@@ -116,7 +116,7 @@ def _render_plist(
         f'rm -f "$HOME/Library/LaunchAgents/{LABEL}.plist"'
     )
     cmd = (
-        f'APP="{app}"; CLI="{cli}"; MARKER="{marker}"; '
+        f"APP={app}; CLI={cli}; MARKER={marker}; "
         f'if [ ! -e "$APP" ] && [ -e "$MARKER" ]; then '
         f'  if [ -x "$CLI" ]; then '
         f'    "$CLI" uninstall --unattended; '
@@ -129,8 +129,9 @@ def _render_plist(
     # which is a bare ampersand as far as XML is concerned. Escape the
     # five predefined XML entities so plutil / plist parsers accept us.
     from xml.sax.saxutils import escape as _xml_escape
-    cmd_xml = _xml_escape(cmd, {'"': "&quot;", "'": "&apos;"})
-    stdout_log = str(runtime_dir / "watchdog.log")
+    _xml_entities = {'"': "&quot;", "'": "&apos;"}
+    cmd_xml = _xml_escape(cmd, _xml_entities)
+    stdout_log_xml = _xml_escape(str(runtime_dir / "watchdog.log"), _xml_entities)
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -148,9 +149,9 @@ def _render_plist(
   <key>StartInterval</key>
   <integer>{interval_secs}</integer>
   <key>StandardOutPath</key>
-  <string>{stdout_log}</string>
+  <string>{stdout_log_xml}</string>
   <key>StandardErrorPath</key>
-  <string>{stdout_log}</string>
+  <string>{stdout_log_xml}</string>
 </dict>
 </plist>
 """
