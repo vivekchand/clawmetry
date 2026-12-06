@@ -84,3 +84,27 @@ def test_status_detects_running_daemon_by_process(monkeypatch, capsys):
     # heavy; instead assert the process-first logic directly.
     running = cli._is_sync_running()
     assert running is True
+
+
+def test_register_systemd_quotes_execstart_path_with_spaces(monkeypatch):
+    """systemd splits unquoted ExecStart on whitespace; paths with spaces must
+    be quoted while ordinary paths stay unquoted."""
+    written = {}
+
+    def _capture(self, text, *a, **k):
+        written["unit"] = text
+
+    _recorder(monkeypatch, is_active="active")
+    monkeypatch.setattr("pathlib.Path.write_text", _capture)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    spaced = "/home/alice/my dir/.venv/bin/python"
+    monkeypatch.setattr(cli.sys, "executable", spaced)
+    assert cli._register_systemd({"node_id": "n1"}) is True
+    assert f'ExecStart="{spaced}" -m clawmetry.sync' in written["unit"]
+
+    plain = "/usr/bin/python3"
+    monkeypatch.setattr(cli.sys, "executable", plain)
+    assert cli._register_systemd({"node_id": "n1"}) is True
+    assert f"ExecStart={plain} -m clawmetry.sync" in written["unit"]
