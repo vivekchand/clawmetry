@@ -75,3 +75,54 @@ console.log(JSON.stringify(out));
         assert 'Time since the latest recorded session activity.' in row['html']
         assert 'up now' not in row['html'] and 'Only OpenClaw' not in row['html']
         assert row['active'] is (case == 'fresh')
+
+
+def test_locked_switcher_retains_evidence_and_checks_age_at_render_time():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed')
+    source = (Path(__file__).parents[1] / 'clawmetry/static/js/app.js').read_text()
+    start = source.index('async function _cmLoadDetectedRuntimes(')
+    loader = source[start:source.index('\n// Server-authoritative', start)]
+    start = source.index('function _cmPopulateGlobalRuntime(')
+    renderer = source[start:source.index('\n// True iff', start)]
+    script = r"""
+let clock=1000000; Date.now=()=>clock*1000;
+let records=[];
+const window={CLOUD_MODE:true,__cmSnap:async()=>({detectedRuntimes:records})};
+const wrap={style:{}},sel={};
+const document={getElementById:id=>id==='cm-global-runtime-wrap'?wrap:sel};
+const localStorage={getItem:()=> 'all'};
+const _CM_RT_LABEL={codex:'Codex',claude_code:'Claude Code'};
+let _cmRunningRuntimes={},_cmGlobalRtCounts={},_cmFreeRuntimes={};
+const _cmLockedRuntimes={codex:1,claude_code:1};
+const _cmRuntimeFilter=()=> 'all',_cmRuntimeFilterUrlPin=()=>null;
+const _cmIsOtlpRuntime=()=>false,_cmApplyRuntimeTabVisibility=()=>{};
+const escHtml=String,escAttr=String;
+""" + loader + renderer + r"""
+(async()=>{
+const out={};
+for(const [name,extra] of Object.entries({
+ fresh:{presence:{state:'present',observed_at:clock}},
+ stale:{presence:{state:'present',observed_at:clock-91}},
+ future:{presence:{state:'present',observed_at:clock+1}},
+ unknown:{presence:{state:'unknown',observed_at:clock}},legacy:{},
+ history:{dataPresent:true}
+})){
+ records=[{name:'claude_code',running:true,...extra}];
+ await _cmLoadDetectedRuntimes(); _cmPopulateGlobalRuntime({});out[name]=sel.innerHTML;
+}
+records=[{name:'claude_code',presence:{state:'present',observed_at:clock}}];
+await _cmLoadDetectedRuntimes();clock+=91;_cmPopulateGlobalRuntime({});out.expiredAfterLoad=sel.innerHTML;
+console.log(JSON.stringify(out));
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+    run = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=20)
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
+    assert 'Process observed' in result['fresh']
+    for case in ('stale', 'future', 'unknown', 'legacy', 'expiredAfterLoad'):
+        assert 'Current process status unknown' in result[case]
+        assert 'Process observed' not in result[case]
+    assert 'Saved history found' in result['history']
+    assert all('running here' not in html for html in result.values())

@@ -13066,9 +13066,8 @@ var _cmLockedRuntimes = {};
 // gone" (issue observed live 2026-07-11).
 var _cmFreeRuntimes = {};
 // Runtimes actually DETECTED on this machine (from the daemon's
-// `detectedRuntimes` snapshot slice / overview): id -> {running:bool}. Lets the
-// switcher flag a locked runtime the user is genuinely running ("detected here
-// — upgrade to observe") vs a generic locked catalog row. Empty by default.
+// `detectedRuntimes` snapshot slice / overview). Keep process evidence separate
+// from saved records, including for locked catalogue rows. Empty by default.
 var _cmRunningRuntimes = {};
 async function _cmLoadDetectedRuntimes() {
   try {
@@ -13085,7 +13084,8 @@ async function _cmLoadDetectedRuntimes() {
     }
     var run = {};
     (det || []).forEach(function(d) {
-      if (d && d.name) run[d.name] = { running: !!d.running };
+      if (d && d.name) run[d.name] = { presence: d.presence,
+        dataPresent: d.dataPresent === true || Number(d.sessionCount || 0) > 0 };
     });
     _cmRunningRuntimes = run;
   } catch (e) { /* non-fatal — switcher just omits the "detected here" hint */ }
@@ -13202,14 +13202,16 @@ function _cmPopulateGlobalRuntime(counts) {
       return '<option value="' + escAttr(k) + '">' + escHtml(lbl) + '</option>';
     }
     if (_cmLockedRuntimes[k]) {
-      // A locked (Pro) runtime that is ACTUALLY DETECTED on this machine is the
-      // strongest upgrade signal — "you're using it here, upgrade to observe
-      // it" — so call it out, distinct from a generic catalog row the user
-      // doesn't run. Both stay selectable so the tab can render its empty-state
-      // + upgrade CTA.
+      // Keep locked rows selectable without turning old records or an expired
+      // process observation into a claim of current use.
       var det = _cmRunningRuntimes[k];
       if (det) {
-        var tag = det.running ? '▶ running here' : 'detected here';
+        var presence = det.presence;
+        var age = presence && (Date.now() / 1000 - presence.observed_at);
+        var present = presence && presence.state === 'present'
+          && typeof presence.observed_at === 'number' && isFinite(age) && age >= 0 && age <= 90;
+        var tag = present ? 'Process observed'
+          : det.dataPresent ? 'Saved history found' : 'Current process status unknown';
         return '<option value="' + k + '">🔒 ' + escHtml(lbl) + ' · ' + tag + ' · Upgrade</option>';
       }
       return '<option value="' + k + '">🔒 ' + escHtml(lbl) + ' · Upgrade</option>';
@@ -13229,10 +13231,9 @@ function _cmPopulateGlobalRuntime(counts) {
     otlpApps.forEach(function(k) { html += _opt(k); });
     html += '</optgroup>';
   }
-  // Group the detected-but-locked runtimes under their own header so the
-  // "running here, needs Pro" distinction is unmistakable in the dropdown.
+  // Group records and process observations separately from the generic catalogue.
   if (lockedRunning.length) {
-    html += '<optgroup label="▶ Detected on this machine — upgrade to observe">';
+    html += '<optgroup label="Records and process observations (Pro)">';
     lockedRunning.forEach(function(k) { html += _opt(k); });
     html += '</optgroup>';
   }
