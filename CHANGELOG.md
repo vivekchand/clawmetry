@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Fixed: scope robot sharing and recover aborted collector writes (#6875)
+
+- Bind optional Roborock cloud status sharing to the exact upload account, computer and endpoint. Local records stay private by default.
+- Omit local-only robot records from encryption-failure retries so an earlier permission cannot cross an account change or revocation.
+- Recover an aborted database transaction through the existing bounded connection reopen path. Keep queued writes when recovery fails and keep the current memory limit.
+- Verified targeted upload, retry and recovery checks, failure against the previous code, independent review and required CI. The matching cloud sharing controls and an updated running collector are required for cloud status.
+
 ### Added: custom application model usage and reported cost (#6815)
 
 - Inspect captured model calls, token/cache usage, models, providers and reported USD in the existing Costs workspace. Filter by period, model, provider or conversation and open the current request trace.
