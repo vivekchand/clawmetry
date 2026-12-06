@@ -3,12 +3,9 @@
 A fresh self-host install showed "No agents yet, and that is fine.
 Nothing to configure." on a machine with 523 Claude Code sessions:
 
-  1. ``/api/inventory``'s empty branch detected runtimes via the ADAPTER
-     registry, which only knows loaded adapters. Paid-runtime adapters
-     (Claude Code, Cursor, ...) live in clawmetry-pro, which is not
-     importable until the wheel lands post-activation — so detection
-     returned [] exactly when the guidance mattered most. The fix falls
-     back to the filesystem-based lite detector.
+  1. ``/api/inventory`` uses the daemon's stored discovery metadata so a
+     missing Pro plugin in the dashboard cannot hide already discovered
+     history. No filesystem discovery runs in the request handler.
   2. The client rendered the empty state once per tab visit and never
      re-polled, so a transient empty (daemon warming up, one failed
      fetch) stuck until the user re-clicked the tab.
@@ -31,34 +28,31 @@ def _read(relpath):
         return fh.read()
 
 
-# ── 1) Server: lite-detector fallback ───────────────────────────────────
-def test_empty_roster_falls_back_to_lite_detection(monkeypatch):
-    """Registry-blind machine (no pro plugin) with Claude Code on disk:
-    the payload must still carry detectedRuntimes so the UI can render
-    guidance instead of the generic empty state."""
+# ── 1) Server: persisted collector discovery ───────────────────────────────────
+def test_empty_roster_uses_persisted_collector_discovery(monkeypatch):
+    """Stored collector history provides guidance without request-time scans."""
     import dashboard as _d
     from routes import inventory as inv
 
-    monkeypatch.setattr(inv, "_detected_runtimes", lambda: [])
+    monkeypatch.setattr(inv, "_inventory_node_id", lambda: "test-node")
+    monkeypatch.setattr(inv, "_ls_call", lambda method, **kwargs: [{
+        "node_id": "test-node", "data": {"detected_runtimes": [
+            {"id": "claude_code", "label": "Claude Code", "sessions": 523}]
+        }}] if method == "query_heartbeats" else None)
     monkeypatch.setattr(inv, "_daemon_running", lambda: True)
     monkeypatch.setattr(inv, "_build_local_inventory", lambda: None)
     monkeypatch.setattr(inv, "is_local_store_read_enabled", lambda: True)
-    monkeypatch.setattr(
-        _d, "_detect_other_runtimes_lite",
-        lambda: [{"id": "claude_code", "label": "Claude Code", "sessions": 523}],
-    )
+    scans = []
+    monkeypatch.setattr(_d, "_detect_other_runtimes_lite", lambda: scans.append(True) or [])
 
     with _d.app.test_request_context("/api/inventory"):
         payload = json.loads(inv.api_inventory().get_data(as_text=True))
 
     assert payload["agents"] == []
     detected = payload.get("detectedRuntimes")
-    assert detected, (
-        "empty roster + registry-blind detection MUST fall back to the "
-        "lite detector — otherwise a fresh self-host install shows the "
-        "generic 'No agents yet' copy on a machine full of Claude Code "
-        "sessions (live-hit 2026-08-02)"
-    )
+    assert detected, "stored discovery must preserve the existing empty-roster guidance"
+    assert scans == []
+    assert detected[0]["sessionCount"] == 523
     assert detected[0]["displayName"] == "Claude Code"
     assert payload["daemonRunning"] is True
 
