@@ -25,6 +25,12 @@ _PICO_HOME = os.path.join(_FIX, "picoclaw")  # has workspace/sessions/*.jsonl
 _NANO_DIR = os.path.join(_FIX, "nanoclaw", "REAL")  # has <group>/<session>/*.db
 
 
+@pytest.fixture(autouse=True)
+def no_host_process_evidence(monkeypatch):
+    from clawmetry import runtime_presence
+    monkeypatch.setattr(runtime_presence, 'observed', lambda: {})
+
+
 def test_no_family_runtimes_when_absent(monkeypatch, tmp_path):
     """No PicoClaw/NanoClaw on the host -> empty list, never raises."""
     monkeypatch.setenv("PICOCLAW_HOME", str(tmp_path / "nope-pico"))

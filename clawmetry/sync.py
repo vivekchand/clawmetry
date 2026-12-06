@@ -9254,10 +9254,14 @@ def _detect_runtimes_for_heartbeat() -> list:
         _ev_recency = {}
     out = []
     for r in merged.values():
-        if int(r.get("sessions") or 0) <= 0:
+        from clawmetry.runtime_presence import for_runtime
+        r['presence'] = for_runtime(r['id'])
+        if int(r.get("sessions") or 0) <= 0 and r['presence']['state'] != 'present':
             continue
         try:
-            r.update(_classify_runtime(r["id"]))
+            if int(r.get('sessions') or 0) > 0:
+                r.update(_classify_runtime(r["id"]))
+                r['last_active_basis'] = 'file_modified'
         except Exception:
             pass
         # Prefer the events-table recency when this runtime has ingested events:
@@ -9273,6 +9277,7 @@ def _detect_runtimes_for_heartbeat() -> list:
                     _dtp = _dtp.replace(tzinfo=timezone.utc)
                 _ep = _dtp.timestamp()
                 r["last_active"] = int(_ep)
+                r['last_active_basis'] = 'recorded_event'
                 _age = time.time() - _ep
                 r["status"] = ("active" if _age < _RT_ACTIVE_SECS
                                else "idle" if _age < _RT_IDLE_SECS else "stale")
@@ -15704,6 +15709,8 @@ def _detect_family_runtimes():
     Returns a list of ``{name, displayName, sessionCount, workspace}`` for the
     runtimes whose data is present. Empty list if none / on error.
     """
+    from clawmetry.runtime_presence import observed
+    presence = observed()
     out = []
     for cls in _family_adapter_classes():
         try:
@@ -15719,11 +15726,22 @@ def _detect_family_runtimes():
                         # (a live process), so the API + UI can show
                         # "installed & running" instead of conflating them.
                         "installed": True,
-                        "running": bool(getattr(d, "running", False)),
+                        "dataPresent": True,
+                        "running": (presence.get(d.name, {}).get('state') == 'present'
+                                    if presence.get(d.name, {}).get('state') in ('present', 'not_observed') else None),
+                        "runningKnown": presence.get(d.name, {}).get('state') in ('present', 'not_observed'),
+                        "presence": presence.get(d.name, {'state': 'unknown', 'roles': [], 'observed_at': None}),
                     }
                 )
         except Exception as exc:  # one bad adapter never blocks the others
             log.debug(f"family-runtime detect failed for {cls.__name__}: {exc}")
+    seen = {row['name'] for row in out}
+    for rid, evidence in presence.items():
+        if evidence['state'] == 'present' and rid not in seen:
+            out.append({'name': rid, 'displayName': _LITE_RT_LABELS.get(rid, rid),
+                        'sessionCount': 0, 'workspace': '', 'installed': None,
+                        'dataPresent': False, 'running': True, 'runningKnown': True,
+                        'presence': evidence})
     return out
 
 
@@ -17863,7 +17881,9 @@ def _build_agent_inventory(
                 "costKnown": summ.get("cost_recorded") if is_otlp else None,
                 # process-presence for family runtimes (only OpenClaw/NemoClaw
                 # emit a real heartbeat); labeled honestly in the UI tooltip.
-                "running": bool(d.get("running", False)),
+                "running": d.get("running"),
+                "runningKnown": bool(d.get('runningKnown', False)),
+                "presence": d.get('presence', {'state': 'unknown', 'roles': [], 'observed_at': None}),
                 "workspace": d.get("workspace", "") or "",
                 "sessions": summ.get("sessions", 0),
                 "turns": summ.get("turns", 0),
