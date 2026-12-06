@@ -13397,12 +13397,14 @@ function _invLive(a) {
              tip: waiting + (waiting === 1 ? ' session is' : ' sessions are')
                   + ' open but quiet, usually parked at the prompt.' };
   }
-  // Nothing live. `running` still means something for the two runtimes that
-  // emit a real heartbeat: the process is up, it just is not producing.
-  if (a && a.running) {
-    return { key: 'idle', word: 'Up, not working', cls: 'inv-doing-idle', color: '#f59e0b',
+  // Process evidence cannot establish whether a model is currently working.
+  var presence = a && a.presence;
+  var presenceAge = presence && (Date.now() / 1000 - presence.observed_at);
+  if (presence && presence.state === 'present' && typeof presence.observed_at === 'number'
+      && isFinite(presenceAge) && presenceAge >= 0 && presenceAge <= 90) {
+    return { key: 'observed', word: 'Process observed', cls: 'inv-doing-idle', color: '#f59e0b',
              sessions: 0, secs: secs,
-             tip: 'The process is running (real heartbeat) but no session has produced output recently.' };
+             tip: 'A runtime process was observed. Process presence does not establish current model work.' };
   }
   return { key: 'quiet', word: 'Quiet', cls: 'inv-doing-quiet', color: '#6b7280',
            sessions: 0, secs: secs,
