@@ -516,9 +516,19 @@ def _is_fatal_db_state(exc: BaseException) -> bool:
     statement on that handle fails the same way -- retrying is pure noise, and
     the daemon burned 12 hours in that loop. The caller stops retrying and
     reports the (one-line) recovery instead.
+    A failed rollback can leave the shared handle in an aborted transaction
+    rather than an invalidated database; that state is equally unusable.
     """
     try:
-        return "has been invalidated" in str(exc)
+        return "has been invalidated" in str(exc) or _is_aborted_transaction(exc)
+    except Exception:
+        return False
+
+
+def _is_aborted_transaction(exc: BaseException | None) -> bool:
+    """A failed rollback can leave the shared handle unable to do any work."""
+    try:
+        return "current transaction is aborted" in str(exc).lower()
     except Exception:
         return False
 
@@ -568,6 +578,12 @@ def _report_fatal_db_once(exc: BaseException) -> None:
     if _fatal_db_reported:
         return
     _fatal_db_reported = True
+    if _is_aborted_transaction(exc):
+        log.error(
+            "local store: DuckDB transaction is aborted (%s). Pending events "
+            "stay queued while the connection recovery is attempted. "
+            "Index corruption has not been established.", _brief_exc(exc))
+        return
     log.error(
         "local store: DuckDB has invalidated this connection and every write "
         "will now fail (%s). This is almost always a corrupt index, not lost "
@@ -4571,8 +4587,9 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         the buffer pool, not because an index is stale: the connection is
         reopened under a ceiling one notch higher and nothing on disk is
         touched. That reopen may repeat, but not within
-        ``_OOM_REOPEN_COOLDOWN_SECS`` of the last one. Any other invalidation
-        gets the index rebuild below, at most once per process.
+        ``_OOM_REOPEN_COOLDOWN_SECS`` of the last one. An aborted transaction
+        reuses this bounded reopen without increasing memory. Other
+        invalidations get the index rebuild below, at most once per process.
 
         ``seen_generation`` is the ``_conn_generation`` the caller observed
         before its statement failed. If another thread has already reopened
@@ -4613,28 +4630,33 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 return True
             if _is_oom_error(exc):
                 return self._reopen_after_oom(exc)
+            if _is_aborted_transaction(exc):
+                # The wording alone does not establish OOM or index damage.
+                # Reuse the bounded reopen while keeping its current ceiling.
+                return self._reopen_after_oom(exc, bump_memory=False)
             if self._recovery_attempted:
                 return False
             self._recovery_attempted = True
             return self._rebuild_indexes_locked()
 
-    def _reopen_after_oom(self, exc: BaseException) -> bool:
+    def _reopen_after_oom(self, exc: BaseException, *, bump_memory: bool = True) -> bool:
         """The OOM half of ``recover_invalidated_db``: close the dead handle,
-        raise the ceiling one notch, reopen. Caller holds ``_recovery_lock``.
+        optionally raise the ceiling, reopen. Aborted transactions reuse this
+        without assuming OOM. Caller holds ``_recovery_lock``.
         """
         global _oom_bumps, _fatal_db_reported
         now = time.monotonic()
         last = self._last_oom_reopen_ts
         if last is not None and (now - last) < _OOM_REOPEN_COOLDOWN_SECS:
             log.error(
-                "local store: DuckDB ran out of memory again %.0fs after the "
-                "last reopen; not reopening within %.0fs. Raise "
-                "CLAWMETRY_DUCKDB_MEMORY_LIMIT or find the query (%s).",
+                "local store: DuckDB connection failed again %.0fs after the "
+                "last reopen; not reopening within %.0fs. Inspect the failed query (%s).",
                 now - last, _OOM_REOPEN_COOLDOWN_SECS, _brief_exc(exc),
             )
             return False
         self._last_oom_reopen_ts = now
-        _oom_bumps += 1
+        if bump_memory:
+            _oom_bumps += 1
         with self._write_lock:
             try:
                 try:
@@ -4660,7 +4682,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             except Exception as reopen_exc:
                 log.error(
                     "local store: could not reopen DuckDB after the "
-                    "out-of-memory invalidation (%s). The store still needs "
+                    "unusable transaction or invalidation (%s). The store still needs "
                     "a daemon restart.", _brief_exc(reopen_exc),
                 )
                 return False
@@ -4668,11 +4690,10 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         _fatal_db_state["recovered"] = int(_fatal_db_state.get("recovered") or 0) + 1
         _fatal_db_reported = False
         log.warning(
-            "local store: DuckDB ran out of memory (%s) and invalidated the "
-            "handle; reopened with memory_limit=%s (bump %d). Table rows and "
-            "indexes were not touched.",
-            _brief_exc(exc), limit or "duckdb default", _oom_bumps,
-        )
+            "local store: reopened an unusable DuckDB handle (%s) with "
+            "memory_limit=%s (memory increase=%s, total bumps=%d). "
+            "Table rows and indexes were not touched.",
+            _brief_exc(exc), limit or "duckdb default", bump_memory, _oom_bumps)
         return True
 
     def _rebuild_indexes_locked(self) -> bool:
