@@ -67,8 +67,11 @@ def _daemon_running() -> bool:
 
 def _inventory_node_id() -> str:
     try:
-        from clawmetry import local_store
-        return local_store.get_store(read_only=True)._node_id() or ""
+        # The daemon uses this configured identity for heartbeat persistence.
+        # LocalStore and its RPC proxy have no private _node_id accessor.
+        from clawmetry.sync import load_config
+        node_id = load_config().get("node_id")
+        return node_id if isinstance(node_id, str) else ""
     except Exception:
         return ""
 
