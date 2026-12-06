@@ -13066,9 +13066,8 @@ var _cmLockedRuntimes = {};
 // gone" (issue observed live 2026-07-11).
 var _cmFreeRuntimes = {};
 // Runtimes actually DETECTED on this machine (from the daemon's
-// `detectedRuntimes` snapshot slice / overview): id -> {running:bool}. Lets the
-// switcher flag a locked runtime the user is genuinely running ("detected here
-// — upgrade to observe") vs a generic locked catalog row. Empty by default.
+// `detectedRuntimes` snapshot slice / overview). Keep process evidence separate
+// from saved records, including for locked catalogue rows. Empty by default.
 var _cmRunningRuntimes = {};
 async function _cmLoadDetectedRuntimes() {
   try {
@@ -13085,7 +13084,8 @@ async function _cmLoadDetectedRuntimes() {
     }
     var run = {};
     (det || []).forEach(function(d) {
-      if (d && d.name) run[d.name] = { running: !!d.running };
+      if (d && d.name) run[d.name] = { presence: d.presence,
+        dataPresent: d.dataPresent === true || Number(d.sessionCount || 0) > 0 };
     });
     _cmRunningRuntimes = run;
   } catch (e) { /* non-fatal — switcher just omits the "detected here" hint */ }
@@ -13202,14 +13202,16 @@ function _cmPopulateGlobalRuntime(counts) {
       return '<option value="' + escAttr(k) + '">' + escHtml(lbl) + '</option>';
     }
     if (_cmLockedRuntimes[k]) {
-      // A locked (Pro) runtime that is ACTUALLY DETECTED on this machine is the
-      // strongest upgrade signal — "you're using it here, upgrade to observe
-      // it" — so call it out, distinct from a generic catalog row the user
-      // doesn't run. Both stay selectable so the tab can render its empty-state
-      // + upgrade CTA.
+      // Keep locked rows selectable without turning old records or an expired
+      // process observation into a claim of current use.
       var det = _cmRunningRuntimes[k];
       if (det) {
-        var tag = det.running ? '▶ running here' : 'detected here';
+        var presence = det.presence;
+        var age = presence && (Date.now() / 1000 - presence.observed_at);
+        var present = presence && presence.state === 'present'
+          && typeof presence.observed_at === 'number' && isFinite(age) && age >= 0 && age <= 90;
+        var tag = present ? 'Process observed'
+          : det.dataPresent ? 'Saved history found' : 'Current process status unknown';
         return '<option value="' + k + '">🔒 ' + escHtml(lbl) + ' · ' + tag + ' · Upgrade</option>';
       }
       return '<option value="' + k + '">🔒 ' + escHtml(lbl) + ' · Upgrade</option>';
@@ -13229,10 +13231,9 @@ function _cmPopulateGlobalRuntime(counts) {
     otlpApps.forEach(function(k) { html += _opt(k); });
     html += '</optgroup>';
   }
-  // Group the detected-but-locked runtimes under their own header so the
-  // "running here, needs Pro" distinction is unmistakable in the dropdown.
+  // Group records and process observations separately from the generic catalogue.
   if (lockedRunning.length) {
-    html += '<optgroup label="▶ Detected on this machine — upgrade to observe">';
+    html += '<optgroup label="Records and process observations (Pro)">';
     lockedRunning.forEach(function(k) { html += _opt(k); });
     html += '</optgroup>';
   }
@@ -13350,12 +13351,8 @@ function _invAgeWords(secs) {
   return Math.round(s / 86400) + 'd ago';
 }
 
-// The one liveness read every part of this tab uses. `running` is a PROCESS
-// heartbeat that only OpenClaw/NemoClaw emit, so it was False for Claude Code
-// while four of its sessions were mid-task and the tab said "Idle / Resting /
-// 0 of 11 alive" next to a Home tab reading "4 sessions are working right now"
-// (founder report 2026-08-16). Recency from the session table is the signal
-// that is true for every runtime; the heartbeat only ever ADDS certainty.
+// The roster distinguishes recent session output from a fresh process
+// observation. A process may be idle; legacy running flags carry no freshness.
 function _invLive(a) {
   // Strict TRUE, not "not false": a snapshot from a daemon older than this
   // change carries no liveness fields at all, and treating that absence as
@@ -13397,12 +13394,14 @@ function _invLive(a) {
              tip: waiting + (waiting === 1 ? ' session is' : ' sessions are')
                   + ' open but quiet, usually parked at the prompt.' };
   }
-  // Nothing live. `running` still means something for the two runtimes that
-  // emit a real heartbeat: the process is up, it just is not producing.
-  if (a && a.running) {
-    return { key: 'idle', word: 'Up, not working', cls: 'inv-doing-idle', color: '#f59e0b',
+  // Process evidence cannot establish whether a model is currently working.
+  var presence = a && a.presence;
+  var presenceAge = presence && (Date.now() / 1000 - presence.observed_at);
+  if (presence && presence.state === 'present' && typeof presence.observed_at === 'number'
+      && isFinite(presenceAge) && presenceAge >= 0 && presenceAge <= 90) {
+    return { key: 'observed', word: 'Process observed', cls: 'inv-doing-idle', color: '#f59e0b',
              sessions: 0, secs: secs,
-             tip: 'The process is running (real heartbeat) but no session has produced output recently.' };
+             tip: 'A runtime process was observed. Process presence does not establish current model work.' };
   }
   return { key: 'quiet', word: 'Quiet', cls: 'inv-doing-quiet', color: '#6b7280',
            sessions: 0, secs: secs,
@@ -13442,7 +13441,11 @@ async function _invFetchData() {
 // fold count shift on every switcher change). The selected runtime is only
 // HIGHLIGHTED, never promoted or hidden.
 function _invIsRecentlyActive(a) {
-  return !!(a.running
+  var presence = a && a.presence;
+  var age = presence && (Date.now() / 1000 - presence.observed_at);
+  var processObserved = presence && presence.state === 'present'
+    && typeof presence.observed_at === 'number' && isFinite(age) && age >= 0 && age <= 90;
+  return !!(processObserved
     || Number(a.liveWorking || 0) > 0
     || Number(a.liveWaiting || 0) > 0
     || (Number(a.cost24hUsd || 0) > 0)
@@ -13504,12 +13507,10 @@ function _invRosterRow(a, rtFilter) {
     +   '</td>'
     // "Last seen" says a checkable fact (when the transcript last grew) where
     // the column used to print "Resting" off a heartbeat that runtime never
-    // sends. The heartbeat, where it exists, is additional detail in the tip.
+    // sends. Process observations are shown separately in the Doing column.
     +   '<td class="inv-c-alive"><span class="inv-dot" style="background:' + live.color + '"></span>'
     +     '<span class="inv-alive-lbl" title="'
-    +       (a.running
-            ? 'This runtime sends a real process heartbeat, and it is up now.'
-            : 'Measured from the last event in this agent&#39;s sessions. Only OpenClaw and NemoClaw send a process heartbeat; every other runtime is read from transcript activity.')
+    +       'Time since the latest recorded session activity.'
     +     '">'
     +     escHtml(live.secs != null ? _invAgeWords(live.secs) : 'never')
     +     '</span></td>'
