@@ -1556,6 +1556,7 @@ def _ensure_local_dashboard(port: int = 8900, wait_secs: float = 12.0) -> bool:
     if system == "Darwin":
         try:
             from pathlib import Path as _P
+            from xml.sax.saxutils import escape as _xml_escape
 
             label = "com.clawmetry.dashboard"
             plist_path = _P.home() / "Library" / "LaunchAgents" / f"{label}.plist"
@@ -1571,13 +1572,16 @@ def _ensure_local_dashboard(port: int = 8900, wait_secs: float = 12.0) -> bool:
             # desktop app, CI) starts. Found 2026-09-02 on a machine whose
             # dashboard log read "Debugger is active!" under launchd.
             _launchd_cmd = [sys.executable, "-m", "clawmetry", "--no-debug", "--port", str(port)]
-            _args_xml = "\n".join(f"        <string>{a}</string>" for a in _launchd_cmd)
+            _args_xml = "\n".join(
+                f"        <string>{_xml_escape(str(a))}</string>" for a in _launchd_cmd
+            )
             # launchd starts agents with cwd="/" and does not always export
             # HOME. dashboard.py's workspace auto-detect ends in os.getcwd(),
             # so cwd="/" made WORKSPACE="/" and the fleet DB resolve to
             # "/.clawmetry-fleet.db" -- unwritable, so the dashboard exited(1)
             # on every boot and the user saw no dashboard at all. Pin both.
-            _home_dir = str(_P.home())
+            _home_dir = _xml_escape(str(_P.home()))
+            _log_xml = _xml_escape(str(log_path))
             plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1594,13 +1598,13 @@ def _ensure_local_dashboard(port: int = 8900, wait_secs: float = 12.0) -> bool:
     </dict>
     <key>RunAtLoad</key>         <true/>
     <key>KeepAlive</key>         <true/>
-    <key>StandardOutPath</key>   <string>{log_path}</string>
-    <key>StandardErrorPath</key> <string>{log_path}</string>
+    <key>StandardOutPath</key>   <string>{_log_xml}</string>
+    <key>StandardErrorPath</key> <string>{_log_xml}</string>
     <key>ThrottleInterval</key>  <integer>30</integer>
 </dict>
 </plist>"""
             plist_path.parent.mkdir(parents=True, exist_ok=True)
-            plist_path.write_text(plist)
+            plist_path.write_text(plist, encoding="utf-8")
             # bootout → bootstrap, so a re-onboard that changed the pinned
             # interpreter is actually re-read. `kickstart -k` restarts the
             # job launchd already holds in memory and would silently keep
@@ -1846,6 +1850,8 @@ def _register_nemoclaw_sandbox_daemons() -> None:
     launch_agents = __import__("pathlib").Path.home() / "Library" / "LaunchAgents"
     launch_agents.mkdir(parents=True, exist_ok=True)
     docker_path = shutil.which("docker") or "/usr/local/bin/docker"
+    docker_xml = escape(docker_path)
+    cluster_xml = escape(cluster)
 
     for pod in pods:
         label = f"com.clawmetry.sandbox.{escape(pod)}"
@@ -1859,9 +1865,9 @@ def _register_nemoclaw_sandbox_daemons() -> None:
     <key>Label</key>             <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{docker_path}</string>
+        <string>{docker_xml}</string>
         <string>exec</string>
-        <string>{cluster}</string>
+        <string>{cluster_xml}</string>
         <string>kubectl</string>
         <string>exec</string>
         <string>-n</string>
@@ -1878,7 +1884,7 @@ def _register_nemoclaw_sandbox_daemons() -> None:
     <key>StandardErrorPath</key> <string>/tmp/clawmetry-{pod_xml}.log</string>
 </dict>
 </plist>"""
-        plist_path.write_text(plist)
+        plist_path.write_text(plist, encoding="utf-8")
         uid = os.getuid()
         # Unload first in case it was already registered
         subprocess.run(
@@ -1964,6 +1970,7 @@ def _launchd_reload(plist_path, label: str) -> bool:
 
 
 def _register_launchd(config: dict) -> bool:
+    from xml.sax.saxutils import escape as _xml_escape
     from clawmetry.sync import LOG_FILE
 
     label = "com.clawmetry.sync"
@@ -1974,7 +1981,8 @@ def _register_launchd(config: dict) -> bool:
         / f"{label}.plist"
     )
     # Use the current interpreter (venv-aware) so the daemon finds clawmetry
-    python = sys.executable
+    python_xml = _xml_escape(sys.executable)
+    log_xml = _xml_escape(str(LOG_FILE))
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1982,7 +1990,7 @@ def _register_launchd(config: dict) -> bool:
     <key>Label</key>             <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{python}</string>
+        <string>{python_xml}</string>
         <string>-m</string>
         <string>clawmetry.sync</string>
     </array>
@@ -1998,14 +2006,14 @@ def _register_launchd(config: dict) -> bool:
     </dict>
     <key>RunAtLoad</key>         <true/>
     <key>KeepAlive</key>         <true/>
-    <key>StandardOutPath</key>   <string>{LOG_FILE}</string>
-    <key>StandardErrorPath</key> <string>{LOG_FILE}</string>
+    <key>StandardOutPath</key>   <string>{log_xml}</string>
+    <key>StandardErrorPath</key> <string>{log_xml}</string>
     <key>ThrottleInterval</key>  <integer>30</integer>
 </dict>
 </plist>"""
 
     plist_path.parent.mkdir(parents=True, exist_ok=True)
-    plist_path.write_text(plist)
+    plist_path.write_text(plist, encoding="utf-8")
 
     if _launchd_reload(plist_path, label):
         print(f"  Running in the background. {_daemon_mode_line(config)}")
@@ -2045,6 +2053,14 @@ def _daemon_mode_line(config: dict) -> str:
             else "Your data is syncing to the cloud.")
 
 
+def _systemd_quote_arg(arg: str) -> str:
+    """Quote an ExecStart token for systemd when it contains whitespace or quotes."""
+    if any(ch.isspace() or ch in '"\\' for ch in arg):
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return arg
+
+
 def _register_systemd(config: dict, *, restart: bool = False) -> bool:
     from clawmetry.sync import LOG_FILE
     import subprocess
@@ -2078,7 +2094,7 @@ Description=ClawMetry Cloud Sync Daemon
 After=network.target
 
 [Service]
-ExecStart={python} -m clawmetry.sync
+ExecStart={_systemd_quote_arg(python)} -m clawmetry.sync
 # Issue #1310 — gateway WS tap default-on so Telegram/Signal/Slack
 # channel messages reach DuckDB. Tap silently no-ops on scope rejection.
 Environment=CLAWMETRY_ENABLE_WS_TAP=1
@@ -2095,7 +2111,7 @@ WantedBy={wanted_by}
     if shutil.which("systemctl"):
         try:
             service_dir.mkdir(parents=True, exist_ok=True)
-            (service_dir / f"{label}.service").write_text(unit)
+            (service_dir / f"{label}.service").write_text(unit, encoding="utf-8")
             subprocess.run(["systemctl", *scope, "daemon-reload"],
                            check=False, capture_output=True, timeout=10)
             if restart:
