@@ -149,5 +149,141 @@ def test_sandbox_registrar_keeps_its_bootout():
     assert src.count('"bootout"') >= 2, "a launchd registrar lost its bootout"
 
 
+def test_register_launchd_escapes_xml_special_chars_in_paths(
+    monkeypatch, tmp_path
+):
+    """_register_launchd must XML-escape sys.executable and LOG_FILE so paths
+    containing '&', '<', or '>' produce valid plist XML."""
+    import plistlib
+
+    import clawmetry.cli as cli
+    import clawmetry.sync as sync
+
+    py_path = "/Users/R&D/venv/bin/python"
+    log_file = tmp_path / "R&D" / "sync.log"
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(cli.sys, "executable", py_path)
+    monkeypatch.setattr(sync, "LOG_FILE", log_file)
+    monkeypatch.setattr(cli, "_launchd_reload", lambda *a, **k: True)
+
+    assert _register_launchd({"node_id": "n1"}) is True
+    plist_file = tmp_path / "Library" / "LaunchAgents" / "com.clawmetry.sync.plist"
+    parsed = plistlib.loads(plist_file.read_bytes())
+    assert parsed["ProgramArguments"] == [py_path, "-m", "clawmetry.sync"]
+    assert parsed["StandardOutPath"] == str(log_file)
+    assert parsed["StandardErrorPath"] == str(log_file)
+
+
+def test_ensure_local_dashboard_escapes_xml_special_chars_in_plist(
+    monkeypatch, tmp_path
+):
+    """_ensure_local_dashboard must XML-escape interpreter, HOME, and log paths
+    in the generated dashboard LaunchAgent plist."""
+    import plistlib
+
+    import clawmetry.cli as cli
+
+    home = tmp_path / "R&D"
+    py_path = str(home / "venv" / "bin" / "python")
+    calls = {"n": 0}
+
+    def _fake_urlopen(url, timeout=2):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("not listening yet")
+        return object()
+
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setattr(
+        cli.os.path,
+        "expanduser",
+        lambda p: p.replace("~", str(home), 1) if p.startswith("~") else p,
+    )
+    monkeypatch.setattr(cli.sys, "executable", py_path)
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    monkeypatch.setattr(cli, "_launchd_reload", lambda *a, **k: True)
+
+    assert cli._ensure_local_dashboard(port=8900, wait_secs=0.5) is True
+    plist_file = home / "Library" / "LaunchAgents" / "com.clawmetry.dashboard.plist"
+    parsed = plistlib.loads(plist_file.read_bytes())
+    assert parsed["ProgramArguments"][0] == py_path
+    assert parsed["WorkingDirectory"] == str(home)
+    assert parsed["EnvironmentVariables"]["HOME"] == str(home)
+    assert parsed["StandardOutPath"] == str(home / ".clawmetry" / "dashboard.log")
+    assert parsed["StandardErrorPath"] == str(home / ".clawmetry" / "dashboard.log")
+
+
+def test_register_nemoclaw_sandbox_daemons_escapes_docker_and_cluster_xml(
+    monkeypatch, tmp_path
+):
+    """_register_nemoclaw_sandbox_daemons already escaped pod names; it must
+    also XML-escape docker_path and cluster name in ProgramArguments."""
+    import plistlib
+
+    import clawmetry.cli as cli
+
+    docker_bin = "/Users/R&D/bin/docker"
+    cluster_name = "openshell-cluster-a&b"
+
+    def _fake_run(cmd, *a, **k):
+        if cmd[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{cluster_name}\n")
+        if cmd[:2] == ["docker", "exec"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="sandbox-1\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("shutil.which", lambda name: docker_bin)
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "getuid", lambda: 501, raising=False)
+
+    cli._register_nemoclaw_sandbox_daemons()
+    plist_file = (
+        tmp_path / "Library" / "LaunchAgents" / "com.clawmetry.sandbox.sandbox-1.plist"
+    )
+    parsed = plistlib.loads(plist_file.read_bytes())
+    assert parsed["ProgramArguments"][0] == docker_bin
+    assert parsed["ProgramArguments"][2] == cluster_name
+
+
+def test_watchdog_render_plist_escapes_xml_log_and_shell_quotes_paths(tmp_path):
+    """watchdog._render_plist must XML-escape StandardOutPath/StandardErrorPath
+    and shell-quote APP/CLI/MARKER paths safely without expanding $ or breaking
+    on quotes."""
+    import plistlib
+
+    from clawmetry.watchdog import _render_plist
+
+    app_path = pathlib.Path('/Applications/Claw&Metry "$HOME".app')
+    runtime = tmp_path / 'R&D "$USER"'
+    venv_cli = runtime / "venv" / "bin" / "clawmetry"
+
+    xml = _render_plist(
+        app_path=app_path,
+        runtime_dir=runtime,
+        venv_clawmetry=venv_cli,
+    )
+    parsed = plistlib.loads(xml.encode("utf-8"))
+    expected_log = str(runtime / "watchdog.log")
+    assert parsed["StandardOutPath"] == expected_log
+    assert parsed["StandardErrorPath"] == expected_log
+
+    cmd = parsed["ProgramArguments"][2]
+    syntax = subprocess.run(["sh", "-n", "-c", cmd], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    # Verify assignments preserve literal $, &, and double quotes without expansion.
+    prefix = cmd.split("if [ ! -e", 1)[0]
+    probe = subprocess.run(
+        ["sh", "-c", f'{prefix} printf "%s\\n%s\\n%s\\n" "$APP" "$CLI" "$MARKER"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe.stdout.splitlines() == [str(app_path), str(venv_cli), str(runtime)]
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
