@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 import time
+from datetime import datetime
 
 from flask import Blueprint, jsonify, request
 from clawmetry.config import is_local_store_read_enabled
@@ -72,18 +73,36 @@ def _inventory_node_id() -> str:
         return ""
 
 
-def _detected_runtimes(node_id=None) -> list:
-    """Consume persisted collector observations, never request-time discovery."""
-    node_id = node_id or _inventory_node_id()
+def _inventory_heartbeat(node_id) -> dict:
+    """Read one current-node payload; expired billing is unavailable."""
     if not node_id:
-        return []
+        return {}
     try:
         rows = _ls_call("query_heartbeats", node_id=node_id, limit=1, include_data=True)
         if not rows or rows[0].get("node_id") != node_id:
-            return []
+            return {}
         data = rows[0].get("data")
         if not isinstance(data, dict) or data.get("node_id", node_id) != node_id:
-            return []
+            return {}
+        data = dict(data)
+        try:
+            at = datetime.fromisoformat(rows[0]["ts"].replace("Z", "+00:00")).timestamp()
+            fresh = 0 <= time.time() - at <= 90
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            fresh = False
+        billing = data.get("billing")
+        if not fresh or not isinstance(billing, dict) or billing.get("node_id", node_id) != node_id:
+            data.pop("billing", None)
+        return data
+    except Exception:
+        return {}
+
+
+def _detected_runtimes(node_id=None, *, heartbeat=None) -> list:
+    """Consume persisted collector observations, never request-time discovery."""
+    node_id = node_id or _inventory_node_id()
+    try:
+        data = _inventory_heartbeat(node_id) if heartbeat is None else heartbeat
         runtimes = data.get("detected_runtimes")
         if not isinstance(runtimes, list):
             return []
@@ -168,7 +187,8 @@ def _build_local_inventory():
     if not isinstance(agent_meta, dict):
         agent_meta = {}
     node_id = _inventory_node_id()
-    detected = _detected_runtimes(node_id)
+    heartbeat = _inventory_heartbeat(node_id)
+    detected = _detected_runtimes(node_id, heartbeat=heartbeat)
     # A fresh process observation can establish a row without saved sessions.
     runtime_summary = dict(runtime_summary)
     for row in detected:
@@ -199,6 +219,7 @@ def _build_local_inventory():
             node_id,
             live_by_rt=live_by_rt,
             probe_processes=False,
+            billing_payload=heartbeat.get("billing"),
         )
         return node_wide
     except Exception:

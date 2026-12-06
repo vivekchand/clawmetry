@@ -16,17 +16,18 @@ def local_roster(app_and_store, monkeypatch):
     monkeypatch.setattr(sync, '_outcomes_slice_for_snapshot', lambda **kw: {})
     monkeypatch.setattr(sync, '_collect_activity_counters_today', lambda **kw: {})
     monkeypatch.setattr(sync, '_build_tool_catalog_slice', lambda: {})
-    monkeypatch.setattr(sync, '_build_billing_payload', lambda *args: {})
     calls = []
+    monkeypatch.setattr(sync, '_build_billing_payload', lambda *args: calls.append('billing') or {})
+    monkeypatch.setattr(sync, 'load_config', lambda: calls.append('billing-config') or {})
     monkeypatch.setattr(registry, 'detect_all', lambda: calls.append('adapter') or [])
     monkeypatch.setattr(process_control, 'live_sessions', lambda: calls.append('process') or [])
     monkeypatch.setattr(runtime_presence, 'observed', lambda: calls.append('presence') or {})
     return app.test_client(), ls.get_store(), route, calls
 
 
-def _heartbeat(store, runtime, *, node='agent+test'):
+def _heartbeat(store, runtime, *, node='agent+test', **extra):
     store.ingest_heartbeat({'node_id': node, 'ts': _iso(time.time()),
-                            'detected_runtimes': [runtime]})
+                            'detected_runtimes': [runtime], **extra})
     _wait_flush(store)
 
 
@@ -34,7 +35,8 @@ def test_actual_route_uses_current_node_persisted_evidence_without_scans(local_r
     client, store, route, calls = local_roster
     observed_at = time.time() - 3
     _heartbeat(store, {'id': 'codex', 'label': 'Codex', 'sessions': 500,
-                       'presence': {'state': 'present', 'roles': ['cli'], 'observed_at': observed_at}})
+                       'presence': {'state': 'present', 'roles': ['cli'], 'observed_at': observed_at}},
+               billing={'node_id': 'agent+test', 'runtimes': {'codex': {'mode': 'metered', 'label': 'API'}}})
     # A newer heartbeat from another node must never supply this node's state.
     _heartbeat(store, {'id': 'codex', 'presence': {'state': 'not_observed',
                                                 'observed_at': time.time()}}, node='other-node')
@@ -50,6 +52,7 @@ def test_actual_route_uses_current_node_persisted_evidence_without_scans(local_r
     assert row['running'] is True and row['runningKnown'] is True
     assert row['presence'] == {'state': 'present', 'roles': ['cli'], 'observed_at': observed_at}
     assert row['sessions'] == 3  # Recorded sessions, not detected files or processes.
+    assert row['billingMode'] == 'metered' and row['billingLabel'] == 'API'
     assert queries == [{'node_id': 'agent+test', 'limit': 1, 'include_data': True}]
     assert calls == []
     assert client.get('/api/inventory').get_json()['processesLive'] is None
@@ -109,6 +112,15 @@ def test_fresh_process_without_sessions_is_visible_and_scoped(local_roster):
     assert body['agents'][0]['sessions'] == 0
     assert body['agents'][0]['running'] is True
     assert client.get('/api/inventory?runtime=cursor').get_json() == {'agents': [], 'total': 0}
+    assert calls == []
+
+
+def test_stale_heartbeat_billing_is_unknown_even_with_fresh_process_evidence(local_roster):
+    client, store, _, calls = local_roster
+    _heartbeat(store, {'id': 'codex', 'presence': {'state': 'present', 'observed_at': time.time()}},
+               ts=_iso(time.time() - 300), billing={'runtimes': {'codex': {'mode': 'subscription'}}})
+    row = client.get('/api/inventory').get_json()['agents'][0]
+    assert row['running'] is True and 'billingMode' not in row
     assert calls == []
 
 

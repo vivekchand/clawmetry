@@ -9564,6 +9564,12 @@ def record_local_heartbeat(config: dict) -> None:
         except Exception:
             pass  # Observation failure must not suppress daemon liveness.
         try:
+            billing = _build_billing_payload(config)
+            if billing:
+                payload["billing"] = billing
+        except Exception:
+            pass
+        try:
             h = store.health()
             payload["local_store"] = {
                 "engine":       h.get("engine"),
@@ -17763,6 +17769,9 @@ def _live_counts_by_runtime(session_rows):
     return out
 
 
+_INVENTORY_BILLING_UNSET = object()
+
+
 def _build_agent_inventory(
     runtime_summary,
     outcomes_by_rt,
@@ -17774,6 +17783,7 @@ def _build_agent_inventory(
     node_id,
     live_by_rt=None,
     probe_processes=True,
+    billing_payload=_INVENTORY_BILLING_UNSET,
 ):
     """Compose the Agent-Inventory roster from ALREADY-computed rollups.
 
@@ -17929,7 +17939,8 @@ def _build_agent_inventory(
         account_plan = None
         extra_24h = 0.0
         try:
-            _billing = _build_billing_payload(load_config() or {}) or {}
+            _billing = (_build_billing_payload(load_config() or {})
+                        if billing_payload is _INVENTORY_BILLING_UNSET else billing_payload) or {}
             account_plan = _billing.get("account_plan")
             _rt_billing = _billing.get("runtimes") or {}
             for a in agents:
