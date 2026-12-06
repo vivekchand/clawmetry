@@ -254,3 +254,53 @@ def test_windows_memory_usage_and_cpu_percent_use_prototyped_kernel32(monkeypatc
     state["times_ok"] = False
     assert sys_helpers.cpu_percent() is None
     assert len(state["dlls"]) == 1
+
+
+def test_sync_total_ram_gb_windows_uses_private_prototyped_windll(monkeypatch):
+    """sync._total_ram_gb() on Windows must use a private prototyped WinDLL
+    with explicit GlobalMemoryStatusEx argtypes/restype and check the BOOL
+    return value (never touching ctypes.windll.kernel32)."""
+    import ctypes
+    from ctypes import wintypes
+
+    import clawmetry.sync as sync
+
+    state = {"ok": True, "total_phys": 16 * (1024 ** 3), "dlls": []}
+
+    class _Fn:
+        def __init__(self):
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, ptr):
+            assert self.argtypes is not None and len(self.argtypes) == 1
+            assert self.restype is wintypes.BOOL
+            expected_struct = self.argtypes[0]._type_
+            st = ptr._obj
+            assert isinstance(st, expected_struct)
+            assert st.dwLength == ctypes.sizeof(expected_struct) == 64
+            if not state["ok"]:
+                return 0
+            st.ullTotalPhys = state["total_phys"]
+            return 1
+
+    class _FakeKernel32:
+        def __init__(self, name, use_last_error=False):
+            state["dlls"].append((name, use_last_error))
+            self.GlobalMemoryStatusEx = _Fn()
+
+    monkeypatch.setattr(sync.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sync, "_WIN_RAM_K32", None)
+    monkeypatch.setattr(ctypes, "WinDLL", _FakeKernel32, raising=False)
+    monkeypatch.setattr(ctypes, "windll", None, raising=False)
+
+    assert sync._total_ram_gb() == 16.0
+    assert sync._total_ram_gb() == 16.0
+    assert state["dlls"] == [("kernel32", True)]
+
+    state["ok"] = False
+    assert sync._total_ram_gb() == 0.0
+
+    state["ok"] = True
+    state["total_phys"] = 0
+    assert sync._total_ram_gb() == 0.0
