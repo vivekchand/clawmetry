@@ -1321,6 +1321,7 @@ jobs:
             tests/test_runtime_detection_snapshot.py \
             tests/test_runtime_presence.py \
             tests/test_runtime_presence_ui.py \
+            tests/test_local_inventory_presence.py \
             tests/test_detected_runtimes_no_phantom.py \
             tests/test_runtime_activity_status.py \
             tests/test_family_runtime_ingest.py \

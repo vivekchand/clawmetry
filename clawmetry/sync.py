@@ -9541,8 +9541,8 @@ def record_local_heartbeat(config: dict) -> None:
     ever-growing gap: a permanent red "Agent heartbeat SILENT for Nh" banner
     on a node whose daemon was running fine the whole time.
 
-    Kept deliberately small -- node identity, version, and local-store health.
-    The cloud payload's detection/telemetry fields are irrelevant offline.
+    Keep the bounded runtime observations available to local readers as well
+    as node identity, version and store health. No cloud egress is performed.
 
     NOTE: this makes the table an honest record of DAEMON liveness. It is
     still NOT a liveness gate for features -- see the standing rule in
@@ -9559,6 +9559,16 @@ def record_local_heartbeat(config: dict) -> None:
             "e2e": bool(config.get("encryption_key")),
             "local_only": True,
         }
+        try:
+            payload["detected_runtimes"] = _detect_runtimes_for_heartbeat()
+        except Exception:
+            pass  # Observation failure must not suppress daemon liveness.
+        try:
+            billing = _build_billing_payload(config)
+            if billing:
+                payload["billing"] = billing
+        except Exception:
+            pass
         try:
             h = store.health()
             payload["local_store"] = {
@@ -17759,6 +17769,9 @@ def _live_counts_by_runtime(session_rows):
     return out
 
 
+_INVENTORY_BILLING_UNSET = object()
+
+
 def _build_agent_inventory(
     runtime_summary,
     outcomes_by_rt,
@@ -17769,6 +17782,8 @@ def _build_agent_inventory(
     agent_meta,
     node_id,
     live_by_rt=None,
+    probe_processes=True,
+    billing_payload=_INVENTORY_BILLING_UNSET,
 ):
     """Compose the Agent-Inventory roster from ALREADY-computed rollups.
 
@@ -17802,6 +17817,9 @@ def _build_agent_inventory(
     They flow through here automatically and get their own roster row, identified
     by ``agent_type`` (the per-runtime no-leak slice scopes them by agent_type,
     not session prefix). The 12 session-prefix runtimes are unaffected.
+
+    Local request callers disable process probing and retain unknown process
+    counts. Their runtime observations come from the persisted heartbeat.
 
     Best-effort: never raises (any failure yields empty slices).
     """
@@ -17846,7 +17864,7 @@ def _build_agent_inventory(
             if rt == "openclaw":
                 # OpenClaw is the default session bucket and family detection
                 # never returns it — so its "detected" signal is either the
-                # adapter registry (dashboard-local roster) or real recorded
+                # persisted runtime observations or real recorded
                 # work. NEVER unconditional: that painted "OpenClaw detected"
                 # on machines that have no OpenClaw at all.
                 detected = ("openclaw" in det_by_name) or substance
@@ -17921,7 +17939,8 @@ def _build_agent_inventory(
         account_plan = None
         extra_24h = 0.0
         try:
-            _billing = _build_billing_payload(load_config() or {}) or {}
+            _billing = (_build_billing_payload(load_config() or {})
+                        if billing_payload is _INVENTORY_BILLING_UNSET else billing_payload) or {}
             account_plan = _billing.get("account_plan")
             _rt_billing = _billing.get("runtimes") or {}
             for a in agents:
@@ -17950,13 +17969,14 @@ def _build_agent_inventory(
         procs_by_rt = {}
         procs_total = None
         try:
-            from clawmetry import process_control as _pc
-            _live_procs = _pc.live_sessions() or []
-            procs_total = len(_live_procs)
-            for _p in _live_procs:
-                _rt = str((_p or {}).get("runtime") or "").strip().lower()
-                if _rt:
-                    procs_by_rt[_rt] = procs_by_rt.get(_rt, 0) + 1
+            if probe_processes:
+                from clawmetry import process_control as _pc
+                _live_procs = _pc.live_sessions() or []
+                procs_total = len(_live_procs)
+                for _p in _live_procs:
+                    _rt = str((_p or {}).get("runtime") or "").strip().lower()
+                    if _rt:
+                        procs_by_rt[_rt] = procs_by_rt.get(_rt, 0) + 1
         except Exception as _pe:
             # Unknown is not zero: a reader must not turn a failed probe into
             # "no agents are running".

@@ -23,6 +23,10 @@ slice; this handler is the cold floor.
 """
 from __future__ import annotations
 
+import math
+import time
+from datetime import datetime
+
 from flask import Blueprint, jsonify, request
 from clawmetry.config import is_local_store_read_enabled
 
@@ -61,14 +65,77 @@ def _daemon_running() -> bool:
         return False
 
 
-def _detected_runtimes() -> list:
+def _inventory_node_id() -> str:
     try:
-        from clawmetry.adapters import registry
-        return [
-            r.to_dict()
-            for r in registry.detect_all()
-            if getattr(r, "detected", False)
-        ]
+        # The daemon uses this configured identity for heartbeat persistence.
+        # LocalStore and its RPC proxy have no private _node_id accessor.
+        from clawmetry.sync import load_config
+        node_id = load_config().get("node_id")
+        return node_id if isinstance(node_id, str) else ""
+    except Exception:
+        return ""
+
+
+def _inventory_heartbeat(node_id) -> dict:
+    """Read one current-node payload; expired billing is unavailable."""
+    if not node_id:
+        return {}
+    try:
+        rows = _ls_call("query_heartbeats", node_id=node_id, limit=1, include_data=True)
+        if not rows or rows[0].get("node_id") != node_id:
+            return {}
+        data = rows[0].get("data")
+        if not isinstance(data, dict) or data.get("node_id", node_id) != node_id:
+            return {}
+        data = dict(data)
+        try:
+            at = datetime.fromisoformat(rows[0]["ts"].replace("Z", "+00:00")).timestamp()
+            fresh = 0 <= time.time() - at <= 90
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            fresh = False
+        billing = data.get("billing")
+        if not fresh or not isinstance(billing, dict) or billing.get("node_id", node_id) != node_id:
+            data.pop("billing", None)
+        return data
+    except Exception:
+        return {}
+
+
+def _detected_runtimes(node_id=None, *, heartbeat=None) -> list:
+    """Consume persisted collector observations, never request-time discovery."""
+    node_id = node_id or _inventory_node_id()
+    try:
+        data = _inventory_heartbeat(node_id) if heartbeat is None else heartbeat
+        runtimes = data.get("detected_runtimes")
+        if not isinstance(runtimes, list):
+            return []
+        detected = []
+        now = time.time()
+        for row in runtimes[:100]:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+                continue
+            original = row.get("presence")
+            original = original if isinstance(original, dict) else {}
+            at = original.get("observed_at")
+            numeric = isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+            fresh = numeric and 0 <= now - at <= 90
+            state = original.get("state") if fresh else "unknown"
+            if state not in ("present", "not_observed", "unknown"):
+                state = "unknown"
+            roles = original.get("roles")
+            roles = [r for r in roles if r in ("app", "cli", "service")] if isinstance(roles, list) and state == "present" else []
+            try:
+                sessions = max(0, int(row.get("sessions") or 0))
+            except (TypeError, ValueError, OverflowError):
+                sessions = 0
+            detected.append({
+                "name": row["id"], "displayName": row.get("label") or row["id"],
+                "sessionCount": sessions, "dataPresent": sessions > 0,
+                "running": state == "present" if state != "unknown" else None,
+                "runningKnown": state != "unknown",
+                "presence": {"state": state, "roles": roles, "observed_at": at if numeric else None},
+            })
+        return detected
     except Exception:
         return []
 
@@ -104,16 +171,6 @@ def _build_local_inventory():
         except Exception:
             continue
 
-    # Detected family runtimes (display name / running / workspace).
-    try:
-        from clawmetry.adapters import registry
-        detected = [
-            r.to_dict() for r in registry.detect_all()
-            if getattr(r, "detected", False)
-        ]
-    except Exception:
-        detected = []
-
     # Node-wide tool provenance + eval summary (header strip, NOT per-row).
     tool_groups = {}
     eval_summary = {}
@@ -132,12 +189,14 @@ def _build_local_inventory():
     agent_meta = _ls_call("query_agent_meta") or {}
     if not isinstance(agent_meta, dict):
         agent_meta = {}
-    node_id = ""
-    try:
-        from clawmetry import local_store
-        node_id = local_store.get_store(read_only=True)._node_id()
-    except Exception:
-        node_id = ""
+    node_id = _inventory_node_id()
+    heartbeat = _inventory_heartbeat(node_id)
+    detected = _detected_runtimes(node_id, heartbeat=heartbeat)
+    # A fresh process observation can establish a row without saved sessions.
+    runtime_summary = dict(runtime_summary)
+    for row in detected:
+        if row["presence"]["state"] == "present":
+            runtime_summary.setdefault(row["name"], {"sessions": 0})
 
     # Recency liveness, read from the SAME typed sessions table
     # ``/api/live-sessions`` uses so the Agents tab and the Home hero can never
@@ -162,6 +221,8 @@ def _build_local_inventory():
             agent_meta,
             node_id,
             live_by_rt=live_by_rt,
+            probe_processes=False,
+            billing_payload=heartbeat.get("billing"),
         )
         return node_wide
     except Exception:
@@ -185,26 +246,6 @@ def api_inventory():
         # the UI can render an honest "daemon not ingesting yet" state instead
         # of the misleading "No agents yet" copy (issue #3917).
         detected = _detected_runtimes()
-        if not detected:
-            # The adapter registry only knows the runtimes whose adapters are
-            # loaded — on a fresh self-host install the pro plugin (Claude
-            # Code, Cursor, ...) is not importable yet, so a machine covered
-            # in Claude Code sessions still detected NOTHING here and the UI
-            # fell back to the generic "No agents yet" copy (live-hit
-            # 2026-08-02). The lite detector filesystem-scans instead, so it
-            # sees paid runtimes before the pro wheel lands.
-            try:
-                import dashboard as _d
-                detected = [
-                    {
-                        "name": r.get("id", ""),
-                        "displayName": r.get("label") or r.get("id", ""),
-                        "sessions": r.get("sessions", 0),
-                    }
-                    for r in (_d._detect_other_runtimes_lite() or [])
-                ]
-            except Exception:
-                detected = []
         if detected:
             return jsonify({
                 "agents": [],
