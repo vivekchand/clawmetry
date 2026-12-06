@@ -127,6 +127,7 @@ def test_today_tile_estimates_usage_without_inventing_a_subscription_invoice(pla
     code = "\n".join([
         "var inv = " + json.dumps({"accountPlan": plan, "extraCost24hUsd": extra}) + ";",
         "var totalCost24h = 1121.38; var shown = {};",
+        "var selectedApp = null;",  # This case exercises the all-runtimes tile.
         "var subtitle = {textContent: '', style: {}};",
         "var document = {getElementById: () => subtitle};",
         "function setTxt(id, value) { shown[id] = value; }",
