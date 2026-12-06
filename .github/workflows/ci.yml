@@ -1373,6 +1373,7 @@ jobs:
             tests/test_process_control_windows.py \
             tests/test_chatgpt_desktop_coverage.py \
             tests/test_fleet_install.py \
+            tests/test_daemon_registration.py \
             tests/test_detector_incident_delivery.py \
             tests/test_blocked_agent_always_notifies.py \
             tests/test_desktop_notify_clickable.py \
