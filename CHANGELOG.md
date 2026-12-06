@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Fixed: distinguish current runtime processes from saved history (#6881)
+
+- Publish fresh process observations separately from saved sessions and recorded activity. An open app or background process does not establish model work.
+- Keep process status unknown when a check is incomplete or unsupported. Exclude operating-system and runtime helper processes, and refresh process identities before each uncached scan.
+- Keep expired, future and legacy observations from claiming current presence in the Agents roster and runtime selector. Last-seen tooltips describe recorded session age.
+- Verified focused detection and actual renderer regressions, independent review and required CI on Linux, macOS and Windows. The matching Cloud presentation and an updated collector are required for hosted observations.
+
 ### Fixed: scope robot sharing and recover aborted collector writes (#6875)
 
 - Bind optional Roborock cloud status sharing to the exact upload account, computer and endpoint. Local records stay private by default.
