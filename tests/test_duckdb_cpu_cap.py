@@ -130,3 +130,70 @@ def test_physical_ram_is_known_on_this_platform():
     ls = _reload_store()
     ram = ls._physical_ram_bytes()
     assert ram is None or ram > 256 * 1024 ** 2
+
+
+def test_windows_physical_ram_uses_private_prototyped_windll_without_colliding_with_sync(
+    monkeypatch,
+):
+    """local_store._physical_ram_bytes() and sync._total_ram_gb() must each use
+    a private WinDLL('kernel32', use_last_error=True) with explicit
+    GlobalMemoryStatusEx prototypes rather than mutating ctypes.windll.kernel32,
+    where distinct local _MemStatus classes raised ctypes.ArgumentError."""
+    import ctypes
+    from ctypes import wintypes
+
+    import clawmetry.sync as sync
+
+    ls = _reload_store()
+    state = {"ok": True, "total_phys": 32 * GB, "dlls": []}
+
+    class _Fn:
+        def __init__(self):
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, ptr):
+            assert self.argtypes is not None and len(self.argtypes) == 1
+            assert self.restype is wintypes.BOOL
+            # Enforce strict pointer-type check matching real ctypes argtypes.
+            expected_struct = self.argtypes[0]._type_
+            st = ptr._obj
+            assert isinstance(st, expected_struct)
+            assert st.dwLength == ctypes.sizeof(expected_struct) == 64
+            if not state["ok"]:
+                return 0
+            st.ullTotalPhys = state["total_phys"]
+            return 1
+
+    class _FakeKernel32:
+        def __init__(self, name, use_last_error=False):
+            state["dlls"].append((name, use_last_error))
+            self.GlobalMemoryStatusEx = _Fn()
+
+    monkeypatch.setattr(
+        ls.os, "sysconf", lambda name: (_ for _ in ()).throw(OSError("no sysconf")), raising=False
+    )
+    monkeypatch.setattr(ls.sys, "platform", "win32")
+    monkeypatch.setattr(ls, "_WIN_MEM_K32", None)
+    monkeypatch.setattr(sync.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sync, "_WIN_RAM_K32", None)
+    monkeypatch.setattr(ctypes, "WinDLL", _FakeKernel32, raising=False)
+    # Fail loudly if either caller touches the global ctypes.windll cache.
+    monkeypatch.setattr(ctypes, "windll", None, raising=False)
+
+    assert ls._physical_ram_bytes() == 32 * GB
+    assert sync._total_ram_gb() == 32.0
+    # Cached handles are reused across repeated calls (one private WinDLL per module).
+    assert ls._physical_ram_bytes() == 32 * GB
+    assert sync._total_ram_gb() == 32.0
+    assert state["dlls"] == [("kernel32", True), ("kernel32", True)]
+
+    # Zero total or API failure returns None / 0.0 cleanly.
+    state["total_phys"] = 0
+    assert ls._physical_ram_bytes() is None
+    assert sync._total_ram_gb() == 0.0
+
+    state["total_phys"] = 32 * GB
+    state["ok"] = False
+    assert ls._physical_ram_bytes() is None
+    assert sync._total_ram_gb() == 0.0
