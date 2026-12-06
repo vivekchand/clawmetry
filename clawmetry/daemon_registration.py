@@ -78,10 +78,12 @@ def register_launchd(config: dict) -> bool:
     """macOS: install + bootstrap a launchd agent with KeepAlive."""
     import pathlib
     import subprocess
+    from xml.sax.saxutils import escape
 
     label = "com.clawmetry.sync"
     plist_path = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
-    python = sys.executable
+    python_xml = escape(sys.executable)
+    log_xml = escape(_log_file_path())
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -89,7 +91,7 @@ def register_launchd(config: dict) -> bool:
     <key>Label</key>             <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{python}</string>
+        <string>{python_xml}</string>
         <string>-m</string>
         <string>clawmetry.sync</string>
     </array>
@@ -99,27 +101,36 @@ def register_launchd(config: dict) -> bool:
     </dict>
     <key>RunAtLoad</key>         <true/>
     <key>KeepAlive</key>         <true/>
-    <key>StandardOutPath</key>   <string>{_log_file_path()}</string>
-    <key>StandardErrorPath</key> <string>{_log_file_path()}</string>
+    <key>StandardOutPath</key>   <string>{log_xml}</string>
+    <key>StandardErrorPath</key> <string>{log_xml}</string>
     <key>ThrottleInterval</key>  <integer>30</integer>
 </dict>
 </plist>"""
     try:
         plist_path.parent.mkdir(parents=True, exist_ok=True)
-        plist_path.write_text(plist)
+        plist_path.write_text(plist, encoding="utf-8")
         uid = os.getuid()
         r = subprocess.run(
             ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
             capture_output=True, check=False, timeout=8,
         )
-        if r.returncode != 0:
-            subprocess.run(
-                ["launchctl", "load", "-w", str(plist_path)],
-                capture_output=True, check=False, timeout=8,
-            )
-        return True
+        if r.returncode == 0:
+            return True
+        r2 = subprocess.run(
+            ["launchctl", "load", "-w", str(plist_path)],
+            capture_output=True, check=False, timeout=8,
+        )
+        return r2.returncode == 0 or _is_sync_running()
     except Exception:
         return False
+
+
+def _systemd_quote_arg(arg: str) -> str:
+    """Quote an ExecStart token for systemd when it contains whitespace or quotes."""
+    if any(ch.isspace() or ch in '"\\' for ch in arg):
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return arg
 
 
 def register_systemd(config: dict) -> bool:
@@ -146,7 +157,7 @@ Description=ClawMetry Cloud Sync Daemon
 After=network.target
 
 [Service]
-ExecStart={python} -m clawmetry.sync
+ExecStart={_systemd_quote_arg(python)} -m clawmetry.sync
 Environment=CLAWMETRY_ENABLE_WS_TAP=1
 {extra_unit}Restart=always
 RestartSec=30
@@ -185,33 +196,24 @@ WantedBy={wanted_by}
 WINDOWS_TASK_NAME = "ClawMetrySyncDaemon"
 
 
-def register_windows_task(config: dict) -> bool:
-    """Windows: register a Scheduled Task that runs the daemon at logon and
-    restarts it on failure, matching launchd KeepAlive / systemd
-    Restart=always. Windows has no user-mode equivalent of a supervised
-    service short of Task Scheduler; without this, nothing brings the daemon
-    back after a reboot or logoff, so a node silently stops polling PyPI
-    until someone manually relaunches ``clawmetry``.
-    """
-    import subprocess
-    import tempfile
+def build_windows_task_xml(python: str | None = None) -> str:
+    """Build Task Scheduler 1.2 XML for the per-user sync daemon task."""
+    from xml.sax.saxutils import escape
 
-    python = sys.executable
-    # pythonw would hide console output entirely; use the same interpreter
-    # the rest of the daemon-registration paths use so `-m clawmetry.sync`
-    # behaves identically to a manual launch.
-    command = f'"{python}" -m clawmetry.sync'
-    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+    interpreter = python or sys.executable
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
     </LogonTrigger>
   </Triggers>
-  <Principal>
-    <LogonType>InteractiveToken</LogonType>
-    <RunLevel>LeastPrivilege</RunLevel>
-  </Principal>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -223,13 +225,30 @@ def register_windows_task(config: dict) -> bool:
     </RestartOnFailure>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
   </Settings>
-  <Actions>
+  <Actions Context="Author">
     <Exec>
-      <Command>{python}</Command>
+      <Command>{escape(interpreter)}</Command>
       <Arguments>-m clawmetry.sync</Arguments>
     </Exec>
   </Actions>
 </Task>"""
+
+
+def register_windows_task(config: dict) -> bool:
+    """Windows: register a Scheduled Task that runs the daemon at logon and
+    restarts it on failure, matching launchd KeepAlive / systemd
+    Restart=always. Windows has no user-mode equivalent of a supervised
+    service short of Task Scheduler; without this, nothing brings the daemon
+    back after a reboot or logoff, so a node silently stops polling PyPI
+    until someone manually relaunches ``clawmetry``.
+    """
+    import subprocess
+    import tempfile
+
+    # pythonw would hide console output entirely; use the same interpreter
+    # the rest of the daemon-registration paths use so `-m clawmetry.sync`
+    # behaves identically to a manual launch.
+    xml = build_windows_task_xml(sys.executable)
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".xml", delete=False, encoding="utf-16"
@@ -292,7 +311,7 @@ def start_background_subprocess() -> bool:
     import shutil
     cmd = (
         ["setsid", sys.executable, sync_script]
-        if shutil.which("setsid")
+        if os.name != "nt" and shutil.which("setsid")
         else [sys.executable, sync_script]
     )
     spawn_kwargs = {"stdin": subprocess.DEVNULL, "close_fds": True}

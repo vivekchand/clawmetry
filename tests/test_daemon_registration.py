@@ -126,8 +126,9 @@ def test_register_systemd_bounds_every_subprocess_call(monkeypatch, tmp_path):
         assert kwargs.get("timeout") is not None, f"no timeout on {cmd}"
 
 
-def test_register_launchd_bounds_every_subprocess_call(monkeypatch):
+def test_register_launchd_bounds_every_subprocess_call(monkeypatch, tmp_path):
     monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     calls = []
 
     def _run(cmd, *a, **k):
@@ -136,8 +137,9 @@ def test_register_launchd_bounds_every_subprocess_call(monkeypatch):
 
     monkeypatch.setattr("subprocess.run", _run)
     monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(dreg, "_is_sync_running", lambda: False)
 
-    dreg.register_launchd({})
+    assert dreg.register_launchd({}) is False
 
     assert len(calls) == 2, "bootstrap + the load -w fallback"
     for cmd, kwargs in calls:
@@ -236,3 +238,134 @@ def test_daemon_supervised_detects_windows_task(monkeypatch):
     monkeypatch.setattr("clawmetry.daemon_registration.windows_task_registered",
                          lambda: False)
     assert uc._daemon_supervised() is False
+
+
+def test_register_windows_task_emits_valid_schema_principals_and_escapes_command(
+    monkeypatch,
+):
+    """Windows Task Scheduler 1.2 rejects a bare <Principal> directly under <Task>
+    with 'The task XML is malformed. (1,2):Task:Principal'. It must be wrapped
+    in <Principals><Principal id="Author"> linked via <Actions Context="Author">,
+    and <Command> must XML-escape interpreter paths containing '&'."""
+    import xml.etree.ElementTree as ET
+
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    python_path = r"C:\Users\R&D Team\venv\Scripts\python.exe"
+    written = {}
+
+    class _FH:
+        name = "/tmp/fake-task-schema.xml"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def write(self, content):
+            written["xml"] = content
+
+    monkeypatch.setattr(dreg.sys, "executable", python_path)
+    monkeypatch.setattr("tempfile.NamedTemporaryFile", lambda **k: _FH())
+    monkeypatch.setattr("subprocess.run", lambda cmd, *a, **k: _Res(0))
+    monkeypatch.setattr(os, "remove", lambda p: None)
+
+    assert dreg.register_windows_task({}) is True
+    raw_xml = written["xml"]
+    assert "R&amp;D Team" in raw_xml
+
+    root = ET.fromstring(raw_xml.split("?>", 1)[1])
+    assert root.find("t:Principal", ns) is None, "bare <Principal> is invalid Task 1.2 XML"
+    principal = root.find("t:Principals/t:Principal", ns)
+    assert principal is not None
+    assert principal.attrib.get("id") == "Author"
+    assert principal.findtext("t:LogonType", namespaces=ns) == "InteractiveToken"
+    assert principal.findtext("t:RunLevel", namespaces=ns) == "LeastPrivilege"
+
+    actions = root.find("t:Actions", ns)
+    assert actions is not None
+    assert actions.attrib.get("Context") == "Author"
+    assert actions.findtext("t:Exec/t:Command", namespaces=ns) == python_path
+    assert actions.findtext("t:Exec/t:Arguments", namespaces=ns) == "-m clawmetry.sync"
+
+
+def test_register_launchd_escapes_xml_paths_and_reports_launchctl_failure(
+    monkeypatch, tmp_path
+):
+    """register_launchd must XML-escape interpreter/log paths into valid plist
+    XML and return False when both launchctl bootstrap and load fail and no
+    daemon is running."""
+    import plistlib
+
+    py_path = "/Users/R&D/venv/bin/python"
+    log_path = "/Users/R&D/.clawmetry/sync.log"
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(dreg.sys, "executable", py_path)
+    monkeypatch.setattr(dreg, "_log_file_path", lambda: log_path)
+    monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(dreg, "_is_sync_running", lambda: False)
+    monkeypatch.setattr("subprocess.run", lambda cmd, *a, **k: _Res(1))
+
+    assert dreg.register_launchd({}) is False
+
+    plist_file = tmp_path / "Library" / "LaunchAgents" / "com.clawmetry.sync.plist"
+    parsed = plistlib.loads(plist_file.read_bytes())
+    assert parsed["ProgramArguments"] == [py_path, "-m", "clawmetry.sync"]
+    assert parsed["StandardOutPath"] == log_path
+    assert parsed["StandardErrorPath"] == log_path
+
+    # Succeeds when launchctl bootstrap succeeds or fallback load succeeds.
+    monkeypatch.setattr("subprocess.run", lambda cmd, *a, **k: _Res(0))
+    assert dreg.register_launchd({}) is True
+
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda cmd, *a, **k: _Res(0 if "load" in cmd else 1),
+    )
+    assert dreg.register_launchd({}) is True
+
+
+def test_register_systemd_quotes_python_path_with_spaces(monkeypatch, tmp_path):
+    """systemd splits unquoted ExecStart on whitespace; paths with spaces must
+    be quoted while ordinary paths stay unquoted."""
+    monkeypatch.setattr(dreg, "_is_root", lambda: False)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+    monkeypatch.setattr("subprocess.run", lambda cmd, *a, **k: _Res(0, "active"))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    spaced = "/home/alice/my dir/.venv/bin/python"
+    monkeypatch.setattr(dreg.sys, "executable", spaced)
+    assert dreg.register_systemd({}) is True
+    unit_file = tmp_path / ".config" / "systemd" / "user" / "clawmetry-sync.service"
+    assert f'ExecStart="{spaced}" -m clawmetry.sync' in unit_file.read_text()
+
+    plain = "/usr/bin/python3"
+    monkeypatch.setattr(dreg.sys, "executable", plain)
+    assert dreg.register_systemd({}) is True
+    assert f"ExecStart={plain} -m clawmetry.sync" in unit_file.read_text()
+
+
+def test_start_background_subprocess_skips_setsid_on_windows(monkeypatch, tmp_path):
+    """Windows hosts with Git Bash / MSYS2 setsid.exe on PATH must not wrap
+    the detached sync daemon in POSIX setsid."""
+    import subprocess as _sp
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(dreg, "os", type("_WinOS", (), {"name": "nt"})())
+    monkeypatch.setattr("shutil.which", lambda name: r"C:\Git\usr\bin\setsid.exe")
+    monkeypatch.setattr(_sp, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(_sp, "CREATE_NEW_PROCESS_GROUP", 0x00000200, raising=False)
+
+    launched = {}
+
+    def _fake_popen(cmd, **kwargs):
+        launched["cmd"] = cmd
+        launched["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr("subprocess.Popen", _fake_popen)
+    assert dreg.start_background_subprocess() is True
+    assert launched["cmd"][0] == dreg.sys.executable
+    assert "setsid" not in launched["cmd"][0].lower()
+    assert launched["kwargs"]["creationflags"] == (0x08000000 | 0x00000200)
