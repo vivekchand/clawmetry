@@ -24603,6 +24603,34 @@ def _build_node_activity_snapshot() -> dict:
                 "reason": "Node observations are not available yet."}
 
 
+def _snapshot_dlq_payload(payload: dict) -> dict:
+    """Keep grant-only robot data out of account-independent retry storage.
+
+    The next fresh snapshot rechecks its uploader's grant. Preserve normal
+    robot runs and other snapshot fields without changing the source slice.
+    """
+    robotics = payload.get('robotics')
+    if not isinstance(robotics, dict) or not isinstance(robotics.get('runs'), list):
+        return payload
+    def private(run):
+        if not isinstance(run, dict):
+            return False
+        start = run.get('start') or {}
+        if not isinstance(start, dict):
+            return False
+        data = start.get('data', start)
+        flag = data.get('local_only') if isinstance(data, dict) else None
+        return flag is True or flag == 'true'
+    result = dict(payload)
+    safe = dict(robotics)
+    safe['runs'] = [run for run in robotics['runs'] if not private(run)]
+    sharing = robotics.get('cloud_sharing')
+    if isinstance(sharing, dict):
+        safe['cloud_sharing'] = dict(sharing, roborock_status=False)
+    result['robotics'] = safe
+    return result
+
+
 def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
     """Push system info + subagent data as encrypted snapshot.
 
@@ -25676,7 +25704,11 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
     try:
         from clawmetry.extensions import call as _robotics_snapshot
         from clawmetry.local_store import get_store as _robotics_store
-        _robotics_slice = _robotics_snapshot("robotics.snapshot", {"store": _robotics_store()})
+        # This context is private to the extension, never part of the payload.
+        # Use the actual upload variables, not a separately reread config file.
+        _robotics_slice = _robotics_snapshot("robotics.snapshot", {
+            "store": _robotics_store(), "cloud_scope": {
+                "api_key": api_key, "node_id": node_id, "endpoint": INGEST_URL}})
         if _robotics_slice is not None:
             payload["robotics"] = _robotics_slice
     except Exception as _robotics_error:
@@ -25825,7 +25857,7 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
             _dlq_enqueue_encryption_failure(
                 kind="system_snapshot",
                 endpoint="/ingest/system-snapshot",
-                payload=payload,
+                payload=_snapshot_dlq_payload(payload),
                 node_id=node_id,
                 error=str(_enc_e),
             )

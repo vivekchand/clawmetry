@@ -223,6 +223,52 @@ def test_the_flush_path_attempts_recovery_and_retries_the_batch(store, monkeypat
         "SELECT COUNT(*) FROM events WHERE id='queued'").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize('statement', ['BEGIN', 'INSERT'])
+def test_aborted_transaction_reopens_without_losing_the_queued_batch(store, monkeypatch, statement):
+    ls, st = store
+    before_indexes, before_limit = _index_names(st), _limit_gib(st)
+    generation = st._conn_generation
+    monkeypatch.setattr(st, '_rebuild_indexes_locked', lambda: pytest.fail('must not rebuild indexes'))
+    st._conn = _PoisonedConn(st._conn, 'TransactionContext Error: Current transaction is aborted (please ROLLBACK)', match=statement, times=99)
+    st.ingest({'id':'aborted-queued','node_id':'n1','agent_type':'codex',
+               'session_id':'s1','event_type':'tool_call','ts':1.0})
+    st.flush()
+    assert st._conn.execute("SELECT id FROM events WHERE id='aborted-queued'").fetchall() == [('aborted-queued',)]
+    assert not st._ring
+    assert st._conn_generation == generation + 1
+    assert ls._oom_bumps == 0 and _limit_gib(st) == before_limit
+    assert _index_names(st) == before_indexes
+    assert st.recover_invalidated_db(RuntimeError('Current transaction is aborted'), seen_generation=generation) is True
+    assert st._conn_generation == generation + 1
+
+
+@pytest.mark.parametrize('failed_open', [True, False])
+def test_aborted_reopen_failure_or_cooldown_keeps_the_queue(store, monkeypatch, failed_open, caplog):
+    ls, st = store
+    error = RuntimeError('Current transaction is aborted (please ROLLBACK)')
+    if not failed_open:
+        assert st.recover_invalidated_db(error) is True
+    else:
+        monkeypatch.setattr(ls, '_open_connection', lambda **kwargs: (_ for _ in ()).throw(RuntimeError('test reopen failed')))
+    generation = st._conn_generation
+    monkeypatch.setattr(st, '_rebuild_indexes_locked', lambda: pytest.fail('must not rebuild indexes'))
+    st._conn = _PoisonedConn(st._conn, str(error), match='BEGIN', times=99)
+    st.ingest({'id':'still-queued','node_id':'n1','agent_type':'codex',
+               'session_id':'s1','event_type':'tool_call','ts':1.0})
+    with pytest.raises(RuntimeError, match='Current transaction is aborted'):
+        st.flush()
+    assert len(st._ring) == 1
+    assert st._conn_generation == generation and ls._oom_bumps == 0
+    assert 'almost always a corrupt index' not in caplog.text
+
+
+def test_aborted_classifier_does_not_confuse_ordinary_sql_errors(store):
+    ls, _ = store
+    assert ls._is_fatal_db_state(RuntimeError('Current transaction is aborted (please ROLLBACK)')) is True
+    assert ls._is_aborted_transaction(RuntimeError('Parser Error: syntax error')) is False
+    assert ls._is_aborted_transaction(RuntimeError('Out of Memory')) is False
+
+
 def test_a_non_fatal_error_does_not_trigger_a_rebuild(store, monkeypatch):
     """Dropping every index is cheap but not free. An ordinary contended
     write must keep using the existing retry/backoff instead."""
