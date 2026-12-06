@@ -745,6 +745,7 @@ def _win_all_procs() -> List[Tuple[int, int, int]]:
         # widths rather than -1.
         if (not snapshot or snapshot == 0xFFFFFFFF
                 or snapshot == 0xFFFFFFFFFFFFFFFF):
+            snapshot = None
             return rows
         entry = _PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
@@ -1480,8 +1481,16 @@ def _own_pgid() -> int:
 def _signal_pid(pid: int, sig: int) -> bool:
     """Send ``sig`` to a single pid. Returns True on success, swallows the
     'already dead' / permission cases into False without raising."""
+    if pid is None or isinstance(pid, bool):
+        return False
     try:
-        os.kill(int(pid), sig)
+        pid_int = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, sig)
         return True
     except ProcessLookupError:
         return False

@@ -308,3 +308,59 @@ def test_copilot_cli_sessions_keep_their_controls(monkeypatch):
     # A CLI id that merely CONTAINS the marker is still a CLI id.
     assert pc.is_copilot_editor_session("copilot:42ddf424-vscode-x") is False
     assert pc.is_copilot_editor_session("") is False
+
+
+@pytest.mark.parametrize("raw_pid", ["0", "-1", "-42", "1"])
+def test_stop_proxy_refuses_nonpositive_init_and_self_pids(
+    monkeypatch, tmp_path, raw_pid
+):
+    """A corrupt proxy.pid containing 0, -1, 1, or our own PID must never be
+    passed to os.kill (which would signal our process group, every user
+    process, init, or ourselves)."""
+    import os
+    from clawmetry import proxy
+
+    pid_file = tmp_path / "proxy.pid"
+    monkeypatch.setattr(proxy, "PROXY_PID_FILE", pid_file)
+    killed = []
+    monkeypatch.setattr(proxy.os, "kill", lambda p, s: killed.append((p, s)))
+
+    for candidate in (raw_pid, str(os.getpid())):
+        pid_file.write_text(candidate, encoding="utf-8")
+        assert proxy.stop_proxy() is False
+        assert not pid_file.exists()
+    assert killed == []
+
+    # Valid external PID still receives SIGTERM and unlinks the file.
+    pid_file.write_text("424242", encoding="utf-8")
+    assert proxy.stop_proxy() is True
+    assert killed == [(424242, 15)]
+    assert not pid_file.exists()
+
+
+def test_run_proxy_cleanup_preserves_replacement_pid_file(monkeypatch, tmp_path):
+    """run_proxy's finally block must only unlink PROXY_PID_FILE if it still
+    belongs to this process, never clobbering a replacement proxy's PID file."""
+    import os
+    import sys
+    import types
+    from clawmetry import proxy
+
+    pid_file = tmp_path / "proxy.pid"
+    monkeypatch.setattr(proxy, "PROXY_PID_FILE", pid_file)
+    monkeypatch.setattr(proxy, "create_proxy_app", lambda cfg: object())
+
+    # Case 1: replacement proxy overwrote proxy.pid before we exit -> keep it.
+    fake_waitress = types.SimpleNamespace(
+        serve=lambda app, **kw: pid_file.write_text("999999", encoding="utf-8")
+    )
+    monkeypatch.setitem(sys.modules, "waitress", fake_waitress)
+    proxy.run_proxy(proxy.ProxyConfig())
+    assert pid_file.read_text(encoding="utf-8") == "999999"
+
+    # Case 2: proxy.pid still holds our own PID -> remove cleanly on exit.
+    fake_waitress_self = types.SimpleNamespace(serve=lambda app, **kw: None)
+    monkeypatch.setitem(sys.modules, "waitress", fake_waitress_self)
+    proxy.run_proxy(proxy.ProxyConfig())
+    assert not pid_file.exists()
+    assert os.getpid() > 1

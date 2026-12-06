@@ -2686,8 +2686,14 @@ def run_proxy(config: ProxyConfig = None, foreground: bool = True) -> None:
     except ImportError:
         app.run(host=config.host, port=config.port, threaded=True)
     finally:
-        if PROXY_PID_FILE.exists():
-            PROXY_PID_FILE.unlink(missing_ok=True)
+        try:
+            if (
+                PROXY_PID_FILE.exists()
+                and PROXY_PID_FILE.read_text().strip() == str(os.getpid())
+            ):
+                PROXY_PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def stop_proxy() -> bool:
@@ -2697,6 +2703,9 @@ def stop_proxy() -> bool:
 
     try:
         pid = int(PROXY_PID_FILE.read_text().strip())
+        if pid <= 1 or pid == os.getpid():
+            PROXY_PID_FILE.unlink(missing_ok=True)
+            return False
         # Windows raises plain OSError (winerror 87) for a dead pid, which
         # ProcessLookupError does not catch — a stale pid file crashed
         # stop_proxy there. OSError covers both subclasses on POSIX too.
