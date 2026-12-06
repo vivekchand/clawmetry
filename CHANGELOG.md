@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Fixed: use persisted runtime observations in the local Agents roster (#6885)
+
+- Read runtime observations from the current node's saved collector heartbeat. Keep original timestamps and report unknown status when evidence is missing, invalid or expired.
+- Resolve node identity from the real configuration. An absent identity cannot select another node's heartbeat, and a fresh process observation can show a runtime with no saved sessions.
+- Use saved billing metadata and skip process and adapter discovery in local inventory requests. Local-only collector heartbeats persist the same evidence without Cloud egress.
+- Verified actual route and temporary-store regressions, independent review and required CI on Linux, macOS and Windows. Update the installed collector and dashboard to use this local correction.
+
 ### Fixed: distinguish current runtime processes from saved history (#6881)
 
 - Publish fresh process observations separately from saved sessions and recorded activity. An open app or background process does not establish model work.
