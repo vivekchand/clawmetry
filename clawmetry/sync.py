@@ -9208,14 +9208,14 @@ def _detect_runtimes_for_heartbeat() -> list:
     clawmetry-pro adapter counts (when installed) with the free lite detector,
     preferring the higher session count per runtime. Never raises.
 
-    Only runtimes with **real sessions on disk** (sessions > 0) are reported.
+    Saved records or a positively observed current process establish a row.
     The lite detector flags a runtime from its directory/config presence alone —
     e.g. the Cursor *IDE* being installed makes ``~/Library/Application Support/
     Cursor`` exist even when the Cursor *agent* was never used. Reporting such a
     0-session runtime makes the Fleet render a "detected here / appears shortly"
     card that never resolves (nothing to sync), which reads as a stuck phantom.
-    "Installed & running" for observability means there is actual data — so a
-    runtime with zero sessions is not shown until it produces one.
+    A directory alone never establishes a running process. Zero-history rows
+    require explicit current process evidence, separately labeled by the Fleet.
     """
     merged: dict = {}
     try:
@@ -17879,8 +17879,8 @@ def _build_agent_inventory(
                 "otlp": is_otlp,
                 "tokensKnown": summ.get("tokens_recorded") if is_otlp else None,
                 "costKnown": summ.get("cost_recorded") if is_otlp else None,
-                # process-presence for family runtimes (only OpenClaw/NemoClaw
-                # emit a real heartbeat); labeled honestly in the UI tooltip.
+                # Process evidence is independent from recent transcript output.
+                # Unknown probes retain null, not an adapter's default false.
                 "running": d.get("running"),
                 "runningKnown": bool(d.get('runningKnown', False)),
                 "presence": d.get('presence', {'state': 'unknown', 'roles': [], 'observed_at': None}),

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import threading
 import time
 
@@ -36,6 +37,8 @@ def identify(exe, argv):
     if any(x.startswith('--type=') for x in args):
         return None  # Electron helper, not the primary app.
     if base == 'node':
+        if len(argv) == 1 and _base(argv[0]) == 'openclaw-gateway':
+            return ('openclaw', 'service')
         # Only known, value-free/equal-form Node options may precede a script.
         # An eval string or a --require value must never become our script.
         i = 0
@@ -46,7 +49,14 @@ def identify(exe, argv):
                 return None
         if i >= len(args):
             return None
-        script = _path(args[i])
+        script = args[i]
+        try:
+            if (os.path.isabs(script) and _base(script) in ('openclaw', 'openclaw.mjs', 'claude', 'codex')
+                    and not script.startswith(('//', '\\\\'))):
+                script = os.path.realpath(script)
+        except (OSError, ValueError):
+            pass
+        script = _path(script)
         args = args[i + 1:]
         if script.endswith(('/openclaw/dist/index.js', '/openclaw/openclaw.mjs')):
             return ('openclaw', 'service' if args[:1] == ['gateway'] else 'cli')
@@ -62,15 +72,19 @@ def identify(exe, argv):
         return ('codex', 'service' if args[:1] == ['app-server'] else 'cli')
     if base == 'claude':
         # Claude Desktop and Claude Code share a name on some platforms.
-        if '/claude.app/' in path or '/anthropicclaude/' in path:
+        if '/claude.app/' in path or '/anthropicclaude/' in path or path.endswith('/claude/claude.exe'):
             return None
+        return ('claude_code', 'cli')
+    if re.search(r'/\.local/share/claude/versions/\d[\w.+-]*$', path):
         return ('claude_code', 'cli')
     if base == 'openclaw':
         return ('openclaw', 'service' if args[:1] == ['gateway'] else 'cli')
     if base == 'cursor-agent':
         return ('cursor', 'cli')
-    if base in ('cursor', 'devin'):
-        return (base, 'app')
+    if base == 'cursor':
+        return ('cursor', 'app')
+    if base == 'devin':
+        return ('devin', 'app' if '/devin.app/contents/macos/devin' in path else None)
     return None
 
 
@@ -86,6 +100,12 @@ def _scan():
         attrs.append('uids')
     started = time.monotonic()
     try:
+        # psutil 6+ no longer validates PID reuse in process_iter; exe() is
+        # cached by Process objects. Do not refresh the time on an old identity.
+        clear = getattr(psutil.process_iter, 'cache_clear', None)
+        if not callable(clear):
+            return {}, False
+        clear()
         for index, proc in enumerate(psutil.process_iter(attrs=attrs, ad_value=None)):
             if index >= MAX_PROCESSES or time.monotonic() - started > MAX_SCAN_SECONDS:
                 complete = False
@@ -111,7 +131,9 @@ def _scan():
                 if match:
                     runtime, role = match
                     # Preserve multiple observed roles without counting agents.
-                    roles.setdefault(runtime, set()).add(role)
+                    observed_roles = roles.setdefault(runtime, set())
+                    if role:
+                        observed_roles.add(role)
             except psutil.NoSuchProcess:
                 continue
             except (psutil.AccessDenied, psutil.ZombieProcess):

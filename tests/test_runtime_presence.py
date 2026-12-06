@@ -12,6 +12,9 @@ from clawmetry import runtime_presence as rp
     ('/Applications/Devin.app/Contents/MacOS/Devin', ['Devin'], ('devin', 'app')),
     (r'C:\Apps\Cursor\Cursor.exe', ['Cursor.exe'], ('cursor', 'app')),
     ('/usr/bin/claude', ['claude', '-p', 'hello'], ('claude_code', 'cli')),
+    ('/home/user/.local/share/claude/versions/2.1.211', ['claude'], ('claude_code', 'cli')),
+    ('/usr/bin/devin', ['devin'], ('devin', None)),
+    ('/usr/bin/node', ['openclaw-gateway'], ('openclaw', 'service')),
     ('/usr/bin/node', ['node', '--max-old-space-size=8192', '/opt/node_modules/openclaw/dist/index.js', 'gateway'], ('openclaw', 'service')),
     (r'C:\Node\node.exe', ['node', r'C:\node_modules\@anthropic-ai\claude-code\cli.js'], ('claude_code', 'cli')),
     ('/usr/bin/node', ['node', '/node_modules/@openai/codex/bin/codex.js'], ('codex', 'cli')),
@@ -20,6 +23,7 @@ from clawmetry import runtime_presence as rp
     ('/System/CursorUIViewService', ['CursorUIViewService'], None),
     ('/Applications/Claude.app/Contents/MacOS/Claude', ['Claude'], None),
     (r'C:\Apps\AnthropicClaude\Claude.exe', ['Claude.exe'], None),
+    (r'C:\Program Files\Claude\Claude.exe', ['Claude.exe'], None),
     ('/Applications/Devin.app/Contents/MacOS/Devin', ['Devin', '--type=renderer'], None),
     ('/usr/bin/python', ['python', '-c', 'codex openclaw claude'], None),
     ('/usr/bin/node', ['node', '--eval', '/node_modules/openclaw/dist/index.js gateway'], None),
@@ -28,6 +32,11 @@ from clawmetry import runtime_presence as rp
 ])
 def test_executed_identity_only(exe, argv, want):
     assert rp.identify(exe, argv) == want
+
+
+def test_node_script_symlink_resolves_to_executed_package(monkeypatch):
+    monkeypatch.setattr(rp.os.path, 'realpath', lambda value: '/opt/lib/node_modules/openclaw/openclaw.mjs')
+    assert rp.identify('/usr/bin/node', ['node', '/opt/bin/openclaw', 'gateway']) == ('openclaw', 'service')
 
 
 def _process(exe='/usr/bin/codex', argv=None, **changes):
@@ -43,7 +52,10 @@ def scan(monkeypatch):
     monkeypatch.setattr(rp, '_cache', None)
     monkeypatch.setattr(rp.os, 'getuid', lambda: 1000, raising=False)
     def run(processes):
-        monkeypatch.setattr(psutil, 'process_iter', lambda **kw: iter(processes))
+        def iterate(**kwargs):
+            return iter(processes)
+        iterate.cache_clear = lambda: None
+        monkeypatch.setattr(psutil, 'process_iter', iterate)
         rp._cache = None
         return rp.observed()
     return run
@@ -98,6 +110,30 @@ def test_shared_cache_is_bounded_and_not_mutable(monkeypatch):
     clock[0] += 31
     rp.observed()
     assert len(calls) == 2
+
+
+def test_same_pid_changed_executable_does_not_keep_old_presence(monkeypatch):
+    import psutil
+    process = _process()
+    current = ['/usr/bin/codex']
+    clock = [100.0]
+    clears = []
+    def iterate(**kwargs):
+        return iter([process])
+    def clear():
+        clears.append(True)
+        process.info['exe'] = current[0]
+        process.info['cmdline'] = [current[0]]
+    iterate.cache_clear = clear
+    monkeypatch.setattr(psutil, 'process_iter', iterate)
+    monkeypatch.setattr(rp.os, 'getuid', lambda: 1000, raising=False)
+    monkeypatch.setattr(rp.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(rp, '_cache', None)
+    assert rp.observed()['codex']['state'] == 'present'
+    current[0] = '/usr/bin/python'
+    clock[0] += 31
+    assert rp.observed()['codex']['state'] == 'not_observed'
+    assert len(clears) == 2
 
 
 def test_publication_does_not_trust_adapter_default_false(monkeypatch):
