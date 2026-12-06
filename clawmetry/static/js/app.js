@@ -13350,12 +13350,8 @@ function _invAgeWords(secs) {
   return Math.round(s / 86400) + 'd ago';
 }
 
-// The one liveness read every part of this tab uses. `running` is a PROCESS
-// heartbeat that only OpenClaw/NemoClaw emit, so it was False for Claude Code
-// while four of its sessions were mid-task and the tab said "Idle / Resting /
-// 0 of 11 alive" next to a Home tab reading "4 sessions are working right now"
-// (founder report 2026-08-16). Recency from the session table is the signal
-// that is true for every runtime; the heartbeat only ever ADDS certainty.
+// The roster distinguishes recent session output from a fresh process
+// observation. A process may be idle; legacy running flags carry no freshness.
 function _invLive(a) {
   // Strict TRUE, not "not false": a snapshot from a daemon older than this
   // change carries no liveness fields at all, and treating that absence as
@@ -13444,7 +13440,11 @@ async function _invFetchData() {
 // fold count shift on every switcher change). The selected runtime is only
 // HIGHLIGHTED, never promoted or hidden.
 function _invIsRecentlyActive(a) {
-  return !!(a.running
+  var presence = a && a.presence;
+  var age = presence && (Date.now() / 1000 - presence.observed_at);
+  var processObserved = presence && presence.state === 'present'
+    && typeof presence.observed_at === 'number' && isFinite(age) && age >= 0 && age <= 90;
+  return !!(processObserved
     || Number(a.liveWorking || 0) > 0
     || Number(a.liveWaiting || 0) > 0
     || (Number(a.cost24hUsd || 0) > 0)
@@ -13506,12 +13506,10 @@ function _invRosterRow(a, rtFilter) {
     +   '</td>'
     // "Last seen" says a checkable fact (when the transcript last grew) where
     // the column used to print "Resting" off a heartbeat that runtime never
-    // sends. The heartbeat, where it exists, is additional detail in the tip.
+    // sends. Process observations are shown separately in the Doing column.
     +   '<td class="inv-c-alive"><span class="inv-dot" style="background:' + live.color + '"></span>'
     +     '<span class="inv-alive-lbl" title="'
-    +       (a.running
-            ? 'This runtime sends a real process heartbeat, and it is up now.'
-            : 'Measured from the last event in this agent&#39;s sessions. Only OpenClaw and NemoClaw send a process heartbeat; every other runtime is read from transcript activity.')
+    +       'Time since the latest recorded session activity.'
     +     '">'
     +     escHtml(live.secs != null ? _invAgeWords(live.secs) : 'never')
     +     '</span></td>'
