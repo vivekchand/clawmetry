@@ -23,6 +23,7 @@ agent process. Self-reports are a signal, never an actuator.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -140,6 +141,8 @@ def parse_window_secs(value: Any, default: int = DEFAULT_WINDOW_SECS) -> int:
     if value is None or value == "":
         return default
     if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not math.isfinite(value):
+            return default
         return max(1, int(value))
     m = _WINDOW_RE.match(str(value).strip().lower()[:32])
     if not m:
@@ -165,6 +168,8 @@ def to_epoch(value: Any) -> Optional[float]:
         return None
     if isinstance(value, (int, float)):
         v = float(value)
+        if not math.isfinite(v):
+            return None
         # Epoch milliseconds are ~1e12 today; seconds are ~1e9.
         return v / 1000.0 if v > 1e11 else v
     if isinstance(value, datetime):
@@ -176,11 +181,14 @@ def to_epoch(value: Any) -> Optional[float]:
     if not text:
         return None
     try:
-        return float(text) / 1000.0 if float(text) > 1e11 else float(text)
+        v = float(text)
+        if not math.isfinite(v):
+            return None
+        return v / 1000.0 if v > 1e11 else v
     except ValueError:
         pass
     try:
-        if text.endswith("Z"):
+        if text.endswith(("Z", "z")):
             text = text[:-1] + "+00:00"
         return datetime.fromisoformat(text).timestamp()
     except Exception:
@@ -271,8 +279,12 @@ def infer_runtime_from_env(environ: Optional[Dict[str, str]] = None) -> str:
 # ── Corroboration (pure) ─────────────────────────────────────────────────────
 
 def _incident_bounds(inc: dict) -> Tuple[Optional[float], Optional[float]]:
-    first = to_epoch(inc.get("first_seen") or inc.get("ts"))
-    last = to_epoch(inc.get("last_seen") or inc.get("ts"))
+    first = to_epoch(inc.get("first_seen"))
+    if first is None:
+        first = to_epoch(inc.get("ts"))
+    last = to_epoch(inc.get("last_seen"))
+    if last is None:
+        last = to_epoch(inc.get("ts"))
     if first is None and last is None:
         return None, None
     if first is None:
@@ -294,7 +306,11 @@ def incident_matches(report_ts: float, inc: dict, window_secs: int) -> bool:
 def denial_matches(report_ts: float, denial: dict, window_secs: int) -> bool:
     """True when a permission denial happened within ``window_secs`` of the
     report. A denial is a point in time, so the test is symmetric."""
-    t = to_epoch(denial.get("resolved_at") or denial.get("ts") or denial.get("created_at"))
+    t = to_epoch(denial.get("resolved_at"))
+    if t is None:
+        t = to_epoch(denial.get("ts"))
+    if t is None:
+        t = to_epoch(denial.get("created_at"))
     if t is None:
         return False
     return abs(report_ts - t) <= window_secs
@@ -329,7 +345,7 @@ def find_evidence(report: dict, incidents: Iterable[dict], denials: Iterable[dic
             continue
         if incident_matches(ts, inc, window):
             _first, last = _incident_bounds(inc)
-            dist = abs((last or ts) - ts)
+            dist = abs((ts if last is None else last) - ts)
             if best is None or dist < best[0]:
                 best = (dist, incident_ref(inc))
     if best is not None:
