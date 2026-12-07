@@ -157,7 +157,7 @@ updates:
       - ".github/requirements/otel-recipe-langgraph.txt"
     # Releases below cannot be installed by the jobs that install these sets,
     # and a hash-pinned install fails the whole job rather than the one
-    # package. The first three are Requires-Python / wheel walls at the
+    # package. The first four are Requires-Python / wheel walls at the
     # interpreter the jobs run (3.11); the 2026-09-12 group bump broke E2E
     # Browser Tests (the required E2E Gate leg, so every OSS PR), Fuzz and
     # Python dependency audit on main at once. Lift each of those when its job
@@ -168,6 +168,8 @@ updates:
       - dependency-name: "atheris"       # 3.1.0 has no wheel for the fuzz job
         versions: [">=3.1"]
       - dependency-name: "chardet"       # 7.x conflicts with a python-deps.txt pin
+        versions: [">=6"]
+      - dependency-name: "expression"    # 6.x requires Python >= 3.12
         versions: [">=6"]
       # tornado -- a DEPENDENCY cap, not a Requires-Python wall, which is why
       # its rationale is spelled out rather than fitted onto the line above.
@@ -224,6 +226,55 @@ updates:
       # what clears the four advisories, every fix for which is above the cap.
       - dependency-name: "tornado"       # mitmproxy 12.3.1 caps it at <=6.5.10
         versions: [">=6.6"]
+      # aioquic -- the second DEPENDENCY cap in this block, same shape as
+      # tornado above and spelled out for the same reason.
+      #
+      # aioquic is pinned in exactly one set under this directory,
+      # windows-enterprise-tls.txt, and it brings pylsqpack with it. That file
+      # pins pylsqpack==0.3.24, and aioquic's requirement on it moves at
+      # 1.5.0: 1.2.0 through 1.4.0 declare `pylsqpack<0.4.0,>=0.3.3`, and
+      # every release from 1.5.0 up declares `pylsqpack<2.0.0,>=1.0.0` (1.8.0
+      # and above raise the floor again, to >=1.1.1). Measured against PyPI
+      # 2026-12-07. So 1.4.0 is the newest aioquic that can resolve beside the
+      # pinned pylsqpack, and anything from 1.5.0 up cannot -- this is not a
+      # Requires-Python wall: the job that installs this set runs 3.13, which
+      # every one of those releases accepts.
+      #
+      # Without this rule the group bump proposes one anyway. It is happening
+      # now: #6917 moves aioquic 1.2.0 -> 1.9.2 while pylsqpack stays at
+      # 0.3.24, and the install ends `ResolutionImpossible` -- "Cannot install
+      # -r .github/requirements/windows-enterprise-tls.txt and aioquic==1.9.2
+      # because these package versions have conflicting dependencies". That
+      # takes the `e2e` leg red.
+      #
+      # Why this is a security change and not tidying: the mechanic recorded
+      # three times above (py39, otel-recipe-langgraph, tornado). While an
+      # un-mergeable group PR is open, Dependabot answers
+      # `pull_request_exists_for_security_update` for this whole directory and
+      # opens NO security updates for ANY of its sets -- the ones that install
+      # bandit, pip-audit and zizmor included. #6917 is that PR today, and it
+      # is red on this name and on `expression` above; both have to be held for
+      # the directory's advisory auto-fix path to open again.
+      #
+      # Ceilinged rather than excluded, for the reason the tornado entry gives:
+      # `ignore` is scoped to an entry rather than a file, and that is a cost
+      # only when the name is pinned in sets beside it that COULD take the
+      # bump. aioquic and pylsqpack are each pinned in exactly one file in the
+      # repository, so this rule freezes nothing else.
+      #
+      # Nothing rots silently behind it. scripts/audit_python_pins.py audits
+      # every set under .github/requirements/ and this one is not exempt, so an
+      # advisory naming aioquic fails "Python dependency audit" out loud rather
+      # than passing unnoticed. The held version is clean today: OSV reports 0
+      # advisories for aioquic==1.2.0 and 0 for pylsqpack==0.3.24 (2026-12-07).
+      # What is given up is an automatic PR that could not install, not the
+      # verdict.
+      #
+      # Lift this when pylsqpack moves. The bump is an aioquic + pylsqpack pair
+      # re-resolved together, not a bare version change on either, because the
+      # requirement that couples them is what the ceiling tracks.
+      - dependency-name: "aioquic"       # pylsqpack==0.3.24 caps it at <1.5
+        versions: [">=1.5"]
     cooldown:
       default-days: 7
 
