@@ -470,3 +470,88 @@ def test_recipes_are_exercised_on_their_os_in_ci():
     # Proof, not just a run: both jobs assert what the recipe registered.
     assert "service status --json" in linux and "service status --json" in windows
     assert "S-1-5-32-545" in windows
+
+
+def test_uninstall_linux_does_not_mark_deleted_unit_as_remaining_when_reload_fails(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    unit = tmp_path / ".config" / "systemd" / "user" / "clawmetry-sync.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text("[Service]\n", encoding="utf-8")
+
+    def _run(cmd, timeout=10):
+        if "daemon-reload" in cmd:
+            raise FileNotFoundError("systemctl not found")
+        return _Res(0)
+
+    monkeypatch.setattr(fi, "_run", _run)
+    out = fi.uninstall(system="Linux")
+    assert not unit.exists()
+    assert out["ok"] is True
+    assert out["remaining"] == []
+    assert out["removed"] == [f"systemd user unit {unit}"]
+
+
+def test_uninstall_linux_as_root_removes_system_unit(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    sys_unit = tmp_path / "etc-systemd" / "clawmetry-sync.service"
+    sys_unit.parent.mkdir(parents=True)
+    sys_unit.write_text("[Service]\n", encoding="utf-8")
+    monkeypatch.setattr(fi, "_SYSTEM_UNIT_PATH", sys_unit)
+
+    cmds = []
+    monkeypatch.setattr(fi, "_run", lambda cmd, timeout=10: cmds.append(cmd) or _Res(0))
+    out = fi.uninstall(system="Linux")
+    assert not sys_unit.exists()
+    assert out["ok"] is True
+    assert out["remaining"] == []
+    assert out["removed"] == [f"systemd system unit {sys_unit}"]
+    assert ["systemctl", "disable", "--now", "clawmetry-sync"] in cmds
+    assert ["systemctl", "daemon-reload"] in cmds
+
+
+def test_auto_update_status_reports_off_when_egress_suppressed(monkeypatch, tmp_path):
+    from clawmetry import endpoints
+
+    for key in ("CLAWMETRY_AUTO_UPDATE", "CI", "CLAWMETRY_OFFLINE",
+                "SELF_HOSTED", "CLAWMETRY_SELF_HOSTED",
+                "CLAWMETRY_ENDPOINT", "CLAWMETRY_INGEST_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(endpoints, "CONFIG_PATH", str(tmp_path / "config.json"))
+    monkeypatch.setattr(endpoints, "_cfg_cache", None)
+    monkeypatch.setattr(fi, "self_update_blocked", lambda: {"blocked": False})
+
+    assert fi.auto_update_status()["state"] == "on"
+
+    monkeypatch.setenv("CLAWMETRY_OFFLINE", "1")
+    off = fi.auto_update_status()
+    assert off["state"] == "off" and off["basis"] == "egress_suppressed"
+
+    monkeypatch.delenv("CLAWMETRY_OFFLINE")
+    monkeypatch.setenv("SELF_HOSTED", "true")
+    sh = fi.auto_update_status()
+    assert sh["state"] == "off" and sh["basis"] == "egress_suppressed"
+
+
+def test_linger_state_rejects_path_traversal_and_quotes_admin_command(monkeypatch, tmp_path):
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(fi, "_LINGER_DIR", tmp_path)
+    monkeypatch.setattr(fi, "_run", lambda cmd, timeout=10: _Res(1, "", "no session"))
+
+    for bad_user in (".", "..", "../" + tmp_path.name, "a/b"):
+        assert fi.linger_state(bad_user)["state"] == "disabled"
+
+    (tmp_path / "alice").write_text("", encoding="utf-8")
+    assert fi.linger_state("alice")["state"] == "enabled"
+
+    monkeypatch.setattr(
+        fi, "_run",
+        lambda cmd, timeout=10: _Res(0, "no\n") if cmd[:2] == ["loginctl", "show-user"]
+        else _Res(1, "", "Access denied"),
+    )
+    out = fi.enable_linger("bad;id")
+    assert out["state"] == "denied"
+    assert out["admin_command"] == "sudo loginctl enable-linger 'bad;id'"
