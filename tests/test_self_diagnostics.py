@@ -929,3 +929,79 @@ def test_parse_window_and_to_epoch_reject_non_finite_and_fallback_corroboration(
         "last_seen": "inf",
     }
     assert sd.find_evidence({"session_id": "abc", "ts": 1000.0}, [bad_inc], [], 60) is None
+
+
+# ── 8. installer normalization and format guards ─────────────────────────────
+
+def test_installer_normalizes_mixed_case_and_padded_runtime_ids(home):
+    inst = _installer(home)
+    assert inst.path_for("Claude_Code") == inst.path_for("claude_code")
+    assert inst.status("  Claude_Code ")["status"] == mi.NOT_INSTALLED
+    res = inst.install("  Claude_Code ")
+    assert res["status"] == mi.REGISTERED and res["runtime"] == "claude_code"
+    assert inst.status("CLAUDE_CODE")["status"] == mi.REGISTERED
+    gone = inst.uninstall("Claude_Code")
+    assert gone["status"] == mi.REMOVED and gone["runtime"] == "claude_code"
+    assert mi.guidance_file_for(" claude_code ") == "CLAUDE.md"
+
+
+def test_installer_reports_non_object_json_container_consistently_as_unknown_format(home):
+    inst = _installer(home)
+    path = inst.path_for("cursor")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"mcpServers": ["not-an-object"]}, fh)
+    before = open(path, encoding="utf-8").read()
+    assert inst.status("cursor")["status"] == mi.UNKNOWN_FORMAT
+    assert inst.install("cursor", dry_run=True)["status"] == mi.UNKNOWN_FORMAT
+    assert inst.install("cursor")["status"] == mi.UNKNOWN_FORMAT
+    assert inst.uninstall("cursor")["status"] == mi.UNKNOWN_FORMAT
+    assert open(path, encoding="utf-8").read() == before
+
+
+def test_toml_reversed_markers_are_not_treated_as_managed_block(home):
+    inst = _installer(home)
+    path = inst.path_for("codex")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    bad = (
+        f"{mi._TOML_END}\n"
+        "[mcp_servers.clawmetry]\n"
+        'command = "/opt/clawmetry/bin/clawmetry"\n'
+        'args = ["mcp"]\n'
+        f"{mi._TOML_BEGIN}\n"
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(bad)
+    mi._write_marker(inst.marker_path, {"codex": {"server_name": mi.SERVER_NAME}})
+    assert mi._toml_has_our_block(bad) is False
+    assert inst.status("codex")["status"] == mi.ALREADY_PRESENT
+    assert inst.uninstall("codex")["status"] == mi.LEFT_IN_PLACE
+    assert open(path, encoding="utf-8").read() == bad
+
+
+def test_resolve_server_command_finds_windows_exe_sibling(tmp_path, monkeypatch):
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    py = scripts / "python.exe"
+    exe = scripts / "clawmetry.exe"
+    py.write_text("", encoding="utf-8")
+    exe.write_text("", encoding="utf-8")
+    monkeypatch.setattr(mi.shutil, "which", lambda name: None)
+    monkeypatch.setattr(mi.os, "name", "nt")
+    monkeypatch.setattr(mi.sys, "executable", str(py))
+    assert mi.resolve_server_command() == (str(exe), ["mcp"])
+
+
+def test_atomic_write_cleans_up_temp_file_on_replace_failure(home, monkeypatch):
+    inst = _installer(home)
+    path = inst.path_for("cursor")
+    parent = os.path.dirname(path)
+
+    def _boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mi.os, "replace", _boom)
+    res = inst.install("cursor")
+    assert res["status"] == mi.ERROR
+    leftovers = [n for n in os.listdir(parent) if n.endswith(".tmp")]
+    assert leftovers == []
