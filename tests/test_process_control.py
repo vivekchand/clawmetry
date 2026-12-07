@@ -905,3 +905,18 @@ def test_pid_guard_accepts_a_utc_proc_start_against_local_ps(spawned, tmp_path,
     assert info["ok"] is True and info["pid"] == p.pid
     ok, reason = pc.verify_pid(info["pid"], info["recorded_start"])
     assert ok is True, reason
+
+
+
+# ── _signal_pid guard tests (#6892) ──────────────────────────────────────────
+def test_signal_pid_rejects_none_and_bool_and_nonpositive():
+    """_signal_pid must return False without calling os.kill for bad PIDs."""
+    import signal as _signal
+    sig = _signal.SIGTERM
+    assert pc._signal_pid(None, sig) is False
+    assert pc._signal_pid(True, sig) is False
+    assert pc._signal_pid(False, sig) is False
+    assert pc._signal_pid(0, sig) is False
+    assert pc._signal_pid(-1, sig) is False
+    # Non-integer strings must also be rejected without raising.
+    assert pc._signal_pid("bad", sig) is False

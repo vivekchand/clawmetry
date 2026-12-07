@@ -269,3 +269,34 @@ def test_is_alive_never_raises_and_rejects_bool_and_malformed_pids():
     assert pc.is_alive(float("nan")) is False
     assert pc.is_alive(float("inf")) is False
     assert pc.is_alive(12.5) is False
+
+
+def test_win_all_procs_invalid_snapshot_does_not_close_bad_handle(monkeypatch):
+    """When CreateToolhelp32Snapshot returns INVALID_HANDLE_VALUE the finally
+    block must not call CloseHandle with the bad sentinel (kernel32 raises
+    STATUS_INVALID_HANDLE under Application Verifier / debuggers)."""
+    closed = []
+
+    class _FakeKernel32:
+        def CreateToolhelp32Snapshot(self, flags, pid):
+            return 0xFFFFFFFF  # INVALID_HANDLE_VALUE (32-bit width)
+
+        def CloseHandle(self, handle):
+            closed.append(handle)
+            return 1
+
+        def Process32FirstW(self, snap, entry):
+            return 0
+
+        def Process32NextW(self, snap, entry):
+            return 0
+
+    monkeypatch.setattr(pc, "_IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "_WIN_K32", _FakeKernel32())
+    monkeypatch.setattr(pc, "_WIN_K32_TRIED", True)
+
+    result = pc._win_all_procs()
+    assert result == []
+    # CloseHandle must NOT have been called with the invalid handle sentinel.
+    assert 0xFFFFFFFF not in closed
+    assert 0xFFFFFFFFFFFFFFFF not in closed
