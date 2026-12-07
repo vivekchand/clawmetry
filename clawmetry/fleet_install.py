@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -37,6 +38,9 @@ WINDOWS_ALL_USERS_TASK_NAME = "ClawMetrySyncDaemonAllUsers"
 #: Well-known SID of BUILTIN\\Users. A SID, not the localized group name, so
 #: registration works on non-English Windows images.
 _USERS_GROUP_SID = "S-1-5-32-545"
+
+_SYSTEM_UNIT_PATH = Path("/etc/systemd/system/clawmetry-sync.service")
+_LINGER_DIR = Path("/var/lib/systemd/linger")
 
 
 def data_dir() -> Path:
@@ -173,6 +177,14 @@ def auto_update_status() -> dict:
     if env_off:
         return {"state": "off", "basis": "env", "probe": blocked,
                 "reason": "CLAWMETRY_AUTO_UPDATE=0 or a CI environment"}
+    try:
+        from clawmetry.endpoints import egress_suppressed
+        if egress_suppressed():
+            return {"state": "off", "basis": "egress_suppressed", "probe": blocked,
+                    "reason": "self-hosted, custom-endpoint, or offline deployment; "
+                              "upgrade through your own change process"}
+    except Exception:
+        pass
     return {"state": "on", "basis": "default", "probe": blocked,
             "reason": "new releases install automatically unless CLAWMETRY_AUTO_UPDATE=0 "
                       "or automatic updates are turned off in settings"}
@@ -203,11 +215,12 @@ def linger_state(user: str | None = None) -> dict:
     if r.returncode == 0 and value in ("yes", "no"):
         return {"user": user, "state": "enabled" if value == "yes" else "disabled"}
     # show-user fails for a user with no session and linger off.
-    try:
-        if Path("/var/lib/systemd/linger", user).exists():
-            return {"user": user, "state": "enabled"}
-    except OSError:
-        pass
+    if user and "/" not in user and "\\" not in user and user not in (".", ".."):
+        try:
+            if (_LINGER_DIR / user).is_file():
+                return {"user": user, "state": "enabled"}
+        except OSError:
+            pass
     return {"user": user, "state": "disabled"}
 
 
@@ -223,7 +236,7 @@ def enable_linger(user: str | None = None) -> dict:
     before = linger_state(user)
     if before["state"] in ("enabled", "unavailable"):
         return before
-    admin_cmd = f"sudo loginctl enable-linger {user}"
+    admin_cmd = f"sudo loginctl enable-linger {shlex.quote(user)}"
     try:
         # --no-ask-password: a polkit prompt on a TTY would otherwise sit
         # until the timeout instead of refusing.
@@ -351,7 +364,7 @@ def fleet_status(system: str | None = None) -> dict:
     if system == "Linux":
         unit = Path.home() / ".config" / "systemd" / "user" / "clawmetry-sync.service"
         root = hasattr(os, "geteuid") and os.geteuid() == 0
-        if root and Path("/etc/systemd/system/clawmetry-sync.service").exists():
+        if root and _SYSTEM_UNIT_PATH.exists():
             out.update(supervisor="systemd_system", survives_logoff=True,
                        reason="system unit is not tied to a login session")
             return out
@@ -462,6 +475,22 @@ def uninstall(system: str | None = None) -> dict:
             else:
                 remaining.append(f"scheduled task {name} (needs an elevated prompt)")
     elif system == "Linux":
+        root = hasattr(os, "geteuid") and os.geteuid() == 0
+        if root and _SYSTEM_UNIT_PATH.exists():
+            try:
+                _run(["systemctl", "disable", "--now", "clawmetry-sync"], timeout=15)
+            except Exception:
+                pass
+            try:
+                _SYSTEM_UNIT_PATH.unlink()
+                removed.append(f"systemd system unit {_SYSTEM_UNIT_PATH}")
+            except OSError:
+                remaining.append(f"systemd system unit {_SYSTEM_UNIT_PATH}")
+            else:
+                try:
+                    _run(["systemctl", "daemon-reload"], timeout=15)
+                except Exception:
+                    pass
         unit = Path.home() / ".config" / "systemd" / "user" / "clawmetry-sync.service"
         if unit.exists():
             try:
@@ -471,9 +500,13 @@ def uninstall(system: str | None = None) -> dict:
             try:
                 unit.unlink()
                 removed.append(f"systemd user unit {unit}")
-                _run(["systemctl", "--user", "daemon-reload"], timeout=15)
-            except Exception:
+            except OSError:
                 remaining.append(f"systemd user unit {unit}")
+            else:
+                try:
+                    _run(["systemctl", "--user", "daemon-reload"], timeout=15)
+                except Exception:
+                    pass
     elif system == "Darwin":
         plist = Path.home() / "Library" / "LaunchAgents" / "com.clawmetry.sync.plist"
         if plist.exists():
