@@ -425,27 +425,43 @@ def _process_is_gone(pid: int) -> bool:
 
 def _stop_wedged_holder(pid: int) -> bool:
     """Stop a frozen holder so its lock can be reclaimed. TERM, then KILL."""
+    if isinstance(pid, bool):
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 1 or pid_int == os.getpid():
+        return False
     try:
         import signal as _signal
 
         if os.name == "nt":
             from clawmetry.process_control import _win_terminate
-            _win_terminate(int(pid))
+            _win_terminate(pid_int)
         else:
-            os.kill(int(pid), _signal.SIGTERM)
+            try:
+                os.kill(pid_int, _signal.SIGTERM)
+            except ProcessLookupError:
+                return True
         for _ in range(50):
-            if _process_is_gone(pid):
+            if _process_is_gone(pid_int):
                 return True
             time.sleep(0.1)
         if os.name != "nt":
-            os.kill(int(pid), _signal.SIGKILL)
+            try:
+                os.kill(pid_int, _signal.SIGKILL)
+            except ProcessLookupError:
+                return True
             for _ in range(20):
-                if _process_is_gone(pid):
+                if _process_is_gone(pid_int):
                     return True
                 time.sleep(0.1)
-        return _process_is_gone(pid)
+        return _process_is_gone(pid_int)
     except Exception as e:  # noqa: BLE001
-        log.warning("could not stop wedged daemon pid %s: %s", pid, e)
+        if _process_is_gone(pid_int):
+            return True
+        log.warning("could not stop wedged daemon pid %s: %s", pid_int, e)
         return False
 
 
@@ -607,9 +623,13 @@ def _start_lock_heartbeat(interval_secs: float = 30.0) -> threading.Thread:
 
 def _release_pid_lock() -> None:
     try:
-        _pid_file().unlink(missing_ok=True)
+        pid_path = _pid_file()
+        rec = _read_lock_record(pid_path)
+        if rec is None or rec.get("pid") != os.getpid():
+            return
+        pid_path.unlink(missing_ok=True)
     except Exception:
-        pass
+        return
     # Leave no misleading artefacts behind a clean exit: an orphaned heartbeat
     # could only ever make a later holder look wedged, and an orphaned identity
     # record only ever describes a process that is gone.

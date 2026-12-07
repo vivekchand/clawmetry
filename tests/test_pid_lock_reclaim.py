@@ -564,3 +564,72 @@ def test_read_lock_record_handles_non_object_sidecar_and_bool_pid(home):
         assert sync._read_lock_record(pid_path) is None
         assert sync._acquire_pid_lock() is True
         pid_path.unlink(missing_ok=True)
+
+
+def test_stop_wedged_holder_rejects_unsafe_pids(monkeypatch):
+    """_stop_wedged_holder must refuse bool, non-int, <=1, and self PIDs."""
+    called = []
+    monkeypatch.setattr(sync.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sync.os, "kill", lambda pid, sig: called.append((pid, sig)))
+    monkeypatch.setattr(
+        "clawmetry.process_control._win_terminate",
+        lambda pid: called.append(("win", pid)) or True,
+    )
+    for bad in (0, -1, 1, True, False, os.getpid(), "bad-pid"):
+        assert sync._stop_wedged_holder(bad) is False
+    assert called == []
+
+
+def test_stop_wedged_holder_treats_process_lookup_error_as_gone(monkeypatch):
+    """If the wedged holder exits before SIGTERM or SIGKILL, ESRCH means it is gone."""
+    import signal as _signal
+
+    monkeypatch.setattr(sync.time, "sleep", lambda _s: None)
+
+    # Case 1: exits right before SIGTERM.
+    def _esrch_term(pid, sig):
+        raise ProcessLookupError("No such process")
+
+    monkeypatch.setattr(sync.os, "kill", _esrch_term)
+    assert sync._stop_wedged_holder(999991) is True
+
+    # Case 2: survives SIGTERM poll window, then exits right before SIGKILL.
+    signals_sent = []
+
+    def _esrch_on_kill(pid, sig):
+        signals_sent.append((pid, sig))
+        if sig == getattr(_signal, "SIGKILL", None):
+            raise ProcessLookupError("No such process")
+
+    if os.name != "nt":
+        monkeypatch.setattr(sync.os, "kill", _esrch_on_kill)
+        monkeypatch.setattr(sync, "_process_is_gone", lambda _pid: False)
+        assert sync._stop_wedged_holder(999992) is True
+        assert signals_sent == [(999992, _signal.SIGTERM), (999992, _signal.SIGKILL)]
+
+
+def test_release_pid_lock_preserves_replacement_daemon_lock_and_sidecars(home):
+    """A superseded daemon exiting must not unlink a newer holder's lock files."""
+    pid_path = home / ".clawmetry" / "sync.pid"
+    hb_path = home / ".clawmetry" / "sync.heartbeat"
+    ident_path = home / ".clawmetry" / "sync.lock.json"
+
+    other_pid = os.getpid() + 100000
+    pid_path.write_text(str(other_pid))
+    hb_path.write_text("1")
+    ident_path.write_text(json.dumps({"pid": other_pid, "start": "epoch:2", "owner": "clawmetry-sync"}))
+
+    sync._release_pid_lock()
+
+    assert pid_path.exists() and pid_path.read_text().strip() == str(other_pid)
+    assert hb_path.exists()
+    assert ident_path.exists()
+
+    # Owned by current process: release cleans all three files.
+    pid_path.write_text(str(os.getpid()))
+    ident_path.write_text(json.dumps({"pid": os.getpid(), "start": "epoch:3", "owner": "clawmetry-sync"}))
+    sync._release_pid_lock()
+
+    assert not pid_path.exists()
+    assert not hb_path.exists()
+    assert not ident_path.exists()

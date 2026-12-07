@@ -66,3 +66,74 @@ def test_linux_restart_fails_if_old_daemon_does_not_stop(monkeypatch):
 
     assert cli._start_daemon({}, types.SimpleNamespace(restart=True, foreground=False)) is False
     assert calls == []
+
+
+def test_kill_sync_daemon_rejects_unsafe_pids(monkeypatch):
+    import os
+
+    signals = []
+    monkeypatch.setattr(cli.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+    monkeypatch.setattr(
+        "clawmetry.process_control._win_terminate",
+        lambda pid: signals.append(("win", pid)) or True,
+    )
+    for bad in (0, -1, 1, True, False, os.getpid()):
+        monkeypatch.setattr(cli, "_sync_daemon_pid", lambda v=bad: v)
+        assert cli._kill_sync_daemon(timeout=0.1) is False
+    assert signals == []
+
+
+def test_kill_sync_daemon_handles_already_exited_os_error(monkeypatch):
+    from clawmetry import sync
+
+    monkeypatch.setattr(cli, "_sync_daemon_pid", lambda: 4321)
+
+    def _boom(_pid, _sig):
+        raise PermissionError("WinError 87 / already exited")
+
+    monkeypatch.setattr(cli.os, "kill", _boom)
+
+    # Already exited -> treat as stopped.
+    monkeypatch.setattr(sync, "_process_is_gone", lambda pid: True)
+    assert cli._kill_sync_daemon(timeout=0.1) is True
+
+    # Still alive after PermissionError -> report failure.
+    monkeypatch.setattr(sync, "_process_is_gone", lambda pid: False)
+    assert cli._kill_sync_daemon(timeout=0.1) is False
+
+
+def test_kill_dashboard_processes_skips_unsafe_pids_and_non_ascii_digits(monkeypatch):
+    import os
+    import subprocess
+
+    ps_out = (
+        "  0 /Users/x/.clawmetry/bin/clawmetry --port 8900\n"
+        "  1 /Users/x/.clawmetry/bin/clawmetry --port 8900\n"
+        "  \u00b2 /Users/x/.clawmetry/bin/clawmetry --port 8900\n"
+        "  424242 /Users/x/.clawmetry/bin/clawmetry --port 8900\n"
+    )
+    run_kwargs = []
+
+    def _fake_run(*args, **kwargs):
+        run_kwargs.append(kwargs)
+        return types.SimpleNamespace(returncode=0, stdout=ps_out, stderr="")
+
+    killed = []
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
+
+    assert cli._kill_dashboard_processes() == 1
+    assert killed == [424242]
+    assert run_kwargs and run_kwargs[0].get("timeout") is not None
+
+    # On Windows, return 0 without invoking POSIX ps.
+    class _WinOsProxy:
+        name = "nt"
+
+        def __getattr__(self, attr):
+            return getattr(os, attr)
+
+    run_kwargs.clear()
+    monkeypatch.setattr(cli, "os", _WinOsProxy())
+    assert cli._kill_dashboard_processes() == 0
+    assert run_kwargs == []
