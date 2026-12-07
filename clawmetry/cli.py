@@ -238,21 +238,30 @@ def _kill_sync_daemon(timeout: float = 10.0) -> bool:
     pid = _sync_daemon_pid()
     if pid is None:
         return True
+    if isinstance(pid, bool):
+        return False
     try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return True
-    except Exception:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 1 or pid_int == os.getpid():
         return False
 
     from clawmetry.sync import _process_is_gone
 
+    try:
+        os.kill(pid_int, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except Exception:
+        return _process_is_gone(pid_int)
+
     deadline = time.monotonic() + max(0.0, timeout)
     while time.monotonic() < deadline:
-        if _process_is_gone(pid):
+        if _process_is_gone(pid_int):
             return True
         time.sleep(0.1)
-    return _process_is_gone(pid)
+    return _process_is_gone(pid_int)
 
 
 def _kill_dashboard_processes() -> int:
@@ -262,6 +271,8 @@ def _kill_dashboard_processes() -> int:
     (which itself runs from bin/clawmetry) never kills itself mid-run.
     Returns the number of processes signalled.
     """
+    if os.name == "nt":
+        return 0
     import signal
     import subprocess as _sp
 
@@ -271,15 +282,19 @@ def _kill_dashboard_processes() -> int:
     try:
         r = _sp.run(
             ["ps", "-axo", "pid=,command="],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=15,
         )
         for line in r.stdout.splitlines():
             pid_str, _, cmd = line.strip().partition(" ")
-            if not pid_str.isdigit() or int(pid_str) in skip:
+            try:
+                pid = int(pid_str)
+            except ValueError:
+                continue
+            if pid <= 1 or pid in skip:
                 continue
             if any(p in cmd for p in patterns):
                 try:
-                    os.kill(int(pid_str), signal.SIGTERM)
+                    os.kill(pid, signal.SIGTERM)
                     killed += 1
                 except Exception:
                     pass
