@@ -269,3 +269,51 @@ def test_is_alive_never_raises_and_rejects_bool_and_malformed_pids():
     assert pc.is_alive(float("nan")) is False
     assert pc.is_alive(float("inf")) is False
     assert pc.is_alive(12.5) is False
+
+
+@pytest.mark.parametrize("bad_handle", [0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF])
+def test_win_all_procs_does_not_close_invalid_handle_value(
+    monkeypatch, bad_handle
+):
+    """When CreateToolhelp32Snapshot fails and returns INVALID_HANDLE_VALUE,
+    _win_all_procs must return [] without passing that sentinel to CloseHandle."""
+    closed = []
+
+    class _FakeKernel32:
+        def CreateToolhelp32Snapshot(self, flags, pid):
+            return bad_handle
+
+        def CloseHandle(self, handle):
+            closed.append(handle)
+            return 1
+
+    monkeypatch.setattr(pc, "_IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "_WIN_K32", _FakeKernel32())
+    monkeypatch.setattr(pc, "_WIN_K32_TRIED", True)
+
+    assert pc._win_all_procs() == []
+    assert closed == []
+
+
+def test_win_all_procs_closes_valid_snapshot_handle(monkeypatch):
+    """A valid snapshot handle is still closed when Process32FirstW finishes."""
+    closed = []
+    valid_handle = 0x1_0000_1234
+
+    class _FakeKernel32:
+        def CreateToolhelp32Snapshot(self, flags, pid):
+            return valid_handle
+
+        def Process32FirstW(self, snap, entry_ptr):
+            return 0
+
+        def CloseHandle(self, handle):
+            closed.append(handle)
+            return 1
+
+    monkeypatch.setattr(pc, "_IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "_WIN_K32", _FakeKernel32())
+    monkeypatch.setattr(pc, "_WIN_K32_TRIED", True)
+
+    assert pc._win_all_procs() == []
+    assert closed == [valid_handle]

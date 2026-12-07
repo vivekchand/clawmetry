@@ -905,3 +905,16 @@ def test_pid_guard_accepts_a_utc_proc_start_against_local_ps(spawned, tmp_path,
     assert info["ok"] is True and info["pid"] == p.pid
     ok, reason = pc.verify_pid(info["pid"], info["recorded_start"])
     assert ok is True, reason
+
+
+@pytest.mark.parametrize("bad_pid", [0, -1, -42, None, True, False, "not-a-pid"])
+def test_signal_pid_refuses_nonpositive_bool_and_invalid_pids(
+    monkeypatch, bad_pid
+):
+    """os.kill(0, sig) signals our own process group and os.kill(-1, sig)
+    signals every user process. _signal_pid must refuse non-positive, bool,
+    and non-integer pids before reaching os.kill."""
+    killed = []
+    monkeypatch.setattr(pc.os, "kill", lambda p, s: killed.append((p, s)))
+    assert pc._signal_pid(bad_pid, signal.SIGTERM) is False
+    assert killed == []
