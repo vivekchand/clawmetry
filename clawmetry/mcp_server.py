@@ -27,6 +27,7 @@ happened".
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -39,15 +40,24 @@ _CONFIG_PATH = Path(os.path.expanduser("~/.clawmetry/config.json"))
 
 DAEMON_DOWN_MSG = "ClawMetry daemon is not running. Start it with: clawmetry sync"
 _TIMEOUT_SECS = 10
+_DAEMON_UNREACHABLE_CODES = ("daemon_down", "transport", "timeout")
 
 
 def _read_discovery() -> dict[str, Any] | None:
     try:
-        data = json.loads(_DISCOVERY_PATH.read_text())
-        port = int(data.get("port") or 0)
-        token = data.get("token") or ""
-        pid = int(data.get("pid") or 0)
-        if not (port and token and pid):
+        data = json.loads(_DISCOVERY_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        raw_port = data.get("port")
+        raw_pid = data.get("pid")
+        token = data.get("token")
+        if isinstance(raw_port, bool) or isinstance(raw_pid, bool):
+            return None
+        if not isinstance(token, str) or not token:
+            return None
+        port = int(raw_port or 0)
+        pid = int(raw_pid or 0)
+        if not (1 <= port <= 65535 and pid > 0):
             return None
         # os.kill(pid, 0) never raises on Windows, so a stale discovery
         # file would point every query at a dead daemon. is_alive() is
@@ -57,7 +67,7 @@ def _read_discovery() -> dict[str, Any] | None:
         if not _pid_alive(pid):
             return None
         return {"port": port, "token": token}
-    except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
+    except (FileNotFoundError, OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
 
@@ -80,11 +90,19 @@ def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     )
     try:
         with urllib.request.urlopen(req, timeout=_TIMEOUT_SECS) as resp:  # nosec B310 - loopback literal
-            return json.loads(resp.read().decode())
+            parsed = json.loads(resp.read().decode())
+            if not isinstance(parsed, dict):
+                return {
+                    "error": "ClawMetry daemon returned a non-object JSON response",
+                    "code": "http",
+                }
+            return parsed
     except urllib.error.HTTPError as exc:
         try:
             body = json.loads(exc.read().decode())
         except Exception:
+            body = {}
+        if not isinstance(body, dict):
             body = {}
         msg = str(body.get("error") or exc.reason or exc)
         code = "refused" if exc.code == 400 and "not allowed" in msg else "http"
@@ -369,6 +387,18 @@ def _window_secs(value: Any, default: int = 86400) -> int:
     return parse_window_secs(value, default)
 
 
+def _safe_limit(value: Any, default: int = 100, maximum: int = 5000) -> int:
+    if value is None or value == "" or isinstance(value, bool):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(1, min(n, maximum))
+
+
 def _unwrap(res: dict[str, Any], key: str = "rows") -> dict[str, Any]:
     """``{"result": x}`` -> ``{key: x, "count": n}``; errors pass through."""
     if "error" in res:
@@ -411,7 +441,7 @@ def _tool_report_to_operator(arguments: dict[str, Any]) -> dict[str, Any]:
             cwd = ""
         if cwd:
             found = _method("find_session_by_cwd", cwd=cwd, runtime=runtime)
-            if "error" in found and found.get("code") in ("daemon_down", "transport"):
+            if "error" in found and found.get("code") in _DAEMON_UNREACHABLE_CODES:
                 return {"error": found["error"], "code": found["code"]}
             hit = found.get("result")
             if isinstance(hit, dict) and hit.get("session_id"):
@@ -452,7 +482,7 @@ def _tool_list_incidents(arguments: dict[str, Any]) -> dict[str, Any]:
         since_secs=_window_secs(arguments.get("window")),
         runtime=str(arguments.get("runtime") or ""),
         session_id=str(arguments.get("session_id") or ""),
-        limit=int(arguments.get("limit") or 100),
+        limit=_safe_limit(arguments.get("limit"), default=100),
     )
     out = _unwrap(res, "incidents")
     if "error" not in out:
@@ -472,7 +502,7 @@ def _tool_get_guard_status(arguments: dict[str, Any]) -> dict[str, Any]:
                or _sd.runtime_from_session_id(session_id))
 
     loc = _method("get_session_location", session_id=session_id)
-    if "error" in loc and loc.get("code") in ("daemon_down", "transport"):
+    if "error" in loc and loc.get("code") in _DAEMON_UNREACHABLE_CODES:
         return {"error": loc["error"], "code": loc["code"]}
     location = loc.get("result") if isinstance(loc.get("result"), dict) else {}
     cwd = str((location or {}).get("cwd") or "")
@@ -490,6 +520,8 @@ def _tool_get_guard_status(arguments: dict[str, Any]) -> dict[str, Any]:
                    "reason": f"capability check failed: {exc}"}
 
     actions = _method("query_policy_actions", limit=500)
+    if "error" in actions and actions.get("code") in _DAEMON_UNREACHABLE_CODES:
+        return {"error": actions["error"], "code": actions["code"]}
     policy_actions = [
         a for a in (actions.get("result") or [])
         if isinstance(a, dict) and _sd.same_session(a.get("session_id"), session_id)
@@ -499,6 +531,8 @@ def _tool_get_guard_status(arguments: dict[str, Any]) -> dict[str, Any]:
 
     incidents = _method("query_guard_incidents", since_secs=86400,
                         session_id=session_id, limit=50)
+    if "error" in incidents and incidents.get("code") in _DAEMON_UNREACHABLE_CODES:
+        return {"error": incidents["error"], "code": incidents["code"]}
     inc_rows = incidents.get("result") if "error" not in incidents else []
     for inc in inc_rows or []:
         if isinstance(inc, dict):
@@ -566,7 +600,7 @@ def _tool_list_self_reports(arguments: dict[str, Any]) -> dict[str, Any]:
         runtime=str(arguments.get("runtime") or ""),
         category=str(arguments.get("category") or ""),
         session_id=str(arguments.get("session_id") or ""),
-        limit=int(arguments.get("limit") or 100),
+        limit=_safe_limit(arguments.get("limit"), default=100),
     )
     out = _unwrap(res, "reports")
     if "error" not in out:
@@ -637,9 +671,24 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     """One JSON-RPC request -> one response dict (or ``None`` for a
     notification). Split out of :func:`run` so tests can drive the protocol
     without a stdin loop."""
+    if not isinstance(req, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
     req_id = req.get("id")
     method = req.get("method", "")
-    params = req.get("params") or {}
+    raw_params = req.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+        }
+    params = raw_params or {}
 
     if method == "initialize":
         return {
@@ -657,11 +706,15 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools_catalogue()}}
     if method == "tools/call":
         tool_name = params.get("name", "")
-        tool_args = params.get("arguments") or {}
-        try:
-            result = _call_tool(tool_name, tool_args)
-        except Exception as exc:  # noqa: BLE001 — a tool bug must not kill the server
-            result = {"error": f"tool {tool_name!r} failed: {exc}"}
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            result: dict[str, Any] = {"error": "tool arguments must be a JSON object"}
+        else:
+            tool_args = raw_args or {}
+            try:
+                result = _call_tool(tool_name, tool_args)
+            except Exception as exc:  # noqa: BLE001 — a tool bug must not kill the server
+                result = {"error": f"tool {tool_name!r} failed: {exc}"}
         is_error = bool(isinstance(result, dict) and result.get("error"))
         return {
             "jsonrpc": "2.0",

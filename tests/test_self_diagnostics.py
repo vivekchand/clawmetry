@@ -692,3 +692,240 @@ def test_live_templates_carry_the_new_surfaces():
     assert "function loadGuardSelfReports" in js and "_loadSelfReportsPanel(sessionId)" in js
     for text in (guard, trans):
         assert "—" not in text.split("<!--")[0]
+
+
+# ── 7. reachability and malformed-input guards ────────────────────────────────
+
+def test_get_guard_status_propagates_timeout_and_downstream_reachability_errors(monkeypatch):
+    import clawmetry.process_control as pc
+
+    monkeypatch.setattr(
+        pc, "runtime_control_support",
+        lambda runtime, sid, cwd: {"controllable": False, "actions": [], "reason": "test"},
+    )
+
+    # Timeout on the first call must return immediately without falling through
+    # to two more blocking calls or returning empty lists.
+    calls = []
+
+    def fake_timeout(name, **kw):
+        calls.append(name)
+        return {"error": "daemon busy", "code": "timeout"}
+
+    monkeypatch.setattr(ms, "_method", fake_timeout)
+    out = ms._call_tool("get_guard_status", {"session_id": "claude_code:s1"})
+    assert out["code"] == "timeout"
+    assert calls == ["get_session_location"]
+
+    # Reachability error on query_policy_actions must not degrade into [].
+    calls.clear()
+
+    def fake_actions_down(name, **kw):
+        calls.append(name)
+        if name == "get_session_location":
+            return {"result": {"cwd": "/tmp", "agent_type": "claude_code"}}
+        return {"error": ms.DAEMON_DOWN_MSG, "code": "daemon_down"}
+
+    monkeypatch.setattr(ms, "_method", fake_actions_down)
+    out = ms._call_tool("get_guard_status", {"session_id": "claude_code:s1"})
+    assert out["code"] == "daemon_down"
+    assert calls == ["get_session_location", "query_policy_actions"]
+
+    # Reachability error on query_guard_incidents must not degrade into [].
+    calls.clear()
+
+    def fake_incidents_timeout(name, **kw):
+        calls.append(name)
+        if name == "get_session_location":
+            return {"error": "old daemon", "code": "refused"}
+        if name == "query_policy_actions":
+            return {"result": []}
+        return {"error": "daemon busy", "code": "timeout"}
+
+    monkeypatch.setattr(ms, "_method", fake_incidents_timeout)
+    out = ms._call_tool("get_guard_status", {"session_id": "claude_code:s1"})
+    assert out["code"] == "timeout"
+    assert calls == ["get_session_location", "query_policy_actions", "query_guard_incidents"]
+
+    # Refused methods on an older daemon still degrade gracefully to empty lists.
+    def fake_old_daemon(name, **kw):
+        if name in ("get_session_location", "query_policy_actions"):
+            return {"error": "old daemon", "code": "refused"}
+        return {"result": []}
+
+    monkeypatch.setattr(ms, "_method", fake_old_daemon)
+    out = ms._call_tool("get_guard_status", {"session_id": "claude_code:s1"})
+    assert "error" not in out
+    assert out["policy_actions"] == []
+    assert out["incidents"] == []
+
+
+def test_report_to_operator_propagates_timeout_from_cwd_inference(monkeypatch):
+    for var in sd._SESSION_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    calls = []
+
+    def fake_method(name, **kw):
+        calls.append(name)
+        return {"error": "daemon busy", "code": "timeout"}
+
+    monkeypatch.setattr(ms, "_method", fake_method)
+    out = ms._call_tool("report_to_operator", {"category": "noteworthy", "summary": "hi"})
+    assert out["code"] == "timeout"
+    assert calls == ["find_session_by_cwd"]
+
+
+@pytest.mark.parametrize("raw_template", [
+    "[]",
+    "null",
+    '"text"',
+    '{"port": true, "token": "t", "pid": {pid}}',
+    '{"port": -1, "token": "t", "pid": {pid}}',
+    '{"port": 70000, "token": "t", "pid": {pid}}',
+    '{"port": 8000, "token": "t", "pid": true}',
+    '{"port": 8000, "token": "t", "pid": -5}',
+    '{"port": 8000, "token": ["bad"], "pid": {pid}}',
+    '{"port": [1], "token": "t", "pid": {pid}}',
+])
+def test_read_discovery_rejects_malformed_json_shapes_and_bounds(
+    tmp_path, monkeypatch, raw_template
+):
+    disc = tmp_path / "local_query.json"
+    disc.write_text(raw_template.replace("{pid}", str(os.getpid())), encoding="utf-8")
+    monkeypatch.setattr(ms, "_DISCOVERY_PATH", disc)
+    assert ms._read_discovery() is None
+
+
+def test_post_handles_non_object_json_bodies_safely(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    monkeypatch.setattr(ms, "_read_discovery", lambda: {"port": 8000, "token": "t"})
+
+    def raise_non_dict_http_error(req, timeout=None):
+        raise urllib.error.HTTPError(
+            req.full_url, 500, "Server Error", hdrs=None, fp=io.BytesIO(b'["err"]')
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_non_dict_http_error)
+    out = ms._post("/__local_query__/x", {})
+    assert out["code"] == "http" and out["status"] == 500
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'["unexpected"]'
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResp())
+    out = ms._post("/__local_query__/x", {})
+    assert out["code"] == "http" and "error" in out
+
+
+def test_handle_request_rejects_non_object_frames_params_and_arguments():
+    resp = ms.handle_request(["not", "an", "object"])
+    assert resp["error"]["code"] == -32600
+
+    resp = ms.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": []})
+    assert resp["id"] == 1 and resp["error"]["code"] == -32602
+
+    assert ms.handle_request({"jsonrpc": "2.0", "method": "tools/call", "params": []}) is None
+
+    resp = ms.handle_request({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "list_incidents", "arguments": ["bad"]},
+    })
+    assert resp["result"]["isError"] is True
+    body = json.loads(resp["result"]["content"][0]["text"])
+    assert "object" in body["error"].lower()
+
+
+@pytest.mark.parametrize("bad_limit,expected", [
+    ("not-a-number", 100),
+    (True, 100),
+    (float("nan"), 100),
+    (float("inf"), 100),
+    (-5, 1),
+    (99999, 5000),
+])
+def test_mcp_list_tools_sanitize_bad_limits(monkeypatch, bad_limit, expected):
+    seen = []
+
+    def fake_method(name, **kw):
+        seen.append((name, kw["limit"]))
+        return {"result": []}
+
+    monkeypatch.setattr(ms, "_method", fake_method)
+    out1 = ms._call_tool("list_incidents", {"limit": bad_limit})
+    out2 = ms._call_tool("list_self_reports", {"limit": bad_limit})
+    assert "error" not in out1 and "error" not in out2
+    assert seen == [
+        ("query_guard_incidents", expected),
+        ("query_self_reports", expected),
+    ]
+
+
+def test_self_reports_route_sets_store_reachable_false_when_store_unavailable(monkeypatch):
+    flask = pytest.importorskip("flask")
+    import routes.selfdiag as rs
+
+    app = flask.Flask("t-selfdiag-unreachable")
+    app.register_blueprint(rs.bp_selfdiag)
+    tc = app.test_client()
+
+    monkeypatch.setattr(rs, "_ls_call", lambda name, **kw: None)
+    resp = tc.get("/api/self-reports")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["reports"] == []
+    assert body["count"] == 0
+    assert body["store_reachable"] is False
+
+    monkeypatch.setattr(rs, "_ls_call", lambda name, **kw: [])
+    body_ok = tc.get("/api/self-reports").get_json()
+    assert body_ok["store_reachable"] is True
+
+
+def test_parse_window_and_to_epoch_reject_non_finite_and_fallback_corroboration():
+    assert sd.parse_window_secs(float("nan"), 42) == 42
+    assert sd.parse_window_secs(float("inf"), 42) == 42
+    assert sd.parse_window_secs(float("-inf"), 42) == 42
+
+    for bad in (float("nan"), float("inf"), float("-inf"), "nan", "inf", "-Infinity"):
+        assert sd.to_epoch(bad) is None
+
+    assert sd.to_epoch("2026-01-01T00:00:00z") == sd.to_epoch("2026-01-01T00:00:00Z")
+
+    # Unparseable primary timestamp falls back to secondary timestamp instead
+    # of short-circuiting to None.
+    inc = {
+        "session_id": "claude_code:abc",
+        "signature": "daemon_detect_stuck_loop",
+        "first_seen": "not-a-timestamp",
+        "last_seen": "not-a-timestamp",
+        "ts": 1005.0,
+    }
+    assert sd.find_evidence({"session_id": "abc", "ts": 1000.0}, [inc], [], 60) \
+        == "incident:claude_code:abc:daemon_detect_stuck_loop"
+
+    denial = {
+        "id": "d1",
+        "session_id": "claude_code:abc",
+        "resolved_at": "not-a-timestamp",
+        "ts": 1010.0,
+    }
+    assert sd.find_evidence({"session_id": "abc", "ts": 1000.0}, [], [denial], 60) == "denial:d1"
+
+    # Non-finite bounds must never falsely corroborate every report.
+    bad_inc = {
+        "session_id": "claude_code:abc",
+        "signature": "s_inf",
+        "first_seen": "-inf",
+        "last_seen": "inf",
+    }
+    assert sd.find_evidence({"session_id": "abc", "ts": 1000.0}, [bad_inc], [], 60) is None

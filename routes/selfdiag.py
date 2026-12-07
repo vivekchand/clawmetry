@@ -63,13 +63,14 @@ def api_self_reports():
         limit = max(1, min(int(request.args.get("limit", 200)), 2000))
     except (TypeError, ValueError):
         limit = 200
-    rows = _ls_call(
+    raw_rows = _ls_call(
         "query_self_reports",
         since_secs=0 if session else window,
         runtime=_runtime_arg(), category=category,
         session_id=session, limit=limit,
     )
-    rows = rows if isinstance(rows, list) else []
+    store_reachable = isinstance(raw_rows, list)
+    rows = raw_rows if store_reachable else []
     return jsonify({
         "reports": rows,
         "count": len(rows),
@@ -82,7 +83,7 @@ def api_self_reports():
             "No independent evidence was found for this report, which is "
             "not the same as false."
         ),
-        "store_reachable": rows is not None,
+        "store_reachable": store_reachable,
     })
 
 
