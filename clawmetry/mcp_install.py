@@ -183,9 +183,13 @@ def resolve_server_command() -> Tuple[str, List[str]]:
     found = shutil.which("clawmetry")
     if found:
         return os.path.abspath(found), ["mcp"]
-    sibling = os.path.join(os.path.dirname(sys.executable or ""), "clawmetry")
-    if sibling and os.path.isfile(sibling) and os.access(sibling, os.X_OK):
-        return sibling, ["mcp"]
+    bin_dir = os.path.dirname(sys.executable or "")
+    if bin_dir:
+        names = ("clawmetry.exe", "clawmetry") if os.name == "nt" else ("clawmetry",)
+        for name in names:
+            sibling = os.path.join(bin_dir, name)
+            if os.path.isfile(sibling) and (os.name == "nt" or os.access(sibling, os.X_OK)):
+                return sibling, ["mcp"]
     return sys.executable or "python3", ["-m", "clawmetry", "mcp"]
 
 
@@ -210,12 +214,24 @@ def _read_marker(marker_path: str) -> dict:
         return {}
 
 
+def _atomic_write_text(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _write_marker(marker_path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(marker_path) or ".", exist_ok=True)
-    tmp = marker_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, sort_keys=True)
-    os.replace(tmp, marker_path)
+    _atomic_write_text(marker_path, json.dumps(data, indent=2, sort_keys=True))
 
 
 # ── JSON files ───────────────────────────────────────────────────────────────
@@ -243,12 +259,7 @@ def _read_json_file(path: str) -> Tuple[Optional[dict], str]:
 
 
 def _write_json_file(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp, path)
+    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
 def _json_entry(spec: dict, command: str, args: List[str]) -> dict:
@@ -293,7 +304,8 @@ def _toml_has_section(text: str, name: str = SERVER_NAME) -> bool:
 
 
 def _toml_has_our_block(text: str) -> bool:
-    return _TOML_BEGIN in text and _TOML_END in text
+    start = text.find(_TOML_BEGIN)
+    return start >= 0 and text.find(_TOML_END, start + len(_TOML_BEGIN)) >= 0
 
 
 def _toml_strip_our_block(text: str) -> str:
@@ -330,8 +342,11 @@ class Installer:
         self.args = list(args or ["mcp"])
 
     # -- helpers ---------------------------------------------------------------
+    def _norm_runtime(self, runtime: str) -> str:
+        return str(runtime or "").strip().lower()
+
     def path_for(self, runtime: str) -> str:
-        spec = SUPPORTED[runtime]
+        spec = SUPPORTED[self._norm_runtime(runtime)]
         rel = spec["path"]
         if rel.startswith("~/"):
             return os.path.join(self.home, rel[2:])
@@ -339,7 +354,7 @@ class Installer:
 
     def _classify(self, runtime: str) -> Optional[dict]:
         """A terminal result for runtimes we cannot write, else ``None``."""
-        rid = str(runtime or "").strip().lower()
+        rid = self._norm_runtime(runtime)
         if rid in SUPPORTED:
             return None
         if rid in NO_MCP:
@@ -349,7 +364,7 @@ class Installer:
                 "detail": _UNKNOWN_NOTE}
 
     def _marker_says_ours(self, runtime: str) -> bool:
-        rec = _read_marker(self.marker_path).get(runtime)
+        rec = _read_marker(self.marker_path).get(self._norm_runtime(runtime))
         return isinstance(rec, dict) and bool(rec.get("server_name"))
 
     # -- status ----------------------------------------------------------------
@@ -357,16 +372,21 @@ class Installer:
         term = self._classify(runtime)
         if term:
             return term
-        spec = SUPPORTED[runtime]
-        path = self.path_for(runtime)
-        base = {"runtime": runtime, "path": path, "label": spec["label"],
+        rid = self._norm_runtime(runtime)
+        spec = SUPPORTED[rid]
+        path = self.path_for(rid)
+        base = {"runtime": rid, "path": path, "label": spec["label"],
                 "verified": spec["verified"]}
         if spec["format"] == "toml_mcp_servers":
             try:
-                text = open(path, "r", encoding="utf-8").read() if os.path.exists(path) else ""
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as fh:
+                        text = fh.read()
+                else:
+                    text = ""
             except OSError as e:
                 return dict(base, status=ERROR, detail=str(e))
-            if _toml_has_our_block(text) and self._marker_says_ours(runtime):
+            if _toml_has_our_block(text) and self._marker_says_ours(rid):
                 return dict(base, status=REGISTERED, detail="registered by clawmetry mcp install")
             if _toml_has_section(text):
                 return dict(base, status=ALREADY_PRESENT,
@@ -375,11 +395,15 @@ class Installer:
         data, problem = _read_json_file(path)
         if data is None:
             return dict(base, status=UNKNOWN_FORMAT, detail=problem)
-        container = data.get(_json_container_key(spec))
+        key = _json_container_key(spec)
+        container = data.get(key)
+        if container is not None and not isinstance(container, dict):
+            return dict(base, status=UNKNOWN_FORMAT,
+                        detail=f"'{key}' is not an object; edit it by hand")
         entry = container.get(SERVER_NAME) if isinstance(container, dict) else None
         if entry is None:
             return dict(base, status=NOT_INSTALLED, detail="")
-        if _entry_is_ours(entry) and self._marker_says_ours(runtime):
+        if _entry_is_ours(entry) and self._marker_says_ours(rid):
             return dict(base, status=REGISTERED, detail="registered by clawmetry mcp install")
         return dict(base, status=ALREADY_PRESENT,
                     detail="an entry named clawmetry exists that ClawMetry did not write")
@@ -389,32 +413,33 @@ class Installer:
         term = self._classify(runtime)
         if term:
             return term
-        current = self.status(runtime)
+        rid = self._norm_runtime(runtime)
+        current = self.status(rid)
         if current["status"] == REGISTERED:
             return dict(current, status=ALREADY_PRESENT,
                         detail="already registered by clawmetry mcp install")
         if current["status"] in (ALREADY_PRESENT, UNKNOWN_FORMAT, ERROR):
             return current
-        spec = SUPPORTED[runtime]
+        spec = SUPPORTED[rid]
         path = current["path"]
-        base = {"runtime": runtime, "path": path, "label": spec["label"],
+        base = {"runtime": rid, "path": path, "label": spec["label"],
                 "verified": spec["verified"]}
         if dry_run:
             return dict(base, status=WOULD_REGISTER,
                         detail=f"would add server '{SERVER_NAME}' -> {self.command} {' '.join(self.args)}")
         try:
             if spec["format"] == "toml_mcp_servers":
-                text = open(path, "r", encoding="utf-8").read() if os.path.exists(path) else ""
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as fh:
+                        text = fh.read()
+                else:
+                    text = ""
                 if text and not text.endswith("\n"):
                     text += "\n"
                 if text.strip():
                     text += "\n"
                 text += _toml_block(self.command, self.args)
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    fh.write(text)
-                os.replace(tmp, path)
+                _atomic_write_text(path, text)
             else:
                 data, problem = _read_json_file(path)
                 if data is None:
@@ -434,7 +459,7 @@ class Installer:
                 container[SERVER_NAME] = _json_entry(spec, self.command, self.args)
                 _write_json_file(path, data)
             marker = _read_marker(self.marker_path)
-            marker[runtime] = {
+            marker[rid] = {
                 "server_name": SERVER_NAME, "path": path,
                 "command": self.command, "args": list(self.args),
                 "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -449,10 +474,11 @@ class Installer:
         term = self._classify(runtime)
         if term:
             return term
-        current = self.status(runtime)
-        spec = SUPPORTED[runtime]
+        rid = self._norm_runtime(runtime)
+        current = self.status(rid)
+        spec = SUPPORTED[rid]
         path = current["path"]
-        base = {"runtime": runtime, "path": path, "label": spec["label"]}
+        base = {"runtime": rid, "path": path, "label": spec["label"]}
         if current["status"] == NOT_INSTALLED:
             return dict(base, status=NOT_INSTALLED, detail="")
         if current["status"] == ALREADY_PRESENT:
@@ -462,12 +488,10 @@ class Installer:
             return current
         try:
             if spec["format"] == "toml_mcp_servers":
-                text = open(path, "r", encoding="utf-8").read()
+                with open(path, "r", encoding="utf-8") as fh:
+                    text = fh.read()
                 new_text = _toml_strip_our_block(text)
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    fh.write(new_text)
-                os.replace(tmp, path)
+                _atomic_write_text(path, new_text)
             else:
                 data, problem = _read_json_file(path)
                 if data is None:
@@ -485,7 +509,7 @@ class Installer:
                     # marker, so keep it: an empty object is harmless.
                 _write_json_file(path, data)
             marker = _read_marker(self.marker_path)
-            marker.pop(runtime, None)
+            marker.pop(rid, None)
             _write_marker(self.marker_path, marker)
         except Exception as e:  # noqa: BLE001
             return dict(base, status=ERROR, detail=str(e))
@@ -532,7 +556,7 @@ def guidance_snippet(runtime: str = "") -> str:
 
 
 def guidance_file_for(runtime: str) -> str:
-    spec = SUPPORTED.get(str(runtime or "").lower())
+    spec = SUPPORTED.get(str(runtime or "").strip().lower())
     return spec["guidance_file"] if spec else "AGENTS.md"
 
 
