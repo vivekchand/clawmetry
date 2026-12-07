@@ -109,8 +109,12 @@ def _own_receiver_port() -> int | None:
     try:
         from clawmetry import instrument as _inst
         info = _inst.probe_receiver()
-        if info and info.get("listening"):
-            return int(info.get("port") or 0) or None
+        if isinstance(info, dict) and info.get("listening"):
+            raw = info.get("port")
+            if isinstance(raw, bool):
+                return None
+            port = int(raw or 0)
+            return port if 1 <= port <= 65535 else None
     except Exception:
         pass
     return None
@@ -149,13 +153,50 @@ def probe_collector_ports() -> list:
     return out
 
 
+def _normalize_username(name: Any) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    return text.casefold() if os.name == "nt" else text
+
+
 def _current_username() -> str:
-    for getter in (lambda: os.getlogin(), lambda: os.environ.get("USER", ""),
-                   lambda: os.environ.get("USERNAME", "")):
+    """Current process owner in the same format psutil reports.
+
+    Prefer psutil.Process().username() and the POSIX effective UID over
+    os.getlogin(): on macOS launchd/non-login sessions os.getlogin() can
+    return 'root' even for an unprivileged user, in headless Linux/containers
+    it raises OSError, and on Windows psutil prefixes DOMAIN\\.
+    """
+    try:
+        import psutil  # type: ignore
+
+        v = psutil.Process().username()
+        if v and str(v).strip():
+            return str(v).strip()
+    except Exception:
+        pass
+    if hasattr(os, "geteuid"):
+        try:
+            import pwd
+
+            v = pwd.getpwuid(os.geteuid()).pw_name
+            if v and str(v).strip():
+                return str(v).strip()
+        except Exception:
+            pass
+    for getter in (lambda: os.environ.get("USER", ""),
+                   lambda: os.environ.get("USERNAME", ""),
+                   lambda: os.getlogin()):
         try:
             v = getter()
-            if v:
-                return str(v)
+            if v and str(v).strip():
+                user = str(v).strip()
+                if os.name == "nt" and "\\" not in user:
+                    domain = str(os.environ.get("USERDOMAIN", "")).strip()
+                    if domain:
+                        return f"{domain}\\{user}"
+                return user
         except Exception:
             continue
     return ""
@@ -176,7 +217,9 @@ def scan_process_env() -> tuple:
                     "Install it (pip install psutil) to also find apps that "
                     "export to somewhere other than a local collector.")
 
-    me = _current_username()
+    me = _normalize_username(_current_username())
+    if not me:
+        return [], "Cannot determine current user to filter processes safely."
     apps: list = []
     seen: set = set()
     scanned = 0
@@ -190,7 +233,7 @@ def scan_process_env() -> tuple:
             break
         scanned += 1
         info = getattr(proc, "info", {}) or {}
-        owner = info.get("username") or ""
+        owner = _normalize_username(info.get("username") or "")
         # Explicit ownership filter. NOT a try/except around environ(): a
         # process we do not own must never be read, and on macOS pid 0
         # answers {} without raising, so the exception is not a boundary.
@@ -202,15 +245,18 @@ def scan_process_env() -> tuple:
             continue
         endpoint = None
         for var in _ENDPOINT_VARS:
-            if env.get(var):
-                endpoint = env[var]
+            raw_ep = env.get(var)
+            if isinstance(raw_ep, str) and raw_ep.strip():
+                endpoint = raw_ep.strip()
                 break
         if not endpoint:
             continue
         # OTEL_SERVICE_NAME is the app's own name for itself and is what a
         # reader recognises; the process name is often just "Python".
-        proc_name = info.get("name") or f"pid {info.get('pid')}"
-        name = env.get("OTEL_SERVICE_NAME") or proc_name
+        proc_name = str(info.get("name") or "").strip() or f"pid {info.get('pid')}"
+        raw_svc = env.get("OTEL_SERVICE_NAME")
+        service_name = raw_svc.strip() if isinstance(raw_svc, str) and raw_svc.strip() else None
+        name = service_name or proc_name
         key = (name, endpoint)
         if key in seen:
             continue
@@ -220,7 +266,7 @@ def scan_process_env() -> tuple:
             "process": str(proc_name),
             "endpoint": str(endpoint),
             "evidence": "process_env",
-            "service_name": env.get("OTEL_SERVICE_NAME") or None,
+            "service_name": service_name,
             "identified": True,
         })
     return apps, None
