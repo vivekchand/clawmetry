@@ -155,11 +155,13 @@ updates:
       # PINS, the recipe file and the docs page.
       - "otel-recipe-langgraph.txt"
       - ".github/requirements/otel-recipe-langgraph.txt"
-    # These releases cannot install on the Python the CI jobs run (3.11), and
-    # a hash-pinned install fails the whole job rather than the one package.
-    # The 2026-09-12 group bump broke E2E Browser Tests (the required E2E Gate
-    # leg, so every OSS PR), Fuzz and Python dependency audit on main at once.
-    # Lift each rule when its job moves to a Python that can install it.
+    # Releases below cannot be installed by the jobs that install these sets,
+    # and a hash-pinned install fails the whole job rather than the one
+    # package. The first three are Requires-Python / wheel walls at the
+    # interpreter the jobs run (3.11); the 2026-09-12 group bump broke E2E
+    # Browser Tests (the required E2E Gate leg, so every OSS PR), Fuzz and
+    # Python dependency audit on main at once. Lift each of those when its job
+    # moves to a Python that can install it.
     ignore:
       - dependency-name: "pyee"          # 14.x requires Python >= 3.12
         versions: [">=14"]
@@ -167,6 +169,61 @@ updates:
         versions: [">=3.1"]
       - dependency-name: "chardet"       # 7.x conflicts with a python-deps.txt pin
         versions: [">=6"]
+      # tornado -- a DEPENDENCY cap, not a Requires-Python wall, which is why
+      # its rationale is spelled out rather than fitted onto the line above.
+      #
+      # tornado is pinned in exactly one set under this directory,
+      # windows-enterprise-tls.txt, where it arrives only as mitmproxy's
+      # dependency for mitmweb. mitmproxy==12.3.1 -- the newest release,
+      # re-measured against PyPI 2026-12-07 -- declares
+      # `tornado<=6.5.10,>=6.5.0`, so 6.5.10 is the exact ceiling and the file
+      # already carries the newest tornado the cap admits. Every release above
+      # it (6.6, 6.6.1, 6.6.2) is outside mitmproxy's own requirement and
+      # cannot resolve beside it.
+      #
+      # Without this rule the group bump proposes one anyway, and two things
+      # break at once. The install is unresolvable, and
+      # tests/test_python_pin_audit_coverage.py fails
+      # test_every_accepted_advisory_matches_the_version_still_pinned, because
+      # audit-acceptance.json holds this file's four accepted tornado
+      # advisories to ==6.5.10 exactly -- by design, so that a bump voids the
+      # acceptance and forces a re-measure. That takes "Syntax & Lint", a gate
+      # on every PR, red. It is happening now: #6913 rewrites the pin to
+      # 6.6.1 (and the header line beside it, to the self-contradictory
+      # "tornado==6.6.1 at the <=6.5.10 ceiling") and is red on exactly that
+      # assertion.
+      #
+      # Why this is a security change and not tidying: while an un-mergeable
+      # group PR is open, Dependabot answers
+      # `pull_request_exists_for_security_update` for this whole directory and
+      # opens NO security updates for ANY of its sets -- the ones that install
+      # bandit, pip-audit and zizmor included. That mechanic is recorded twice
+      # above (py39, otel-recipe-langgraph); this is the third name to hold the
+      # advisory auto-fix path for the CI supply chain shut, and the only one
+      # whose blocker is another package's requirement.
+      #
+      # Ceilinged rather than excluded, which is the opposite call to the two
+      # exclusions above, and the reason is the one those entries give: `ignore`
+      # is scoped to an entry, not a file. That is a cost only when the name is
+      # pinned in sets beside it that COULD take the bump. tornado is pinned in
+      # exactly one file in the repository, so this rule freezes nothing else,
+      # and the blocker here is one version wall rather than a coupling that any
+      # other name in the file would reopen.
+      #
+      # Nothing rots silently behind it. scripts/audit_python_pins.py audits
+      # every set under .github/requirements/ and this one is not exempt, so an
+      # advisory naming tornado fails "Python dependency audit" out loud; the
+      # four already accepted are declared, with their exposure analysed, in
+      # .github/requirements/audit-acceptance.json and the pin file's header.
+      # What is given up is an automatic PR that could not install, not the
+      # verdict.
+      #
+      # Lift this when the CAP moves -- when a mitmproxy release widens its
+      # tornado requirement. At that point the bump is a mitmproxy bump and a
+      # re-resolve, which is what the pin file's header already requires and
+      # what clears the four advisories, every fix for which is above the cap.
+      - dependency-name: "tornado"       # mitmproxy 12.3.1 caps it at <=6.5.10
+        versions: [">=6.6"]
     cooldown:
       default-days: 7
 
