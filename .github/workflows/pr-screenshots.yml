@@ -104,21 +104,40 @@ jobs:
           node-version: "20"
 
       # -- 4. Python deps (shared -- both checkouts pin identical core libs) ---
-      # Install head's requirements; if base differs in a relevant way it
-      # still boots because dashboard.py only needs flask+waitress+duckdb.
+      # The dashboard's boot closure, hash-pinned. Both checkouts boot from
+      # the same environment: dashboard.py needs flask+waitress+duckdb, and
+      # if base differs from head in a relevant way it still boots.
       - name: Install Python deps
         run: |
           # Bootstrap pip from the hash-pinned set rather than resolving the
-          # latest release at job start. The `head/requirements.txt` install
-          # below stays unpinned on purpose -- that checkout is the PR's own,
-          # which is the thing under test. duckdb and requests are not: they
-          # are the harness standing around it, so they come from a pinned
-          # set like every other install in this repo's CI.
+          # latest release at job start, then install the dashboard's boot
+          # closure from the same hash-pinned set the other five workflows
+          # that start `python dashboard.py` use.
+          #
+          # This step used to resolve `head/requirements.txt` unpinned, on the
+          # grounds that the head checkout is the thing under test. It is --
+          # but requirements.txt does not carry the code under test. The code
+          # comes from the git checkout; the file lists third-party libraries
+          # against lower bounds (`flask>=3.1.3`, `psutil>=7.2.2`,
+          # `zstandard>=0.25.0`, ...), so every run re-resolved whatever the
+          # index served that minute. That is the same "harness standing
+          # around the thing under test" the old comment said should come from
+          # a pinned set, and this job holds `contents: write` and
+          # `pull-requests: write`, so whatever resolves here runs with those.
+          #
+          # dashboard-boot.txt is a strict superset of the six names the
+          # per-job pr-screenshots.txt set carried, at identical versions, so
+          # that file is removed rather than installed twice. truststore and
+          # zstandard are not in the closure and are not needed: both are
+          # guarded, lazy imports on daemon paths this job never starts, and
+          # the screenshots render from a seeded synthetic DuckDB fixture.
+          # pytest and pytest-playwright are not needed either -- the visual
+          # diff runs under Node.
+          #
           # `head/` prefix: this job checks the repo out into head/ and base/,
           # never at the workspace root, so the sets live under head/ too.
           python -m pip install --require-hashes -r head/.github/requirements/pip-bootstrap.txt
-          pip install -r head/requirements.txt
-          pip install --require-hashes -r head/.github/requirements/pr-screenshots.txt
+          pip install --require-hashes -r head/.github/requirements/dashboard-boot.txt
 
       # -- 5. Node deps (Playwright + pixelmatch + pngjs) ----------------------
       # `npm ci` against the committed ci-node/visual-diff/package-lock.json, not a
