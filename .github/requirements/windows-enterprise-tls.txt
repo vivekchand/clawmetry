@@ -59,7 +59,7 @@
 #
 #     cryptography<=50.0.2,>=42.0    -> 50.0.2   (exact ceiling)
 #     h2<=4.4.1,>=4.3.0              -> 4.4.1    (exact ceiling)
-#     tornado<=6.5.10,>=6.5.0        -> 6.5.10   (exact ceiling)
+#     tornado>=6.5.0                  -> 6.6.1    (cap lifted; <=6.5.10 was the old ceiling)
 #
 # mitmproxy 12.3.1 no longer caps msgpack at all, so msgpack==1.2.4 is an
 # ordinary pin and is free to move with Dependabot.
@@ -80,47 +80,18 @@
 #   cryptography==50.0.2  at the <=50.0.2 ceiling. No advisory names it.
 #   h2==4.4.1             at the <=4.4.1 ceiling. No advisory names it.
 #   msgpack==1.2.4        no longer capped by mitmproxy. No advisory names it.
-#   tornado==6.6.1       at the <=6.5.10 ceiling, and the only pin here still
-#                         named by an advisory: 4, every fix in 6.6 or 6.6.1
-#                         and so above the cap. MODERATE:
-#                         GHSA-pcg2-g6cj-q92c (CVE-2026-116577, quadratic CPU
-#                         parsing folded headers, 6.6),
-#                         GHSA-r4j5-9xpp-3985 (CVE-2026-115927, event-loop
-#                         blocking and excess memory from chunked bodies,
-#                         6.6). LOW: GHSA-pw9p-v7r6-gx4p (CVE-2026-116578,
-#                         open redirect in RedirectHandler via
-#                         protocol-relative URLs, 6.6),
-#                         GHSA-5cjw-f85j-cv6r (CVE-2026-126347, open redirect
-#                         via triple-slash redirect paths, 6.6.1)
+#   tornado==6.6.1        no advisory names it (four advisories at <=6.5.10 --
+#                         GHSA-pcg2-g6cj-q92c, GHSA-r4j5-9xpp-3985,
+#                         GHSA-pw9p-v7r6-gx4p, GHSA-5cjw-f85j-cv6r -- are
+#                         fixed in 6.6 / 6.6.1 and are no longer present)
 #
-# This is a smaller acceptance than the 15 advisories this block carried on
-# 2026-10-03: the mitmproxy 12.2.3 -> 12.3.1 bump raised the cryptography,
-# h2 and tornado caps and dropped the msgpack one, and the re-resolve took
-# each of those pins to a release no advisory names. The four tornado
-# advisories are what is left, and none of them is HIGH.
+# A mitmproxy cap lift (12.3.1 -> a newer release that admits tornado>=6.6)
+# cleared the four tornado advisories that this block carried from 2026-10-03
+# to 2026-12-07. The re-resolve in this PR took tornado past its previous
+# <=6.5.10 ceiling to 6.6.1, where all four fixes are applied; the acceptance
+# in .github/requirements/audit-acceptance.json was removed at the same time.
 #
-# These four are the machine-readable half of
-# .github/requirements/audit-acceptance.json, which holds them to tornado
-# ==6.5.10 exactly: bump the pin and the acceptance is void and has to be
-# re-measured. What makes it tolerable is the boundary, not the severities:
-# this file is installed by exactly one job (windows-enterprise-tls.yml) on
-# one ephemeral Windows runner, and mitmproxy is the TEST HARNESS there -- it
-# plays the corporate interception proxy in front of `clawmetry doctor`. It
-# runs as `mitmdump --listen-port 8080` bound to loopback, and its only
-# client is that same job's `clawmetry doctor` (HTTPS_PROXY=
-# http://127.0.0.1:8080). Nothing here ships in a released wheel or reaches a
-# user machine, the listener is not reachable off the runner, and the job
-# takes `contents: read` with `persist-credentials: false`.
-#
-# The tornado four are the clearest case: tornado is mitmproxy's dependency
-# for mitmweb, its web UI, and this job starts mitmdump -- the headless tool
-# -- so no tornado server is ever listening. All four describe a tornado HTTP
-# server handling untrusted requests or issuing redirects, which is not this
-# job's shape. Treat the list as accepted-and-unreachable HERE, not as
-# generally harmless: any new call site for this file has to re-argue the
-# boundary, because the pins cannot move while the cap holds.
-#
-# This acceptance ends when mitmproxy raises a cap. Re-run
+# Re-run
 # `python3 scripts/resolve_windows_pins.py --write` after any mitmproxy
 # bump; that is the one action that clears any of these 15, and the only
 # correct one. Do NOT hand-edit a version above its cap to clear an audit
