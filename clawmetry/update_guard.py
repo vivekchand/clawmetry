@@ -22,6 +22,7 @@ point swallows and logs.
 """
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -112,8 +113,12 @@ def _pip_install_version(version):
     except Exception:
         pass
     try:
+        cmd = [py, "-m", "pip", "install", "--no-cache-dir", "clawmetry==%s" % version]
+        if os.name == "nt":
+            # Match update_respawn: end-user Windows hosts have no MSVC toolchain.
+            cmd.insert(4, "--only-binary=:all:")
         proc = subprocess.run(
-            [py, "-m", "pip", "install", "--no-cache-dir", "clawmetry==%s" % version],
+            cmd,
             timeout=300, capture_output=True, text=True,
         )
         if proc.returncode != 0:
@@ -133,7 +138,12 @@ def check_boot_and_maybe_rollback(current_version, _install=None, _exit=None):
         state = _read_state()
         if not state:
             return "idle"
-        if time.time() - float(state.get("ts", 0) or 0) > WINDOW_S:
+        ts_raw = state.get("ts", 0)
+        try:
+            ts_val = float(0 if ts_raw is None or isinstance(ts_raw, bool) else ts_raw)
+        except (TypeError, ValueError):
+            ts_val = float("nan")
+        if not math.isfinite(ts_val) or time.time() - ts_val > WINDOW_S:
             _clear_state()
             return "expired"
         if str(state.get("target", "")) != str(current_version):
@@ -142,7 +152,15 @@ def check_boot_and_maybe_rollback(current_version, _install=None, _exit=None):
             _clear_state()
             return "mismatch"
 
-        boots = int(state.get("boots", 0) or 0) + 1
+        boots_raw = state.get("boots", 0)
+        if isinstance(boots_raw, bool) or boots_raw is None:
+            prev_boots = 0
+        else:
+            try:
+                prev_boots = max(0, int(boots_raw))
+            except (TypeError, ValueError):
+                prev_boots = 0
+        boots = prev_boots + 1
         if boots >= MAX_BOOTS:
             prev = str(state.get("prev", "") or "")
             log.error(
@@ -152,7 +170,8 @@ def check_boot_and_maybe_rollback(current_version, _install=None, _exit=None):
             ok = bool(prev) and (_install or _pip_install_version)(prev)
             try:
                 ROLLBACK_MARKER.parent.mkdir(parents=True, exist_ok=True)
-                with open(ROLLBACK_MARKER, "w") as f:
+                tmp_marker = ROLLBACK_MARKER.with_suffix(".json.tmp")
+                with open(tmp_marker, "w") as f:
                     json.dump({
                         "from": str(current_version),
                         "to": prev,
@@ -160,6 +179,7 @@ def check_boot_and_maybe_rollback(current_version, _install=None, _exit=None):
                         "ts": time.time(),
                         "reason": state.get("reason", ""),
                     }, f)
+                os.replace(tmp_marker, ROLLBACK_MARKER)
             except Exception:
                 pass
             _clear_state()

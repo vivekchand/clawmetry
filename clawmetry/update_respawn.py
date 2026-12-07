@@ -174,100 +174,112 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        log_dir = os.path.dirname(log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
     except Exception:
         pass
-    log = open(log_path, "ab", buffering=0)
+    with open(log_path, "ab", buffering=0) as log:
+        def _say(msg: str) -> None:
+            try:
+                log.write((time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n").encode())
+            except Exception:
+                pass
 
-    def _say(msg: str) -> None:
+        _say(f"[update-respawn] waiting for parent pid {parent_pid_int} to exit")
+        if not _wait_for_pid_exit(parent_pid_int, timeout_secs=90.0):
+            _say("[update-respawn] parent did not exit in 90s; aborting (no relaunch, "
+                 "the still-running parent keeps serving)")
+            # Release the cross-process update lock the parent handed off to us:
+            # no pip ran, and without this the still-running parent's next check
+            # cycles all skip ("another process is updating") until the 900s
+            # staleness window breaks the lock — a silent 15-minute update stall.
+            try:
+                os.remove(os.path.expanduser("~/.clawmetry/update-in-progress.lock"))
+            except OSError:
+                pass
+            return 1
+
+        spec = f"clawmetry=={target}" if target and target != "latest" else "clawmetry"
+        _say(f"[update-respawn] parent gone; pip install --upgrade {spec}")
+        ok = False
         try:
-            log.write((time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n").encode())
-        except Exception:
-            pass
+            # Retry ladder sized for the two real failure modes seen live
+            # (2026-07-28): the PyPI simple-index propagation lag (the JSON API
+            # advertises a release 1-3 minutes before pip can install it) and a
+            # sibling process briefly holding the launcher exe. 10s+10s was too
+            # short for either. Final attempt carries wait=0 so we relaunch
+            # immediately instead of sleeping after giving up.
+            for attempt, wait in ((1, 20), (2, 60), (3, 0)):
+                pip_kwargs = {"stdout": log, "stderr": log, "timeout": 300}
+                if os.name == "nt":
+                    pip_kwargs["creationflags"] = _NO_WINDOW
+                argv = [sys.executable, "-m", "pip", "install", "--upgrade",
+                        "--no-cache-dir", spec]
+                if os.name == "nt":
+                    # No compiler on end-user Windows: a dependency without a
+                    # wheel must fail as "no matching distribution", never as
+                    # an MSVC source-build demand (field failure 2026-08-29,
+                    # cffi<2 on Python 3.14).
+                    argv.insert(5, "--only-binary=:all:")
+                try:
+                    proc = subprocess.run(argv, **pip_kwargs)
+                except subprocess.TimeoutExpired:
+                    suffix = f"; retrying in {wait}s" if wait else "; giving up"
+                    _say(f"[update-respawn] pip attempt {attempt} timed out{suffix}")
+                except OSError as exc:
+                    suffix = f"; retrying in {wait}s" if wait else "; giving up"
+                    _say(f"[update-respawn] pip attempt {attempt} errored ({exc}){suffix}")
+                else:
+                    if proc.returncode == 0:
+                        ok = True
+                        _prune_stale_dist_info(target, _say)
+                        break
+                    suffix = f"; retrying in {wait}s" if wait else "; giving up"
+                    _say(f"[update-respawn] pip attempt {attempt} failed "
+                         f"(exit {proc.returncode}){suffix}")
+                if wait:
+                    time.sleep(wait)
+        finally:
+            # Release the cross-process update lock the PARENT was holding when
+            # it handed off (see routes/update_check.py): the lock now rides
+            # through the handoff so a sibling process cannot start a concurrent
+            # pip while this helper works — the exact race that bricked
+            # site-packages metadata on the 0.12.580 run.
+            try:
+                os.remove(os.path.expanduser("~/.clawmetry/update-in-progress.lock"))
+            except OSError:
+                pass
 
-    _say(f"[update-respawn] waiting for parent pid {parent_pid_int} to exit")
-    if not _wait_for_pid_exit(parent_pid_int, timeout_secs=90.0):
-        _say("[update-respawn] parent did not exit in 90s; aborting (no relaunch, "
-             "the still-running parent keeps serving)")
-        # Release the cross-process update lock the parent handed off to us:
-        # no pip ran, and without this the still-running parent's next check
-        # cycles all skip ("another process is updating") until the 900s
-        # staleness window breaks the lock — a silent 15-minute update stall.
-        try:
-            os.remove(os.path.expanduser("~/.clawmetry/update-in-progress.lock"))
-        except OSError:
-            pass
-        return 1
-
-    spec = f"clawmetry=={target}" if target and target != "latest" else "clawmetry"
-    _say(f"[update-respawn] parent gone; pip install --upgrade {spec}")
-    ok = False
-    try:
-        # Retry ladder sized for the two real failure modes seen live
-        # (2026-07-28): the PyPI simple-index propagation lag (the JSON API
-        # advertises a release 1-3 minutes before pip can install it) and a
-        # sibling process briefly holding the launcher exe. 10s+10s was too
-        # short for either.
-        for attempt, wait in ((1, 20), (2, 60), (3, 120)):
-            pip_kwargs = {"stdout": log, "stderr": log, "timeout": 300}
-            if os.name == "nt":
-                pip_kwargs["creationflags"] = _NO_WINDOW
-            argv = [sys.executable, "-m", "pip", "install", "--upgrade",
-                    "--no-cache-dir", spec]
-            if os.name == "nt":
-                # No compiler on end-user Windows: a dependency without a
-                # wheel must fail as "no matching distribution", never as
-                # an MSVC source-build demand (field failure 2026-08-29,
-                # cffi<2 on Python 3.14).
-                argv.insert(5, "--only-binary=:all:")
-            proc = subprocess.run(argv, **pip_kwargs)
-            if proc.returncode == 0:
-                ok = True
-                _prune_stale_dist_info(target, _say)
-                break
-            _say(f"[update-respawn] pip attempt {attempt} failed "
-                 f"(exit {proc.returncode}); retrying in {wait}s")
-            time.sleep(wait)
-    finally:
-        # Release the cross-process update lock the PARENT was holding when
-        # it handed off (see routes/update_check.py): the lock now rides
-        # through the handoff so a sibling process cannot start a concurrent
-        # pip while this helper works — the exact race that bricked
-        # site-packages metadata on the 0.12.580 run.
-        try:
-            os.remove(os.path.expanduser("~/.clawmetry/update-in-progress.lock"))
-        except OSError:
-            pass
-
-    _say(f"[update-respawn] install {'succeeded' if ok else 'FAILED'}; "
-         f"relaunching: {relaunch_cmd}")
-    # Relaunch EITHER WAY: a failed install must still bring the service back
-    # on the old version rather than leaving the machine with nothing running.
-    #
-    # PYTHONIOENCODING / PYTHONUTF8 are load-bearing: the relaunched process
-    # writes stdout to THIS LOG FILE (not a console), so Python picks the
-    # locale codec — cp1252 on Windows — and the startup banner's arrows and
-    # emoji die with UnicodeEncodeError, killing the freshly updated
-    # dashboard right after a perfect install (live-hit on the 0.12.579
-    # unattended run, 2026-07-28; same encoding class as the #3791 CLI bug).
-    env = dict(os.environ)
-    env.setdefault("PYTHONIOENCODING", "utf-8")
-    env.setdefault("PYTHONUTF8", "1")
-    kwargs = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": log,
-              "close_fds": True, "env": env}
-    if os.name == "nt":
-        # NO_WINDOW (hidden console), NOT _DETACHED (no console): the
-        # relaunched daemon is a console-subsystem exe whose pip-launcher
-        # re-execs python.exe workers — with a DETACHED parent each worker
-        # allocated a fresh VISIBLE console that sat on screen for the
-        # daemon's lifetime (founder report 2026-08-09, persistent Windows
-        # Terminal tab titled with the venv exe path). A hidden console is
-        # inherited by every descendant; new process group unchanged.
-        kwargs["creationflags"] = _NO_WINDOW | 0x00000200
-    else:
-        kwargs["start_new_session"] = True
-    subprocess.Popen(relaunch_cmd, **kwargs)
-    return 0 if ok else 1
+        _say(f"[update-respawn] install {'succeeded' if ok else 'FAILED'}; "
+             f"relaunching: {relaunch_cmd}")
+        # Relaunch EITHER WAY: a failed install must still bring the service back
+        # on the old version rather than leaving the machine with nothing running.
+        #
+        # PYTHONIOENCODING / PYTHONUTF8 are load-bearing: the relaunched process
+        # writes stdout to THIS LOG FILE (not a console), so Python picks the
+        # locale codec — cp1252 on Windows — and the startup banner's arrows and
+        # emoji die with UnicodeEncodeError, killing the freshly updated
+        # dashboard right after a perfect install (live-hit on the 0.12.579
+        # unattended run, 2026-07-28; same encoding class as the #3791 CLI bug).
+        env = dict(os.environ)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUTF8", "1")
+        kwargs = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": log,
+                  "close_fds": True, "env": env}
+        if os.name == "nt":
+            # NO_WINDOW (hidden console), NOT _DETACHED (no console): the
+            # relaunched daemon is a console-subsystem exe whose pip-launcher
+            # re-execs python.exe workers — with a DETACHED parent each worker
+            # allocated a fresh VISIBLE console that sat on screen for the
+            # daemon's lifetime (founder report 2026-08-09, persistent Windows
+            # Terminal tab titled with the venv exe path). A hidden console is
+            # inherited by every descendant; new process group unchanged.
+            kwargs["creationflags"] = _NO_WINDOW | 0x00000200
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen(relaunch_cmd, **kwargs)
+        return 0 if ok else 1
 
 
 if __name__ == "__main__":
