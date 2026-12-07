@@ -101,6 +101,60 @@ updates:
       # no dependencies of its own, so that is a one-line change.
       - "pip-bootstrap-py39.txt"
       - ".github/requirements/pip-bootstrap-py39.txt"
+      # otel-recipe-langgraph.txt is the third instance of the same hole, and
+      # the only one of the three where the blocker is a guard test rather than
+      # a Requires-Python wall.
+      #
+      # That file is the hash-pinned half of a THREE-WAY coupling.
+      # tests/test_otel_recipe_langgraph.py carries the recipe's versions in its
+      # own `PINS` dict and asserts all three copies agree:
+      # `examples/otel/langgraph/requirements.txt` must equal PINS exactly, this
+      # lockfile must match PINS name by name, and docs/OTEL_RECIPE_LANGGRAPH.md
+      # must record each one. Dependabot can only ever write the file inside the
+      # directory it is configured for, so a bump here moves one of the three and
+      # the other two stay put -- which is a test failure by construction, not a
+      # flake and not something a rerun clears.
+      #
+      # It is happening now. #6910, the open ci-scanners group PR, bumps
+      # langchain-core 1.8.4 -> 1.8.5 in this file while PINS, the recipe file and
+      # the docs page all still say 1.8.4, and
+      # test_ci_job_runs_the_recipe_with_pinned_versions fails on exactly that
+      # line. "Syntax & Lint" -- a gate on every PR -- is red on it.
+      #
+      # The reason this is a security change and not tidying: that red group PR
+      # is un-mergeable, and while it is open Dependabot answers
+      # `pull_request_exists_for_security_update` for this whole directory and
+      # opens NO security updates for ANY of its sets -- including the ones that
+      # install bandit, pip-audit and zizmor. The same mechanic is recorded for
+      # py39 above. One coupled file is holding the advisory auto-fix path for
+      # this repository's entire CI supply chain shut.
+      #
+      # Excluded rather than ceilinged for the reason given above: `ignore` is
+      # scoped to an entry, not a file, so a rule naming langchain-core here
+      # would equally freeze that name in the sets beside it, and the next
+      # routine bump of any OTHER name in this file would reopen the same red.
+      # The blocker is the coupling, not one version.
+      #
+      # Nothing silently rots behind this. The file stays inside the advisory
+      # gate: scripts/audit_python_pins.py audits every set under
+      # .github/requirements/ and this one is not exempt, so an advisory naming
+      # it fails "Python dependency audit" out loud rather than passing
+      # unnoticed. What is given up is the automatic PR, not the verdict.
+      #
+      # Moving these pins was never a bare version change anyway. The test's own
+      # header states that PINS moves are deliberate: the live half of the guard
+      # (scripts/verify_otel_recipe_langgraph.py, run by ci.yml's
+      # otel-recipe-langgraph job against a real dashboard) has to re-prove what
+      # the new versions emit, and the fixture corpus is recaptured by hand when
+      # opentelemetry-instrumentation-langchain moves. A bump here is a
+      # four-file change with a verification step, which is not work Dependabot
+      # was ever going to finish.
+      #
+      # Lift this when the coupling is what changes -- when the recipe's
+      # versions are derived from this lockfile instead of being restated in
+      # PINS, the recipe file and the docs page.
+      - "otel-recipe-langgraph.txt"
+      - ".github/requirements/otel-recipe-langgraph.txt"
     # These releases cannot install on the Python the CI jobs run (3.11), and
     # a hash-pinned install fails the whole job rather than the one package.
     # The 2026-09-12 group bump broke E2E Browser Tests (the required E2E Gate
