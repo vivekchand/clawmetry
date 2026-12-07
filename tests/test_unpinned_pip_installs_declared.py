@@ -1,15 +1,15 @@
 """Every unpinned `pip install` in CI, the images and the installer is declared.
 
-`--require-hashes` is how this repo installs almost everything: 68 install
+`--require-hashes` is how this repo installs almost everything: 78 install
 sites across the workflows, the Dockerfiles and the composite actions resolve
 from a hash-pinned set in `.github/requirements/`, so a compromised or yanked
 release cannot change what a job runs. Dozens of hardening PRs put those pins
 in place one workflow at a time.
 
-Twenty install sites are deliberately NOT pinned, and they fall into two
+Twenty-one install sites are deliberately NOT pinned, and they fall into two
 groups.
 
-Ten of them install this repository's own working tree or a wheel built
+Eleven of them install this repository's own working tree or a wheel built
 earlier in the same job -- `pip install .`, `pip install -e .`,
 `pip install dist/clawmetry-*.whl`. There is nothing to pin: the artifact is
 the code under test, it never came from an index, and a hash would describe
@@ -26,25 +26,35 @@ layers with nothing to fetch. `tests/test_docker_runtime_pin.py` and
 `tests/test_selfhosted_runtime_pin.py` are what keep those two sets complete;
 this guard only counts install sites and cannot see the difference.
 
-The other ten resolve from an index without a hash, on purpose, and each one
-has a reason that is specific enough to write down. The release canary
-installs the exact version just published, because proving a published release
-installs is the entire job. The SBOM step installs `requirements.txt`
+The other ten (nine distinct commands; conformance-heartbeat runs the same
+install in two jobs) resolve from an index without a hash, on purpose, and
+each one has a reason that is specific enough to write down. The release
+canary installs the exact version just published, because proving a published
+release installs is the entire job. The SBOM step installs `requirements.txt`
 unpinned, because an SBOM of a frozen environment would describe the frozen
 file instead of what `pip install clawmetry` produces today. The cross-repo
 handoff installs clawmetry-cloud's requirements, which live in another
 repository and move when it moves, so no file here could carry their hashes.
-Those ten are listed in `ACCEPTED` with the reason each is accepted.
+Those nine are listed in `ACCEPTED` with the reason each is accepted.
 
 They are the pip half of this repository's remaining OSSF Scorecard
 Pinned-Dependencies findings, and they are why that probe will not reach 10.
 That is a deliberate ceiling, not a backlog.
 
-What was missing is a floor. Every one of those twenty sites already carried
+A declared exception is not permanent, though, and one of them did not
+survive review. `pr-screenshots.yml` resolved `head/requirements.txt`
+unpinned, declared as "the PR's own requirements -- the thing under test".
+The code under test comes from the git checkout; that file lists third-party
+libraries against lower bounds, which is the harness, not the subject. It now
+installs the dashboard's hash-pinned boot closure like the five other
+workflows that start `python dashboard.py`. Read the reasons here as claims
+to re-check, not as settled.
+
+What was missing is a floor. Every one of those sites already carried
 an inline comment explaining itself, and several carry an explicit "do not
-'fix' this" note -- but nothing checked the set. An eleventh unpinned
+'fix' this" note -- but nothing checked the set. A tenth unpinned
 `pip install` added to a workflow next week would resolve from the network
-with no hash, draw a sixteenth Scorecard finding, and pass every check in this
+with no hash, draw another Scorecard finding, and pass every check in this
 repository, because the only thing standing between the pinned installs and
 the unpinned ones was a reviewer remembering which was which. That is the same
 gap `tests/test_pip_bootstrap_py39_pin.py` was written to close, for the same
@@ -230,14 +240,6 @@ ACCEPTED = {
         "back as `clawmetry==X.Y.Z`, so the version IS pinned -- by the file "
         "the cloud image builds from. A hash here would have to be updated in "
         "lockstep with another repository's Dockerfile."
-    ),
-    (
-        os.path.join(".github", "workflows", "pr-screenshots.yml"),
-        "-r head/requirements.txt",
-    ): (
-        "The PR's own requirements, from its own checkout -- the thing under "
-        "test. The harness standing around it (duckdb, requests, Playwright) "
-        "comes from hash-pinned sets in the same step."
     ),
     (
         os.path.join(".github", "workflows", "release-canary.yml"),
