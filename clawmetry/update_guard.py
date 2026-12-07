@@ -53,13 +53,17 @@ def _read_state():
         return None
 
 
+def _write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
 def _write_state(state):
     try:
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_PATH.with_suffix(".json.tmp")
-        with open(tmp, "w") as f:
-            json.dump(state, f)
-        os.replace(tmp, STATE_PATH)
+        _write_json(STATE_PATH, state)
     except Exception as exc:
         log.warning("update guard: could not write state: %s", exc)
 
@@ -115,12 +119,8 @@ def _pip_install_version(version):
     try:
         cmd = [py, "-m", "pip", "install", "--no-cache-dir", "clawmetry==%s" % version]
         if os.name == "nt":
-            # Match update_respawn: end-user Windows hosts have no MSVC toolchain.
             cmd.insert(4, "--only-binary=:all:")
-        proc = subprocess.run(
-            cmd,
-            timeout=300, capture_output=True, text=True,
-        )
+        proc = subprocess.run(cmd, timeout=300, capture_output=True, text=True)
         if proc.returncode != 0:
             tail = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
             log.error("update guard: rollback pip failed (%s): %s", proc.returncode, tail)
@@ -147,19 +147,14 @@ def check_boot_and_maybe_rollback(current_version, _install=None, _exit=None):
             _clear_state()
             return "expired"
         if str(state.get("target", "")) != str(current_version):
-            # We are not running the version the guard was armed for (the
-            # update never applied, or a manual fix already happened).
             _clear_state()
             return "mismatch"
 
         boots_raw = state.get("boots", 0)
-        if isinstance(boots_raw, bool) or boots_raw is None:
+        try:
+            prev_boots = 0 if isinstance(boots_raw, bool) or boots_raw is None else max(0, int(boots_raw))
+        except (TypeError, ValueError):
             prev_boots = 0
-        else:
-            try:
-                prev_boots = max(0, int(boots_raw))
-            except (TypeError, ValueError):
-                prev_boots = 0
         boots = prev_boots + 1
         if boots >= MAX_BOOTS:
             prev = str(state.get("prev", "") or "")
@@ -169,17 +164,13 @@ def check_boot_and_maybe_rollback(current_version, _install=None, _exit=None):
             )
             ok = bool(prev) and (_install or _pip_install_version)(prev)
             try:
-                ROLLBACK_MARKER.parent.mkdir(parents=True, exist_ok=True)
-                tmp_marker = ROLLBACK_MARKER.with_suffix(".json.tmp")
-                with open(tmp_marker, "w") as f:
-                    json.dump({
-                        "from": str(current_version),
-                        "to": prev,
-                        "ok": bool(ok),
-                        "ts": time.time(),
-                        "reason": state.get("reason", ""),
-                    }, f)
-                os.replace(tmp_marker, ROLLBACK_MARKER)
+                _write_json(ROLLBACK_MARKER, {
+                    "from": str(current_version),
+                    "to": prev,
+                    "ok": bool(ok),
+                    "ts": time.time(),
+                    "reason": state.get("reason", ""),
+                })
             except Exception:
                 pass
             _clear_state()
