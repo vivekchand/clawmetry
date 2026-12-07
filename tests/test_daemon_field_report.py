@@ -408,3 +408,38 @@ def test_keepalive_advances_stall_watchdog(home, monkeypatch, sent):
     monkeypatch.setattr(sync.time, "monotonic", lambda: 7000.0)
     sync._report_if_ingest_stalled()
     assert sent == [], sent
+
+
+def test_throttle_normalizes_case_whitespace_and_unknown_classes(home, sent):
+    assert fr._dedupe_file("Daemon_Lock_Refused").name == "field_report_daemon_lock_refused.stamp"
+    assert fr._dedupe_file("unlisted-failure-one").name == "field_report_unknown.stamp"
+    assert fr.report_daemon_failure("Daemon_Lock_Refused") is True
+    assert fr.report_daemon_failure("  daemon_lock_refused  ") is False
+    assert fr.report_daemon_failure("unlisted-failure-one") is True
+    assert fr.report_daemon_failure("unlisted-failure-two") is False
+    assert [p["failure_class"] for p in sent] == ["daemon_lock_refused", "unknown"]
+    assert fr._dedupe_file("daemon_lock_refused").exists()
+    assert fr._dedupe_file("unknown").exists()
+
+
+def test_egress_check_exception_fails_closed(home, monkeypatch, sent):
+    from clawmetry import endpoints, telemetry
+
+    monkeypatch.undo()
+    monkeypatch.setattr(fr, "_config_dir", lambda: home)
+    monkeypatch.setattr(fr, "_install_id", lambda: "1" * 32)
+    monkeypatch.setattr(fr, "_send", sent.append)
+    monkeypatch.setattr(telemetry, "_is_optout", lambda: False)
+    monkeypatch.setattr(
+        endpoints, "egress_suppressed",
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert fr._suppressed() == "egress_unavailable"
+    assert fr.report_daemon_failure("daemon_lock_refused") is False
+    assert sent == []
+
+
+def test_last_sync_age_accepts_lowercase_z_suffix(home, monkeypatch):
+    _state(home, monkeypatch, "2026-09-08T19:32:21z")
+    age = fr.last_sync_age_secs()
+    assert age is not None and age > 3600
