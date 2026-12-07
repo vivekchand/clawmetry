@@ -289,3 +289,113 @@ def test_dashboard_update_thread_still_checks_on_a_managed_install(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", _record)
     update_check._check_for_update()
     assert reached, "a managed install must still be told about new versions"
+
+
+def _isolate_telemetry(monkeypatch, tmp_path):
+    import json
+    from clawmetry import telemetry
+
+    cfg_dir = tmp_path / ".clawmetry"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", cfg_dir)
+    monkeypatch.setattr(telemetry, "INSTALL_ID_FILE", cfg_dir / "install_id")
+    monkeypatch.setattr(telemetry, "OPTOUT_MARKER", cfg_dir / "notelemetry")
+    monkeypatch.setattr(telemetry, "STATE_FILE", cfg_dir / "telemetry_state.json")
+    monkeypatch.setattr(telemetry, "CONFIG_JSON", cfg_dir / "config.json")
+    monkeypatch.setattr(telemetry, "NOCLOUD_MARKER", cfg_dir / "nocloud")
+    monkeypatch.setattr(telemetry, "DESKTOP_PING_DELAY_SEC", 0.0)
+    monkeypatch.setattr(telemetry, "_monitored_runtimes", lambda: [])
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"api_key": "cm_live_secret", "node_id": "n1"}),
+        encoding="utf-8",
+    )
+    for key in ("CLAWMETRY_NO_TELEMETRY", "DO_NOT_TRACK", "CLAWMETRY_DESKTOP_PING_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CLAWMETRY_LAUNCHER", "desktop")
+    return telemetry
+
+
+@pytest.mark.parametrize("env", PRIVATE_ENVS)
+def test_desktop_ping_never_calls_out_when_private(monkeypatch, tmp_path, env):
+    telemetry = _isolate_telemetry(monkeypatch, tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    posted = []
+    monkeypatch.setattr(telemetry, "_post", lambda *a, **kw: posted.append((a, kw)))
+    telemetry._send_desktop_ping("0.12.960")
+    assert posted == [], f"desktop ping phoned home under {env}"
+
+
+def test_desktop_ping_fails_closed_when_the_gate_raises(monkeypatch, tmp_path):
+    telemetry = _isolate_telemetry(monkeypatch, tmp_path)
+
+    def _boom():
+        raise ImportError("simulated partial install")
+
+    monkeypatch.setattr(endpoints, "egress_suppressed", _boom)
+    posted = []
+    monkeypatch.setattr(telemetry, "_post", lambda *a, **kw: posted.append((a, kw)))
+    assert telemetry._resolve_desktop_ping_url() == ""
+    telemetry._send_desktop_ping("0.12.960")
+    assert posted == []
+
+
+def test_desktop_ping_explicit_override_still_wins(monkeypatch, tmp_path):
+    telemetry = _isolate_telemetry(monkeypatch, tmp_path)
+    monkeypatch.setenv("SELF_HOSTED", "true")
+    monkeypatch.setenv("CLAWMETRY_DESKTOP_PING_URL", "https://collector.acme.internal/open")
+    assert telemetry._resolve_desktop_ping_url() == "https://collector.acme.internal/open"
+
+
+def test_desktop_ping_still_fires_on_managed_cloud(monkeypatch, tmp_path):
+    telemetry = _isolate_telemetry(monkeypatch, tmp_path)
+    posted = []
+    monkeypatch.setattr(
+        telemetry, "_post",
+        lambda payload, url, api_key="": posted.append((payload, url, api_key)),
+    )
+    telemetry._send_desktop_ping("0.12.960")
+    assert len(posted) == 1
+    assert posted[0][1] == "https://app.clawmetry.com/api/desktop/open"
+    assert posted[0][2] == "cm_live_secret"
+
+
+def test_field_report_fails_closed_when_the_gate_raises(monkeypatch):
+    from clawmetry import field_report, telemetry
+
+    monkeypatch.setattr(telemetry, "_is_optout", lambda: False)
+    monkeypatch.setattr(
+        endpoints, "egress_suppressed",
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert field_report._suppressed() == "egress_unavailable"
+
+
+def test_config_endpoint_cache_invalidates_on_path_delete_and_same_mtime(monkeypatch, tmp_path):
+    import json
+    import os
+
+    cfg_a = tmp_path / "a.json"
+    cfg_b = tmp_path / "b.json"
+    cfg_a.write_text(json.dumps({"endpoint": "https://a.internal"}), encoding="utf-8")
+    cfg_b.write_text(json.dumps({"endpoint": "https://b.internal"}), encoding="utf-8")
+    os.utime(cfg_a, (1700000000, 1700000000))
+    os.utime(cfg_b, (1700000000, 1700000000))
+
+    monkeypatch.setattr(endpoints, "_cfg_cache", None)
+    monkeypatch.setattr(endpoints, "CONFIG_PATH", str(cfg_a))
+    assert endpoints._config_endpoint() == "https://a.internal"
+
+    # Switching CONFIG_PATH to a distinct file with identical mtime must not hit stale cache.
+    monkeypatch.setattr(endpoints, "CONFIG_PATH", str(cfg_b))
+    assert endpoints._config_endpoint() == "https://b.internal"
+
+    # Same path rewritten with different size inside the same mtime tick must refresh.
+    cfg_b.write_text(json.dumps({"endpoint": "https://longer-b.internal"}), encoding="utf-8")
+    os.utime(cfg_b, (1700000000, 1700000000))
+    assert endpoints._config_endpoint() == "https://longer-b.internal"
+
+    # Removing the config file must clear the cached entry.
+    cfg_b.unlink()
+    assert endpoints._config_endpoint() == ""
+    assert endpoints._cfg_cache is None

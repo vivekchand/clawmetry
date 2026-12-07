@@ -38,29 +38,37 @@ DEFAULT_APP_URL = "https://app.clawmetry.com"
 
 CONFIG_PATH = os.path.expanduser("~/.clawmetry/config.json")
 
-# (mtime, endpoint-value) cache so hot paths (heartbeat every 3s) don't
-# re-parse the config file on every call.
-_cfg_cache: tuple[float, str] | None = None
+# (path, mtime_ns, size, endpoint-value) cache so hot paths (heartbeat every 3s)
+# don't re-parse the config file on every call, while path swaps, same-tick
+# size changes, and deletions still invalidate cleanly.
+_cfg_cache: tuple[str, int, int, str] | None = None
 
 
 def _config_endpoint() -> str:
     """The ``endpoint`` key from ~/.clawmetry/config.json, or "". Never raises."""
     global _cfg_cache
+    path = CONFIG_PATH
     try:
-        mtime = os.stat(CONFIG_PATH).st_mtime
+        st = os.stat(path)
     except OSError:
+        _cfg_cache = None
         return ""
-    if _cfg_cache is not None and _cfg_cache[0] == mtime:
-        return _cfg_cache[1]
+    if (
+        _cfg_cache is not None
+        and _cfg_cache[0] == path
+        and _cfg_cache[1] == st.st_mtime_ns
+        and _cfg_cache[2] == st.st_size
+    ):
+        return _cfg_cache[3]
     value = ""
     try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
             value = str(data.get("endpoint") or "").strip()
     except Exception:
         value = ""
-    _cfg_cache = (mtime, value)
+    _cfg_cache = (path, st.st_mtime_ns, st.st_size, value)
     return value
 
 

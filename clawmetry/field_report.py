@@ -99,8 +99,13 @@ def _config_dir() -> Path:
     return Path(os.path.expanduser("~/.clawmetry"))
 
 
+def _normalize_failure_class(failure_class: str) -> str:
+    fc = str(failure_class or "").strip().lower()[:40]
+    return fc if fc in FAILURE_CLASSES else "unknown"
+
+
 def _dedupe_file(failure_class: str) -> Path:
-    safe = "".join(c for c in str(failure_class) if c.isalnum() or c == "_")[:40]
+    safe = _normalize_failure_class(failure_class)
     return _config_dir() / f"field_report_{safe}.stamp"
 
 
@@ -134,7 +139,7 @@ def last_sync_raw():
     try:
         from clawmetry.sync import STATE_FILE
 
-        return json.loads(STATE_FILE.read_text()).get("last_sync")
+        return json.loads(STATE_FILE.read_text(encoding="utf-8")).get("last_sync")
     except Exception:  # noqa: BLE001 - missing, unreadable, unparseable
         return None
 
@@ -148,12 +153,15 @@ def last_sync_age_secs():
     try:
         from clawmetry.sync import STATE_FILE
 
-        raw = json.loads(STATE_FILE.read_text()).get("last_sync")
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("last_sync")
         if not raw:
             return None
         import datetime as _dt
 
-        ts = _dt.datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        text = str(raw).strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        ts = _dt.datetime.fromisoformat(text)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=_dt.timezone.utc)
         age = _dt.datetime.now(_dt.timezone.utc).timestamp() - ts.timestamp()
@@ -172,9 +180,7 @@ def daemon_failure_payload(failure_class: str, version: str = "") -> dict:
     interpreter and wheel version, which is exactly the diagnostic those
     columns exist to give.
     """
-    fc = str(failure_class or "").strip().lower()[:40]
-    if fc not in FAILURE_CLASSES:
-        fc = "unknown"
+    fc = _normalize_failure_class(failure_class)
     pyver = platform.python_version()
     return {
         "install_id": _install_id(),
@@ -226,7 +232,7 @@ def _suppressed() -> str:
         if egress_suppressed():
             return "egress_suppressed"
     except Exception:  # noqa: BLE001
-        pass
+        return "egress_unavailable"
     return ""
 
 
@@ -265,14 +271,15 @@ def report_daemon_failure(failure_class: str, version: str = "",
     """
     if _suppressed():
         return False
-    if _recently_reported(failure_class):
+    fc = _normalize_failure_class(failure_class)
+    if _recently_reported(fc):
         return False
-    payload = daemon_failure_payload(failure_class, version)
+    payload = daemon_failure_payload(fc, version)
     if not payload.get("install_id"):
         return False
     # Stamped before the send, not after: a POST that hangs for its full
     # timeout must not let the next restart 30 seconds later try again.
-    _stamp_reported(failure_class)
+    _stamp_reported(fc)
     log.warning("reporting field failure: %s (aggregate only, no paths or ids)",
                 payload["failure_class"])
     if blocking:

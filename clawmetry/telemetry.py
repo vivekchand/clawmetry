@@ -583,6 +583,23 @@ def _build_desktop_payload(version: str) -> dict:
     }
 
 
+def _resolve_desktop_ping_url() -> str:
+    """Desktop ping URL to post to, or "" when egress is suppressed."""
+    url = os.environ.get("CLAWMETRY_DESKTOP_PING_URL", "").strip()
+    if url:
+        return url
+    try:
+        from clawmetry.endpoints import app_url, egress_suppressed
+        if egress_suppressed():
+            return ""
+        base = app_url()
+    except Exception:
+        # Fail closed, matching _resolve_telemetry_url(): a missing or
+        # broken endpoints module must not produce an unexpected phone-home.
+        return ""
+    return base.rstrip("/") + DESKTOP_PING_PATH
+
+
 def _send_desktop_ping(version: str) -> None:
     """Worker body. Sleeps out the settle delay, then posts once.
     Swallows everything — telemetry never surfaces to the user."""
@@ -590,20 +607,12 @@ def _send_desktop_ping(version: str) -> None:
         time.sleep(DESKTOP_PING_DELAY_SEC)
         if _is_optout():
             return
+        url = _resolve_desktop_ping_url()
+        if not url:
+            return
         payload = _build_desktop_payload(version)
         if not payload.get("install_id"):
             return
-        url = os.environ.get("CLAWMETRY_DESKTOP_PING_URL", "").strip()
-        if not url:
-            try:
-                from clawmetry.endpoints import is_custom_endpoint, app_url
-                if is_custom_endpoint():
-                    # Enterprise deployment — its data stays inside it.
-                    return
-                base = app_url()
-            except Exception:
-                base = "https://app.clawmetry.com"
-            url = base.rstrip("/") + DESKTOP_PING_PATH
         api_key = str(_read_config().get("api_key") or "")
         _post(payload, url, api_key=api_key)
     except Exception as e:
