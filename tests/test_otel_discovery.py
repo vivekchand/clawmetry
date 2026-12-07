@@ -284,3 +284,107 @@ def test_a_pass_is_cheap_enough_for_the_snapshot_timer():
     t0 = time.perf_counter()
     od.discover_otel_emitters()
     assert (time.perf_counter() - t0) < 5.0, "a discovery pass must stay cheap"
+
+
+def test_current_username_prefers_effective_user_over_stale_getlogin(monkeypatch):
+    """On macOS launchd/non-login sessions and under sudo, os.getlogin() can
+    return 'root' even when the process runs as a regular user; discovery must
+    use the effective process user instead of filtering against 'root'."""
+    import psutil
+
+    monkeypatch.setattr(os, "getlogin", lambda: "root")
+    monkeypatch.setattr(psutil.Process, "username", lambda self: "alice")
+    assert od._current_username() == "alice"
+
+
+def test_scan_process_env_matches_windows_domain_username_case_insensitively(monkeypatch):
+    """On Windows, psutil reports DOMAIN\\User case-insensitively while
+    USERNAME alone omits the domain."""
+    import psutil
+
+    class _FakeProc:
+        def __init__(self, pid, name, username, env):
+            self.info = {"pid": pid, "name": name, "username": username}
+            self._env = env
+
+        def environ(self):
+            return self._env
+
+    monkeypatch.setattr(od.os, "name", "nt")
+    monkeypatch.setattr(od, "_current_username", lambda: "CORP\\Alice")
+    monkeypatch.setattr(
+        psutil,
+        "process_iter",
+        lambda attrs: [
+            _FakeProc(10, "python.exe", "corp\\alice", {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:9001",
+                "OTEL_SERVICE_NAME": "win-agent",
+            }),
+            _FakeProc(11, "python.exe", "OTHER\\Alice", {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:9002",
+                "OTEL_SERVICE_NAME": "other-user-agent",
+            }),
+        ],
+    )
+    apps, reason = od.scan_process_env()
+    assert reason is None
+    assert len(apps) == 1
+    assert apps[0]["name"] == "win-agent"
+    assert apps[0]["endpoint"] == "http://localhost:9001"
+
+
+def test_scan_process_env_degrades_when_current_user_unknown(monkeypatch):
+    """If the current user cannot be resolved, scan_process_env must report a
+    degraded reason instead of silently returning an empty un-degraded list."""
+    pytest.importorskip("psutil")
+    monkeypatch.setattr(od, "_current_username", lambda: "")
+    apps, reason = od.scan_process_env()
+    assert apps == []
+    assert reason and "current user" in reason.lower()
+
+
+def test_scan_process_env_ignores_blank_endpoint_and_service_name(monkeypatch):
+    """Whitespace-only per-signal endpoints must fall through to the general
+    endpoint, and a blank OTEL_SERVICE_NAME must fall back to the process name."""
+    import psutil
+
+    class _FakeProc:
+        def __init__(self, pid, name, username, env):
+            self.info = {"pid": pid, "name": name, "username": username}
+            self._env = env
+
+        def environ(self):
+            return self._env
+
+    monkeypatch.setattr(od, "_current_username", lambda: "alice")
+    monkeypatch.setattr(
+        psutil,
+        "process_iter",
+        lambda attrs: [
+            _FakeProc(20, "worker", "alice", {
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "   ",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": " http://collector:4318 ",
+                "OTEL_SERVICE_NAME": "   ",
+            }),
+            _FakeProc(21, "blank-only", "alice", {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "   ",
+            }),
+        ],
+    )
+    apps, reason = od.scan_process_env()
+    assert reason is None
+    assert len(apps) == 1
+    assert apps[0]["name"] == "worker"
+    assert apps[0]["service_name"] is None
+    assert apps[0]["endpoint"] == "http://collector:4318"
+
+
+def test_own_receiver_port_rejects_bool_and_invalid_ports(monkeypatch):
+    from clawmetry import instrument as _inst
+
+    monkeypatch.setattr(_inst, "probe_receiver", lambda: {"listening": True, "port": True})
+    assert od._own_receiver_port() is None
+    monkeypatch.setattr(_inst, "probe_receiver", lambda: {"listening": True, "port": 70000})
+    assert od._own_receiver_port() is None
+    monkeypatch.setattr(_inst, "probe_receiver", lambda: {"listening": True, "port": 4318})
+    assert od._own_receiver_port() == 4318
