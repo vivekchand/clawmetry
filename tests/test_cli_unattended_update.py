@@ -332,3 +332,167 @@ def test_real_parser_wires_unattended_into_cmd_update(monkeypatch):
     monkeypatch.delenv("CLAWMETRY_ROLE", raising=False)
     cli.main()
     assert getattr(captured["args"], "unattended", False) is True
+
+
+# ── update_respawn & update_guard reliability ────────────────────────────────
+
+
+def test_update_respawn_relaunch_survives_pip_timeout_and_oserror(monkeypatch, tmp_path):
+    """A pip TimeoutExpired or OSError must retry and still relaunch the service."""
+    import subprocess
+    from clawmetry import update_respawn as ur
+
+    lockdir = tmp_path / ".clawmetry"
+    lockdir.mkdir()
+    lock = lockdir / "update-in-progress.lock"
+    lock.write_text("held")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(ur, "_wait_for_pid_exit", lambda pid, timeout_secs=90.0: True)
+    sleeps = []
+    monkeypatch.setattr(ur.time, "sleep", lambda s: sleeps.append(s))
+
+    attempts = []
+
+    def _flaky_run(cmd, **kw):
+        attempts.append(cmd)
+        if len(attempts) == 2:
+            raise OSError("pip launcher unavailable")
+        raise subprocess.TimeoutExpired(cmd, 300)
+
+    relaunched = []
+    monkeypatch.setattr(ur.subprocess, "run", _flaky_run)
+    monkeypatch.setattr(
+        ur.subprocess, "Popen", lambda cmd, **kw: relaunched.append(cmd)
+    )
+
+    rc = ur.main(["1234", "0.12.99", str(tmp_path / "r.log"), "clawmetry", "serve"])
+    assert rc == 1
+    assert len(attempts) == 3, f"expected 3 pip attempts, got {len(attempts)}"
+    assert sleeps == [20, 60]
+    assert not lock.exists(), "lock must be released even after TimeoutExpired/OSError"
+    assert relaunched == [["clawmetry", "serve"]], (
+        "daemon must still be relaunched after pip TimeoutExpired/OSError"
+    )
+
+
+def test_update_respawn_does_not_sleep_after_final_failed_attempt(monkeypatch, tmp_path):
+    """When all 3 pip attempts fail, do not waste 120s sleeping after attempt 3."""
+    from clawmetry import update_respawn as ur
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(ur, "_wait_for_pid_exit", lambda pid, timeout_secs=90.0: True)
+    sleeps = []
+    monkeypatch.setattr(ur.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(
+        ur.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=1)
+    )
+    relaunched = []
+    monkeypatch.setattr(
+        ur.subprocess, "Popen", lambda cmd, **kw: relaunched.append(cmd)
+    )
+
+    log_path = tmp_path / "r.log"
+    rc = ur.main(["1234", "0.12.99", str(log_path), "clawmetry", "serve"])
+    assert rc == 1
+    assert sleeps == [20, 60]
+    assert relaunched == [["clawmetry", "serve"]]
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "retrying in 120s" not in log_text
+
+
+def test_update_respawn_closes_log_handle_on_abort_and_relaunch(monkeypatch, tmp_path):
+    """The opened restart.log handle must be closed on both early abort and normal exit."""
+    import builtins
+    from clawmetry import update_respawn as ur
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(ur.time, "sleep", lambda s: None)
+
+    opened = []
+    real_open = builtins.open
+
+    def _track_open(path, *args, **kwargs):
+        fh = real_open(path, *args, **kwargs)
+        if str(path).endswith(".log"):
+            opened.append(fh)
+        return fh
+
+    monkeypatch.setattr(builtins, "open", _track_open)
+
+    # Case 1: early abort when parent does not exit.
+    monkeypatch.setattr(ur, "_wait_for_pid_exit", lambda pid, timeout_secs=90.0: False)
+    assert ur.main(["1234", "0.12.99", str(tmp_path / "abort.log"), "x.exe"]) == 1
+    assert len(opened) == 1 and opened[-1].closed is True
+
+    # Case 2: normal relaunch path.
+    monkeypatch.setattr(ur, "_wait_for_pid_exit", lambda pid, timeout_secs=90.0: True)
+    monkeypatch.setattr(
+        ur.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=0)
+    )
+    monkeypatch.setattr(ur.subprocess, "Popen", lambda cmd, **kw: None)
+    assert ur.main(["1234", "0.12.99", str(tmp_path / "ok.log"), "x.exe"]) == 0
+    assert len(opened) == 2 and opened[-1].closed is True
+
+
+def test_update_guard_pip_install_uses_only_binary_on_windows(monkeypatch):
+    """Windows rollback pip install must pass --only-binary=:all: to avoid MSVC builds."""
+    import os
+    from clawmetry import update_guard as ug
+
+    class _WinOsProxy:
+        name = "nt"
+
+        def __getattr__(self, attr):
+            return getattr(os, attr)
+
+    calls = []
+
+    def _fake_run(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ug, "os", _WinOsProxy())
+    monkeypatch.setattr(ug.subprocess, "run", _fake_run)
+
+    assert ug._pip_install_version("0.12.1") is True
+    pip_calls = [c for c in calls if "pip" in c and "install" in c]
+    assert len(pip_calls) == 1
+    assert "--only-binary=:all:" in pip_calls[0]
+    assert "clawmetry==0.12.1" in pip_calls[0]
+
+
+def test_update_guard_expires_nonfinite_ts_and_ignores_bool_boots(monkeypatch, tmp_path):
+    """Non-finite ts (NaN/inf) must expire the guard; bool boots must not count as 1."""
+    import time
+    from clawmetry import update_guard as ug
+
+    state_path = tmp_path / "update_state.json"
+    monkeypatch.setattr(ug, "STATE_PATH", state_path)
+    monkeypatch.setattr(ug, "ROLLBACK_MARKER", tmp_path / "update_rollback.json")
+
+    for bad_ts in ("NaN", "Infinity", "-Infinity"):
+        state_path.write_text(
+            f'{{"prev": "0.12.1", "target": "0.12.2", "ts": {bad_ts}, "boots": 0}}'
+        )
+        assert ug.check_boot_and_maybe_rollback("0.12.2") == "expired"
+        assert not state_path.exists()
+
+    # Bool boots must be normalized to 0 before incrementing to 1.
+    state_path.write_text(
+        json.dumps({"prev": "0.12.1", "target": "0.12.2", "ts": time.time(), "boots": True})
+    )
+    timers = []
+    monkeypatch.setattr(
+        ug.threading,
+        "Timer",
+        lambda delay, fn: SimpleNamespace(
+            daemon=False, start=lambda: timers.append((delay, fn))
+        ),
+    )
+    assert ug.check_boot_and_maybe_rollback("0.12.2") == "armed"
+    saved = json.loads(state_path.read_text())
+    assert saved["boots"] == 1
+    assert len(timers) == 1
