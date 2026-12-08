@@ -58,10 +58,22 @@ log = logging.getLogger("clawmetry.desktop_notify")
 #: from inside the detector pass (FLYWHEEL 1e), so it never waits long.
 _SEND_TIMEOUT = 10
 
+
+def _parse_action_timeout(raw: str | None, default: int = 1800) -> int:
+    """Parse CLAWMETRY_NOTIFY_ACTION_WAIT without crashing module import."""
+    try:
+        val = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
 #: How long the Linux action listener may sit on a notification waiting for a
 #: click before it gives up and frees the thread. Clicking after this still
 #: dismisses the banner; it just will not open anything.
-_LINUX_ACTION_TIMEOUT = int(os.environ.get("CLAWMETRY_NOTIFY_ACTION_WAIT", "1800"))
+_LINUX_ACTION_TIMEOUT = _parse_action_timeout(
+    os.environ.get("CLAWMETRY_NOTIFY_ACTION_WAIT")
+)
 
 #: Windows needs a registered AUMID to show a toast; an unknown one is
 #: silently dropped. Windows PowerShell's own Start-menu id is the documented
@@ -299,6 +311,7 @@ def _send_macos(title: str, message: str, url: str, group: str) -> bool:
             ok, err = _run_capturing(argv)
             if ok:
                 _tn_refusal["reason"] = ""
+                _tn_authorization[notifier] = "authorized"
                 return True
             # Remember it, so capability() stops advertising a click that
             # this machine has already demonstrated it will not deliver.
@@ -344,15 +357,21 @@ def _send_macos(title: str, message: str, url: str, group: str) -> bool:
             "-e", "on run argv",
             "-e", "display notification (item 2 of argv) with title "
                   "(item 1 of argv) sound name \"Basso\"",
-            "-e", "end run", title, message]
+            "-e", "end run", "--", title, message]
     return _run(argv)
 
 
 # ── Windows ─────────────────────────────────────────────────────────────────
 
+_XML10_ILLEGAL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
+)
+
+
 def _xml_escape(text: str) -> str:
-    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace('"', "&quot;"))
+    clean = _XML10_ILLEGAL_RE.sub("", str(text))
+    return (clean.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;"))
 
 
 def _windows_powershell() -> str:
@@ -438,9 +457,10 @@ def _open_url_linux(url: str) -> None:
             continue
         argv = [path, "open", url] if opener == "gio" else [path, url]
         try:
-            subprocess.run(argv, timeout=_SEND_TIMEOUT,  # noqa: S603 - fixed argv
-                           capture_output=True)
-            return
+            done = subprocess.run(argv, timeout=_SEND_TIMEOUT,  # noqa: S603 - fixed argv
+                                  capture_output=True)
+            if done.returncode == 0:
+                return
         except Exception:  # noqa: BLE001
             continue
 
@@ -469,12 +489,11 @@ def _send_linux(title: str, message: str, url: str) -> bool:
     if url and _notify_send_supports_actions(notify_send):
         # "default" is the action id a notification daemon invokes when the
         # body itself is clicked, which is the gesture we want.
-        argv += ["-A", "default=Open"]
-        argv += [title, message]
+        argv += ["-A", "default=Open", "--", title, message]
         threading.Thread(target=_wait_for_click, args=(argv, url),
                          daemon=True, name="clawmetry-notify-click").start()
         return True
-    argv += [title, message]
+    argv += ["--", title, message]
     return _run(argv)
 
 
