@@ -369,3 +369,94 @@ def test_start_background_subprocess_skips_setsid_on_windows(monkeypatch, tmp_pa
     assert launched["cmd"][0] == dreg.sys.executable
     assert "setsid" not in launched["cmd"][0].lower()
     assert launched["kwargs"]["creationflags"] == (0x08000000 | 0x00000200)
+
+
+def test_is_sync_running_corrupt_pid_file_does_not_fall_back_to_pgrep(monkeypatch, tmp_path):
+    """A present but empty or corrupt sync.pid must return False directly
+    rather than falling through to `pgrep -f` (which false-positives on shells
+    or CI commands mentioning both words)."""
+    pid_file = tmp_path / "sync.pid"
+    monkeypatch.setattr("clawmetry.sync._pid_file", lambda: pid_file)
+    pgrep_calls = []
+
+    def _fake_run(cmd, *a, **k):
+        pgrep_calls.append(cmd)
+        return _Res(0)
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    for bad in ("", "   \n", "not-a-pid"):
+        pid_file.write_text(bad, encoding="utf-8")
+        assert dreg._is_sync_running() is False
+    assert pgrep_calls == [], "corrupt sync.pid must not fall back to pgrep"
+
+    # Even if PID-file probing itself fails on Windows, never invoke POSIX pgrep.
+    monkeypatch.setattr(dreg.os, "name", "nt")
+    monkeypatch.setattr("clawmetry.sync._pid_file", lambda: (_ for _ in ()).throw(OSError("io")))
+    assert dreg._is_sync_running() is False
+    assert pgrep_calls == []
+
+
+def test_register_windows_task_preserves_success_when_immediate_run_times_out(monkeypatch):
+    """If `schtasks /create` succeeds and only the follow-up `/run` times out,
+    the Scheduled Task is registered and register_windows_task must still
+    return True instead of spawning a duplicate unsupervised subprocess."""
+    import subprocess as _sp
+
+    class _FH:
+        name = "/tmp/fake-task-run-timeout.xml"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def write(self, content):
+            pass
+
+    def _run(cmd, *a, **k):
+        if "/run" in cmd:
+            raise _sp.TimeoutExpired(cmd, 8)
+        return _Res(0)
+
+    monkeypatch.setattr("tempfile.NamedTemporaryFile", lambda **k: _FH())
+    monkeypatch.setattr(os, "remove", lambda p: None)
+    monkeypatch.setattr("subprocess.run", _run)
+    assert dreg.register_windows_task({}) is True
+
+
+def test_register_systemd_quotes_apostrophe_and_escapes_percent_specifier(monkeypatch, tmp_path):
+    """systemd treats single quotes as ExecStart quoting and `%` as unit
+    specifiers; paths containing `'` or `%` must be safely quoted/escaped."""
+    monkeypatch.setattr(dreg, "_is_root", lambda: False)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+    monkeypatch.setattr("subprocess.run", lambda cmd, *a, **k: _Res(0, "active"))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    tricky = "/home/O'Brien/100%env/bin/python"
+    monkeypatch.setattr(dreg.sys, "executable", tricky)
+    assert dreg.register_systemd({}) is True
+    unit_text = (tmp_path / ".config" / "systemd" / "user" / "clawmetry-sync.service").read_text(encoding="utf-8")
+    assert 'ExecStart="/home/O\'Brien/100%%env/bin/python" -m clawmetry.sync' in unit_text
+
+
+def test_register_launchd_falls_back_to_load_when_bootstrap_times_out(monkeypatch, tmp_path):
+    """A timeout on `launchctl bootstrap` must still try the `launchctl load -w`
+    fallback before giving up."""
+    import subprocess as _sp
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(dreg, "_is_sync_running", lambda: False)
+    calls = []
+
+    def _run(cmd, *a, **k):
+        calls.append(cmd)
+        if "bootstrap" in cmd:
+            raise _sp.TimeoutExpired(cmd, 8)
+        return _Res(0)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    assert dreg.register_launchd({}) is True
+    assert len(calls) == 2 and "bootstrap" in calls[0] and "load" in calls[1]

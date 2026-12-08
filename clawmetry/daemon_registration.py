@@ -58,12 +58,21 @@ def _is_sync_running() -> bool:
         from clawmetry.process_control import is_alive
 
         pid_path = _pid_file()
-        if pid_path.exists():
-            return is_alive(int(pid_path.read_text().strip()))
-        return False
+        if not pid_path.exists():
+            return False
+        raw = pid_path.read_text(encoding="utf-8").strip()
     except Exception:
         pass
+    else:
+        if not raw:
+            return False
+        try:
+            return is_alive(int(raw))
+        except ValueError:
+            return False
 
+    if os.name == "nt":
+        return False
     import subprocess
     try:
         r = subprocess.run(
@@ -110,27 +119,36 @@ def register_launchd(config: dict) -> bool:
         plist_path.parent.mkdir(parents=True, exist_ok=True)
         plist_path.write_text(plist, encoding="utf-8")
         uid = os.getuid()
-        r = subprocess.run(
-            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
-            capture_output=True, check=False, timeout=8,
-        )
-        if r.returncode == 0:
-            return True
-        r2 = subprocess.run(
-            ["launchctl", "load", "-w", str(plist_path)],
-            capture_output=True, check=False, timeout=8,
-        )
-        return r2.returncode == 0 or _is_sync_running()
+        try:
+            r = subprocess.run(
+                ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+                capture_output=True, check=False, timeout=8,
+            )
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+        try:
+            r2 = subprocess.run(
+                ["launchctl", "load", "-w", str(plist_path)],
+                capture_output=True, check=False, timeout=8,
+            )
+            if r2.returncode == 0:
+                return True
+        except Exception:
+            pass
+        return _is_sync_running()
     except Exception:
         return False
 
 
 def _systemd_quote_arg(arg: str) -> str:
-    """Quote an ExecStart token for systemd when it contains whitespace or quotes."""
-    if any(ch.isspace() or ch in '"\\' for ch in arg):
-        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+    """Quote an ExecStart token for systemd and escape `%` specifiers."""
+    escaped = arg.replace("%", "%%")
+    if any(ch.isspace() or ch in "\"'\\" for ch in escaped):
+        escaped = escaped.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
-    return arg
+    return escaped
 
 
 def register_systemd(config: dict) -> bool:
@@ -171,7 +189,7 @@ WantedBy={wanted_by}
         return False
     try:
         service_dir.mkdir(parents=True, exist_ok=True)
-        (service_dir / f"{label}.service").write_text(unit)
+        (service_dir / f"{label}.service").write_text(unit, encoding="utf-8")
         # Root cause of a real CI regression (2026-08-06): these three calls
         # had no timeout, and this whole function runs synchronously inside
         # the onboarding-complete HTTP handler. A CI/container runner with no
@@ -263,11 +281,15 @@ def register_windows_task(config: dict) -> bool:
             )
             created = r.returncode == 0
             if created:
-                # /create with a LogonTrigger doesn't start it immediately —
+                # /create with a LogonTrigger doesn't start it immediately;
                 # run it now so the daemon starts this session too, not just
-                # after the next logon.
-                subprocess.run(["schtasks", "/run", "/tn", WINDOWS_TASK_NAME],
-                                capture_output=True, check=False, timeout=8)
+                # after the next logon. Preserve `created = True` even if /run
+                # times out so callers do not spawn an unsupervised duplicate.
+                try:
+                    subprocess.run(["schtasks", "/run", "/tn", WINDOWS_TASK_NAME],
+                                    capture_output=True, check=False, timeout=8)
+                except Exception:
+                    pass
             return created
         finally:
             try:
@@ -327,7 +349,7 @@ def start_background_subprocess() -> bool:
     else:
         spawn_kwargs["start_new_session"] = True
     try:
-        log_fh = open(str(log_path), "a")
+        log_fh = open(str(log_path), "a", encoding="utf-8")
         try:
             subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **spawn_kwargs)
         finally:
