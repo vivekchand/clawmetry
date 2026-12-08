@@ -149,3 +149,80 @@ def test_astra_published_rates_cache_subsets_and_context_boundary():
     assert estimate_event_cost_usd('gpt-6-astra', input_tokens=272001, output_tokens=1000) == 5.51502
     assert estimate_event_cost_usd('gpt-6-astra-2026-10-01', input_tokens=300000,
         output_tokens=1000, cache_read_tokens=200000, cache_write_tokens=50000) == 2.725
+
+
+def test_openrouter_and_bedrock_namespaced_models_resolve_vendor_rates():
+    from clawmetry.providers_pricing import rate_basis
+
+    assert rate_basis("openrouter", "anthropic/claude-opus-4-1") == (15.0, 75.0, "model")
+    assert rate_basis("openrouter", "openrouter/anthropic/claude-opus-4-6") == (5.0, 25.0, "model")
+    assert rate_basis("openrouter", "openai/gpt-5.4") == (2.5, 15.0, "model")
+    assert rate_basis("openrouter", "google/gemini-1.5-pro") == (1.25, 5.0, "model")
+    assert rate_basis("aws-bedrock", "us.anthropic.claude-opus-4-1-20250805-v1:0") == (
+        15.0, 75.0, "model",
+    )
+    assert rate_basis("aws-bedrock", "eu.anthropic.claude-opus-4-6-v1:0") == (
+        5.0, 25.0, "model",
+    )
+    # Unknown models still fall back to the gateway's own provider baseline.
+    assert rate_basis("openrouter", "anthropic/future-unknown") == (
+        1.0, 3.0, "provider_baseline",
+    )
+    assert rate_basis("aws-bedrock", "us.anthropic.future-unknown") == (
+        3.0, 15.0, "provider_baseline",
+    )
+
+
+def test_tts_longest_prefix_keeps_local_fish_s2_pro_free():
+    from clawmetry.providers_pricing import estimate_tts_cost_usd
+
+    assert estimate_tts_cost_usd("fish-s2-pro-local", 1000) == 0.0
+    assert estimate_tts_cost_usd("fish-s2-pro", 1000) == 0.0
+    assert estimate_tts_cost_usd("fish-audio-s2.1", 1000) == pytest.approx(0.015)
+    assert estimate_tts_cost_usd("openai", True) == 0.0
+    assert estimate_tts_cost_usd("openai", float("nan")) == 0.0
+
+
+def test_downgrade_requires_known_source_provider_and_case_insensitive_keys():
+    from clawmetry.providers_pricing import downgrade_model_name
+
+    # Unknown source model containing "o1" must not cross-provider downgrade to OpenAI.
+    assert downgrade_model_name("custom-o1-model") == ""
+    # Upper-case keys in caller downgrade maps must match lower-cased model ids.
+    assert downgrade_model_name("gpt-4o", {"GPT-4O": "gpt-4o-mini"}) == "gpt-4o-mini"
+    assert (
+        downgrade_model_name(
+            "claude-opus-4-20250514",
+            {"Claude-Opus-4": "claude-3-5-haiku-latest"},
+        )
+        == "claude-3-5-haiku-latest"
+    )
+
+
+def test_estimate_cost_usd_clamps_negative_and_rejects_bool_or_nonfinite():
+    from clawmetry.providers_pricing import estimate_cost_usd
+
+    assert estimate_cost_usd("anthropic", -1_000_000, 0) == 0.0
+    assert estimate_cost_usd("anthropic", -500, 1_000_000) == pytest.approx(15.0)
+    assert estimate_cost_usd("anthropic", float("nan"), 1000) == 0.0
+    assert estimate_cost_usd("anthropic", float("inf"), 1000) == 0.0
+    assert estimate_cost_usd("anthropic", True, 0) == 0.0
+    assert estimate_event_cost_usd("gpt-4o", input_tokens=True, output_tokens=0) == 0.0
+    assert estimate_event_cost_usd("gpt-4o", input_tokens=float("nan"), output_tokens=0) == 0.0
+    assert estimate_event_cost_usd(
+        "gpt-4o", input_tokens=1_000_000, cache_read_tokens=900_000, provider=" openai ",
+    ) == pytest.approx(1.375)
+
+
+def test_provider_for_model_recognizes_explicit_provider_prefixes():
+    assert provider_for_model("deepseek/deepseek-v4-pro") == "deepseek"
+    assert provider_for_model("moonshot/kimi-k3") == "moonshot"
+    assert provider_for_model("mistral/mistral-large-latest") == "mistral"
+    assert provider_for_model("cohere/command-r") == "cohere"
+    assert provider_for_model("azure-openai/gpt-4o") == "azure-openai"
+    assert estimate_event_cost_usd(
+        "deepseek/deepseek-v4-pro", input_tokens=1_000_000, output_tokens=1_000_000,
+    ) == pytest.approx(1.305)
+    assert estimate_event_cost_usd(
+        "moonshot/kimi-k3", input_tokens=1_000_000, output_tokens=1_000_000,
+    ) == pytest.approx(18.0)
