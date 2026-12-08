@@ -52,14 +52,17 @@ _ALLOWED_SCHEMES = ("https://", "http://")
 
 
 def _intake_url_ok(url: str) -> bool:
-    """True when the configured intake is an http(s) URL.
+    """True when the configured intake is a valid http(s) URL with a host.
 
     CLAWMETRY_SUPPORT_URL is operator-settable and urlopen honours any
     scheme it is handed, so a stray ``file://`` would turn a bug report
     into a local file read. Checked at every use, not just at import,
     because the module constant can be monkeypatched in tests.
     """
-    return isinstance(url, str) and url.startswith(_ALLOWED_SCHEMES)
+    if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return False
+    from clawmetry.url_guard import is_http_url
+    return is_http_url(url)
 
 MAX_TITLE = 160
 MAX_BODY = 5000
@@ -146,10 +149,14 @@ def _daemon_alive() -> bool:
     try:
         from clawmetry.local_server import DISCOVERY_PATH
         with open(DISCOVERY_PATH, "r", encoding="utf-8") as fh:
-            port = int((json.load(fh) or {}).get("port") or 0)
+            info = json.load(fh)
+        raw_port = info.get("port") if isinstance(info, dict) else None
+        if isinstance(raw_port, bool):
+            return False
+        port = int(raw_port or 0)
     except Exception:
         return False
-    if not port:
+    if not (1 <= port <= 65535):
         return False
     try:
         import socket
@@ -214,11 +221,11 @@ def _post_to_cloud(payload: dict) -> tuple[dict, int]:
         # CLOUD_INTAKE_URL is checked above to be http(s) and is never built
         # from request data.
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # nosec B310
-            body = json.loads(resp.read().decode("utf-8") or "{}")
+            body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
             return (body if isinstance(body, dict) else {}), resp.status
     except urllib.error.HTTPError as exc:
         try:
-            body = json.loads(exc.read().decode("utf-8") or "{}")
+            body = json.loads(exc.read().decode("utf-8", errors="replace") or "{}")
         except Exception:
             body = {}
         return (body if isinstance(body, dict) else {}), int(exc.code or 502)
@@ -231,7 +238,7 @@ def _post_to_cloud(payload: dict) -> tuple[dict, int]:
 def api_bug_report():
     """Take a bug report from the dashboard and forward it to the intake."""
     origin = request.headers.get("Origin")
-    if origin and origin.rstrip("/") != request.host_url.rstrip("/"):
+    if origin and origin.strip().rstrip("/").lower() != request.host_url.rstrip("/").lower():
         return jsonify(ok=False, error="Please send the report from your ClawMetry dashboard."), 403
     if request.content_length and request.content_length > 3 * 1024 * 1024:
         return jsonify(ok=False, error="Please choose a smaller screenshot."), 413
@@ -244,8 +251,12 @@ def api_bug_report():
         data = None
     if not isinstance(data, dict):
         return jsonify(ok=False, error="Please reopen the report form and try again."), 400
-    title = str(data.get("title") or "").strip()[:MAX_TITLE]
-    body = str(data.get("body") or data.get("description") or "").strip()[:MAX_BODY]
+    raw_title = data.get("title")
+    title = raw_title.strip()[:MAX_TITLE] if isinstance(raw_title, str) else ""
+    raw_body = data.get("body")
+    if not isinstance(raw_body, str):
+        raw_body = data.get("description")
+    body = raw_body.strip()[:MAX_BODY] if isinstance(raw_body, str) else ""
     if not title:
         return jsonify({"ok": False,
                         "error": "Please add one line saying what went wrong."}), 400
@@ -330,17 +341,26 @@ def api_bug_report_status(ticket):
         # nosec B310 - same checked http(s) base; the ticket is matched
         # against the ticket pattern before it reaches the path.
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # nosec B310
-            body = json.loads(resp.read().decode("utf-8") or "{}")
+            body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
             return jsonify(body if isinstance(body, dict) else {})
     except urllib.error.HTTPError as exc:
         try:
-            body = json.loads(exc.read().decode("utf-8") or "{}")
+            body = json.loads(exc.read().decode("utf-8", errors="replace") or "{}")
         except Exception:
             body = {}
-        return jsonify(body or {
+        body = body if isinstance(body, dict) else {}
+        code = int(exc.code or 502)
+        fallback = (
+            "We could not find that report. Check the id in your "
+            "confirmation email."
+            if code == 404
+            else "We could not reach the tracker just now. "
+                 "Your report is safe; try again in a minute."
+        )
+        return jsonify({
             "ok": False,
-            "error": "We could not find that report. Check the id in your "
-                     "confirmation email."}), int(exc.code or 502)
+            "error": _human_error(body.get("error"), fallback),
+        }), code
     except Exception:
         return jsonify({"ok": False,
                         "error": "We could not reach the tracker just now. "
