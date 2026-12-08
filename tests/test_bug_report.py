@@ -409,3 +409,128 @@ console.log(JSON.stringify({label:controls['bug-shot-name'].textContent,preview:
     result = json.loads(subprocess.check_output(['node', '-e', harness, str(script), encoding], text=True))
     assert result['label'].startswith(filename + ' ')
     assert result['preview'].startswith('data:image/' + encoding + ';base64,')
+
+
+def test_ticket_status_sanitizes_raw_upstream_http_errors(client, monkeypatch):
+    """GET /api/bug-report/<ticket> must never echo raw upstream errors or
+    non-dict JSON, and must not misreport 5xx outages as 'not found'."""
+    import io
+    import urllib.error
+
+    def _raise_http(code, payload_bytes):
+        def _fake_urlopen(*a, **k):
+            raise urllib.error.HTTPError(
+                "https://app.clawmetry.com/api/bug-report/CM-4F2K9Q1X",
+                code, "err", {}, io.BytesIO(payload_bytes),
+            )
+        return _fake_urlopen
+
+    monkeypatch.setattr(support, "CLOUD_INTAKE_URL", "https://app.clawmetry.com/api/bug-report")
+
+    monkeypatch.setattr(
+        support.urllib.request, "urlopen",
+        _raise_http(500, b'{"error": "Internal Server Error: SQLITE_BUSY"}'),
+    )
+    resp = client.get("/api/bug-report/CM-4F2K9Q1X")
+    assert resp.status_code == 500
+    body = resp.get_json()
+    assert isinstance(body, dict) and body["ok"] is False
+    assert "SQLITE_BUSY" not in body["error"]
+    assert "could not reach the tracker" in body["error"].lower()
+
+    monkeypatch.setattr(
+        support.urllib.request, "urlopen",
+        _raise_http(502, b'["bad gateway"]'),
+    )
+    resp = client.get("/api/bug-report/CM-4F2K9Q1X")
+    assert resp.status_code == 502
+    body = resp.get_json()
+    assert isinstance(body, dict) and body["ok"] is False
+    assert "could not reach the tracker" in body["error"].lower()
+
+    monkeypatch.setattr(
+        support.urllib.request, "urlopen",
+        _raise_http(404, b'{"error": "ticket_not_found"}'),
+    )
+    resp = client.get("/api/bug-report/CM-4F2K9Q1X")
+    assert resp.status_code == 404
+    body = resp.get_json()
+    assert body["ok"] is False
+    assert "ticket_not_found" not in body["error"]
+    assert "could not find that report" in body["error"].lower()
+
+    monkeypatch.setattr(
+        support.urllib.request, "urlopen",
+        _raise_http(404, b'{"error": "We could not find that ticket in this workspace."}'),
+    )
+    resp = client.get("/api/bug-report/CM-4F2K9Q1X")
+    assert resp.status_code == 404
+    assert resp.get_json() == {
+        "ok": False,
+        "error": "We could not find that ticket in this workspace.",
+    }
+
+
+def test_intake_url_rejects_hostless_or_control_chars_and_accepts_uppercase_scheme(
+    client, monkeypatch
+):
+    assert not support._intake_url_ok("https://")
+    assert not support._intake_url_ok("http:///no-host")
+    assert not support._intake_url_ok("https://app.clawmetry.com\r\nX-Inject: 1")
+    assert support._intake_url_ok("HTTPS://app.clawmetry.com/api/bug-report")
+
+    called = []
+    monkeypatch.setattr(
+        support.urllib.request, "urlopen",
+        lambda *a, **k: called.append(a) or None,
+    )
+    monkeypatch.setattr(support, "CLOUD_INTAKE_URL", "http:///no-host")
+    resp = client.post("/api/bug-report", json={"title": "x"})
+    assert resp.status_code == 503
+    assert "CLAWMETRY_SUPPORT_URL" in resp.get_json()["error"]
+    assert not called
+
+
+def test_daemon_alive_rejects_bool_or_out_of_range_port(monkeypatch, tmp_path):
+    import socket
+
+    import clawmetry.local_server as ls
+
+    disc = tmp_path / "local_query.json"
+    monkeypatch.setattr(ls, "DISCOVERY_PATH", str(disc))
+    probed = []
+    monkeypatch.setattr(
+        socket, "create_connection",
+        lambda addr, timeout=None: probed.append(addr) or (_ for _ in ()).throw(OSError("no")),
+    )
+    for raw in ('{"port": true}', '{"port": -1}', '{"port": 70000}', '["not-a-dict"]'):
+        disc.write_text(raw, encoding="utf-8")
+        assert support._daemon_alive() is False, raw
+    assert probed == [], f"invalid port probed socket: {probed}"
+
+
+@pytest.mark.parametrize("bad_title", [True, 123, ["a"], {"k": "v"}])
+def test_non_string_title_is_refused_with_400(client, monkeypatch, bad_title):
+    called = []
+    monkeypatch.setattr(
+        support, "_post_to_cloud",
+        lambda p: called.append(p) or ({"ok": True, "ticket": "CM-11111111"}, 200),
+    )
+    resp = client.post("/api/bug-report", json={"title": bad_title})
+    assert resp.status_code == 400
+    assert "what went wrong" in resp.get_json()["error"].lower()
+    assert not called
+
+
+def test_same_origin_case_insensitive_host_is_accepted(client, monkeypatch):
+    monkeypatch.setattr(
+        support, "_post_to_cloud",
+        lambda p: ({"ok": True, "ticket": "CM-4F2K9Q1X"}, 200),
+    )
+    resp = client.post(
+        "/api/bug-report",
+        json={"title": "Case-insensitive origin"},
+        headers={"Origin": "HTTP://LOCALHOST"},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["ticket"] == "CM-4F2K9Q1X"
