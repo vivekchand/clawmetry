@@ -74,26 +74,22 @@ def _ensure_local_daemon() -> None:
             os.makedirs(log_dir, exist_ok=True)
         except Exception:
             pass
-        log_fh = open(os.path.join(log_dir, "sync.log"), "a")
-        kwargs = {"stdin": subprocess.DEVNULL, "stdout": log_fh,
-                  "stderr": subprocess.STDOUT, "close_fds": True,
-                  # `python -m clawmetry.sync` puts the CWD on sys.path. When
-                  # the dashboard was launched from a clawmetry source
-                  # checkout, the spawned daemon silently ran the (possibly
-                  # stale) repo copy instead of the installed wheel — pin the
-                  # CWD to a neutral directory so imports resolve normally.
-                  "cwd": os.path.expanduser("~")}
-        if os.name == "nt":
-            kwargs["creationflags"] = (
-                subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-            )
-        else:
-            kwargs["start_new_session"] = True
-        subprocess.Popen([sys.executable, "-m", "clawmetry.sync"], **kwargs)
-        try:
-            log_fh.close()
-        except Exception:
-            pass
+        with open(os.path.join(log_dir, "sync.log"), "a", encoding="utf-8") as log_fh:
+            kwargs = {"stdin": subprocess.DEVNULL, "stdout": log_fh,
+                      "stderr": subprocess.STDOUT, "close_fds": True,
+                      # `python -m clawmetry.sync` puts the CWD on sys.path. When
+                      # the dashboard was launched from a clawmetry source
+                      # checkout, the spawned daemon silently ran the (possibly
+                      # stale) repo copy instead of the installed wheel — pin the
+                      # CWD to a neutral directory so imports resolve normally.
+                      "cwd": os.path.expanduser("~")}
+            if os.name == "nt":
+                kwargs["creationflags"] = (
+                    subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+            else:
+                kwargs["start_new_session"] = True
+            subprocess.Popen([sys.executable, "-m", "clawmetry.sync"], **kwargs)
     except Exception:
         # A missed spawn must never fail the activation; the daemon also
         # starts on the next `clawmetry` launch / connect.
@@ -108,9 +104,12 @@ _TRIAL_PATH = "/api/license/trial"
 @bp_trial.route("/api/trial/activate", methods=["POST"])
 def api_trial_activate():
     """Exchange a verified email OTP for a trial license and activate it."""
-    data = request.get_json(silent=True) or {}
-    email = (data.get("email") or "").strip().lower()
-    code = (data.get("code") or "").strip()
+    raw_data = request.get_json(silent=True)
+    data = raw_data if isinstance(raw_data, dict) else {}
+    raw_email = data.get("email")
+    raw_code = data.get("code")
+    email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
+    code = raw_code.strip() if isinstance(raw_code, str) else ""
     if not email or "@" not in email:
         return jsonify({"ok": False, "error": "Enter a valid email."}), 400
     if not code or not code.isdigit() or len(code) != 6:
@@ -146,7 +145,9 @@ def api_trial_activate():
             payload = json.loads(exc.read().decode("utf-8", errors="replace"))
         except Exception:
             payload = {}
-        msg = payload.get("error") or f"Trial request failed ({exc.code})."
+        payload = payload if isinstance(payload, dict) else {}
+        err = payload.get("error")
+        msg = err if isinstance(err, str) and err else f"Trial request failed ({exc.code})."
         return jsonify({"ok": False, "error": msg}), 400
     except Exception:
         return jsonify({
@@ -154,11 +155,14 @@ def api_trial_activate():
             "error": "Could not reach the license server. Check your connection and try again.",
         }), 502
 
-    key = (payload.get("key") or "").strip()
+    payload = payload if isinstance(payload, dict) else {}
+    raw_key = payload.get("key")
+    key = raw_key.strip() if isinstance(raw_key, str) else ""
     if not payload.get("ok") or not key:
+        err = payload.get("error")
         return jsonify({
             "ok": False,
-            "error": payload.get("error") or "The license server did not return a key.",
+            "error": err if isinstance(err, str) and err else "The license server did not return a key.",
         }), 502
 
     # activate() verifies the signature offline, writes the key 0600,
@@ -328,11 +332,13 @@ def api_trial_mark_warned():
     """Record that the user has been notified of imminent expiry today.
     Payload: ``{"days_left": <int>}``. Best-effort; never raises."""
     try:
-        body = request.get_json(silent=True) or {}
+        raw_body = request.get_json(silent=True)
+        body = raw_body if isinstance(raw_body, dict) else {}
     except Exception:
         body = {}
     try:
-        days_left = int(body.get("days_left", -1))
+        raw_days = body.get("days_left", -1)
+        days_left = -1 if isinstance(raw_days, bool) else int(raw_days)
     except Exception:
         days_left = -1
     try:
@@ -342,14 +348,22 @@ def api_trial_mark_warned():
         if os.path.isfile(_HB_WARNINGS_PATH):
             try:
                 with open(_HB_WARNINGS_PATH, encoding="utf-8") as fh:
-                    existing = json.load(fh) or {}
+                    loaded = json.load(fh)
+                existing = loaded if isinstance(loaded, dict) else {}
             except Exception:
                 existing = {}
         existing[today] = days_left
-        tmp = _HB_WARNINGS_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(existing, fh)
-        os.replace(tmp, _HB_WARNINGS_PATH)
+        tmp = f"{_HB_WARNINGS_PATH}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(existing, fh)
+            os.replace(tmp, _HB_WARNINGS_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         return jsonify({"ok": True, "recorded": today, "days_left": days_left})
     except Exception as exc:
         _hb_log.warning("trial.mark_warned: %s", exc)
@@ -397,7 +411,8 @@ def api_trial_checkout():
     # older overlay (or a direct curl) still gets a working monthly Starter
     # session rather than an error.
     try:
-        _sel = request.get_json(silent=True) or {}
+        raw_sel = request.get_json(silent=True)
+        _sel = raw_sel if isinstance(raw_sel, dict) else {}
     except Exception:
         _sel = {}
     _tier = str(_sel.get("tier") or "starter").strip().lower()
@@ -431,7 +446,9 @@ def api_trial_checkout():
             # bandit B310: `base` passed the scheme screen above.
             with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - scheme screened
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-            url = (payload.get("url") or "").strip()
+            payload = payload if isinstance(payload, dict) else {}
+            raw_url = payload.get("url")
+            url = raw_url.strip() if isinstance(raw_url, str) else ""
             if payload.get("ok") and url.startswith("https://"):
                 return jsonify({"ok": True, "url": url, "source": "session"})
         except Exception as exc:
@@ -452,7 +469,7 @@ def api_trial_extension():
     if os.environ.get('CLOUD_MODE') == '1':
         return jsonify({'error': 'Use the trial offer in your hosted account.'}), 409
     origin = request.headers.get('Origin')
-    if ((origin and origin.rstrip('/') != request.host_url.rstrip('/'))
+    if ((origin and origin.strip().rstrip('/').lower() != request.host_url.rstrip('/').lower())
             or request.headers.get('Sec-Fetch-Site') == 'cross-site'):
         return jsonify({'error': 'Open this action from your ClawMetry dashboard.'}), 403
     data = {}
