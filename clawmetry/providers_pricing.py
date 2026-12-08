@@ -7,6 +7,7 @@ take precedence when available.
 """
 from __future__ import annotations
 
+import math
 import re
 
 # hostname fragment -> {name, input_price_per_1m, output_price_per_1m}
@@ -243,6 +244,19 @@ MODEL_OVERRIDES: dict[tuple[str, str], tuple[float, float]] = {
 }
 
 
+def _nonneg_count(value) -> int:
+    """Coerce a token or character count to a non-negative int.
+
+    Rejects booleans and non-finite floats so malformed telemetry cannot produce
+    NaN/inf or negative spend.
+    """
+    if isinstance(value, bool):
+        raise ValueError("bool is not a numeric count")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite count")
+    return max(0, int(value))
+
+
 def estimate_cost_usd(
     provider: str,
     tokens_in: int,
@@ -256,8 +270,10 @@ def estimate_cost_usd(
     baseline rates. Never raises.
     """
     try:
+        tin = _nonneg_count(tokens_in)
+        tout = _nonneg_count(tokens_out)
         input_rate, output_rate = _get_rates(provider, model)
-        cost = (tokens_in / 1_000_000) * input_rate + (tokens_out / 1_000_000) * output_rate
+        cost = (tin / 1_000_000) * input_rate + (tout / 1_000_000) * output_rate
         return round(cost, 8)
     except Exception:
         return 0.0
@@ -346,8 +362,8 @@ def rate_basis(provider: str, model: str) -> tuple[float, float, str]:
     model rate from a stand-in. The two rates are exactly what ``_get_rates``
     has always returned.
     """
-    prov_lower = (provider or "").lower()
-    model_lower = (model or "").lower()
+    prov_lower = (provider or "").strip().lower()
+    model_lower = (model or "").strip().lower()
 
     # Local / self-hosted models cost nothing per token.
     if prov_lower in _LOCAL_PROVIDERS or any(
@@ -369,24 +385,41 @@ def rate_basis(provider: str, model: str) -> tuple[float, float, str]:
         prov_lower = "openai"
 
     if prov_lower == "openai":
-        prices = _openai_prices(model)
+        prices = _openai_prices(model_lower)
         if prices is not None:
             return prices[0], prices[1], "model"
 
-    if model:
+    if model_lower:
         # Strip a leading provider namespace so OpenRouter ids
         # ("anthropic/claude-opus-4-1") and Bedrock ids
         # ("us.anthropic.claude-opus-4-1") match the bare-name overrides instead
         # of falling to the provider baseline (a ~5x undercount on namespaced
         # Claude/GPT, the bulk of real spend).
         match_model = model_lower
+        lookup_prov = prov_lower
+        if prov_lower == "openrouter" and match_model.startswith("openrouter/"):
+            match_model = match_model[len("openrouter/"):]
         if "/" in match_model:
-            match_model = match_model.split("/", 1)[1]
-        for _vendor in ("anthropic.", "amazon.", "meta.", "mistral.", "cohere.", "google."):
+            ns, match_model = match_model.split("/", 1)
+            if prov_lower in ("openrouter", "aws-bedrock"):
+                lookup_prov = "gemini" if ns == "google" else (
+                    "openai" if ns == "azure-openai" else ns
+                )
+        for _vendor in (
+            "anthropic.", "amazon.", "meta.", "mistral.", "cohere.", "google.",
+            "openai.", "deepseek.",
+        ):
             _idx = match_model.find(_vendor)
             if _idx != -1:
                 match_model = match_model[_idx + len(_vendor):]
+                if prov_lower in ("openrouter", "aws-bedrock"):
+                    _v = _vendor[:-1]
+                    lookup_prov = "gemini" if _v == "google" else _v
                 break
+        if lookup_prov == "openai":
+            prices = _openai_prices(match_model)
+            if prices is not None:
+                return prices[0], prices[1], "model"
         # Longest matching prefix wins, so a specific current-gen key
         # ("claude-opus-4-8") beats the shorter family key ("claude-opus-4")
         # regardless of dict order. Plain first-match silently mispriced every
@@ -394,7 +427,7 @@ def rate_basis(provider: str, model: str) -> tuple[float, float, str]:
         best_rates = None
         best_len = -1
         for (prov, prefix), rates in MODEL_OVERRIDES.items():
-            if prov == prov_lower and match_model.startswith(prefix.lower()):
+            if prov == lookup_prov and match_model.startswith(prefix.lower()):
                 if len(prefix) > best_len:
                     best_len = len(prefix)
                     best_rates = rates
@@ -464,10 +497,14 @@ def provider_for_model(model: str) -> str:
 
     Returns "" when nothing matches so callers can decide whether to fall back.
     """
-    m = (model or "").lower()
+    m = (model or "").strip().lower()
     if not m:
         return ""
-    for prov in ("openai", "anthropic", "google", "openrouter", "xai", "meta"):
+    for prov in (
+        "openai", "azure-openai", "anthropic", "google", "openrouter",
+        "xai", "meta", "mistral", "moonshot", "deepseek", "cohere",
+        "groq", "together",
+    ):
         if m.startswith(prov + "/"):
             return prov
     if any(m.startswith(p + "/") for p in _LOCAL_PROVIDERS) or any(
@@ -564,13 +601,16 @@ def downgrade_model_name(model: str, downgrade_map: dict[str, str] | None = None
         if not model:
             return ""
         dmap = downgrade_map if downgrade_map is not None else _AUTO_DOWNGRADE_MAP
-        m = model.lower()
+        m = model.strip().lower()
         src_provider = provider_for_model(m)
+        if not src_provider:
+            return ""
         # Longest key first so "claude-3-5-sonnet" wins over bare "sonnet".
         for key in sorted(dmap.keys(), key=len, reverse=True):
-            if key not in m:
+            key_l = str(key).lower()
+            if not key_l or key_l not in m:
                 continue
-            target = dmap[key]
+            target = str(dmap[key] or "")
             if not target or target.lower() in m:
                 # Already the cheap target (or empty) — keep looking.
                 continue
@@ -579,12 +619,12 @@ def downgrade_model_name(model: str, downgrade_map: dict[str, str] | None = None
             if "-" in target or target.lower().startswith(("gpt", "claude", "gemini", "o1-", "o3-")):
                 candidate = target
             else:
-                candidate = re.sub(re.escape(key), target, m)
+                candidate = re.sub(re.escape(key_l), target, m)
             cand_l = candidate.lower()
             if cand_l == m:
                 continue
             # SAFETY GUARDS: same provider + recognised real model id.
-            if src_provider and provider_for_model(cand_l) != src_provider:
+            if provider_for_model(cand_l) != src_provider:
                 continue
             if cand_l not in _KNOWN_DOWNGRADE_TARGETS:
                 continue
@@ -619,17 +659,21 @@ def estimate_tts_cost_usd(provider: str, char_count: int) -> float:
     providers or on any error rather than raising.
     """
     try:
+        chars = _nonneg_count(char_count)
         prov = (provider or "").lower().strip()
         rate = TTS_PROVIDER_RATES.get(prov)
         if rate is None:
-            # Try prefix match (e.g. "openai-tts-1-hd" -> "openai-tts" -> "openai")
-            for key, r in TTS_PROVIDER_RATES.items():
+            # Longest-prefix match so "fish-s2-pro-local" beats "fish" and
+            # "openai-tts-1-hd" matches "openai-tts" before "openai".
+            for key, r in sorted(
+                TTS_PROVIDER_RATES.items(), key=lambda kv: len(kv[0]), reverse=True
+            ):
                 if prov.startswith(key):
                     rate = r
                     break
-        if rate is None or char_count <= 0:
+        if rate is None or chars <= 0:
             return 0.0
-        return round((max(0, int(char_count)) / 1_000) * rate, 8)
+        return round((chars / 1_000) * rate, 8)
     except Exception:
         return 0.0
 
@@ -653,40 +697,42 @@ def estimate_event_cost_usd(
     Local / self-hosted models resolve to 0. Never raises.
     """
     try:
-        prov = (provider or provider_for_model(model)).lower()
+        total_input = _nonneg_count(input_tokens)
+        total_output = _nonneg_count(output_tokens)
+        cache_read = _nonneg_count(cache_read_tokens)
+        cache_write = _nonneg_count(cache_write_tokens)
+        prov = (provider or provider_for_model(model)).strip().lower()
         input_rate, output_rate = _get_rates(prov, model)
         if input_rate == 0 and output_rate == 0:
             return 0.0
         cost = (
-            (max(0, int(input_tokens)) / 1_000_000) * input_rate
-            + (max(0, int(output_tokens)) / 1_000_000) * output_rate
+            (total_input / 1_000_000) * input_rate
+            + (total_output / 1_000_000) * output_rate
         )
         if prov == "anthropic":
-            cost += (max(0, int(cache_read_tokens)) / 1_000_000) * input_rate * _CACHE_READ_MULT
-            cost += (max(0, int(cache_write_tokens)) / 1_000_000) * input_rate * _CACHE_WRITE_MULT
+            cost += (cache_read / 1_000_000) * input_rate * _CACHE_READ_MULT
+            cost += (cache_write / 1_000_000) * input_rate * _CACHE_WRITE_MULT
         elif prov == "meta":
             # Cached tokens are inside input_tokens (verified, see
             # _META_CACHED_RATES): swap the cached slice onto the cached rate.
             cached_rate = _meta_cached_rate(model)
             if cached_rate is not None:
-                total_input = max(0, int(input_tokens))
-                cached = min(total_input, max(0, int(cache_read_tokens)))
+                cached = min(total_input, cache_read)
                 cost += cached / 1_000_000 * (cached_rate - input_rate)
         elif prov in ("openai", "azure-openai"):
             prices = _openai_prices(model)
             if prices is not None:
-                total_input = max(0, int(input_tokens))
                 # Astra's full-request long-context rates begin above 272K
                 # input tokens. Callers must price per response, not a
                 # session-wide sum that would cross this threshold falsely.
-                astra = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", (model or "").lower().split("/", 1)[-1]) == "gpt-6-astra"
+                astra = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", (model or "").strip().lower().split("/", 1)[-1]) == "gpt-6-astra"
                 if astra and total_input > 272000:
                     input_rate *= 2
                     output_rate *= 1.5
                     prices = (input_rate, output_rate, prices[2] * 2, prices[3] * 2)
-                    cost = (total_input * input_rate + max(0, int(output_tokens)) * output_rate) / 1_000_000
-                cached = min(total_input, max(0, int(cache_read_tokens)))
-                written = min(total_input - cached, max(0, int(cache_write_tokens)))
+                    cost = (total_input * input_rate + total_output * output_rate) / 1_000_000
+                cached = min(total_input, cache_read)
+                written = min(total_input - cached, cache_write)
                 if prices[2] is not None:
                     cost += cached / 1_000_000 * (prices[2] - input_rate)
                 if prices[3] is not None:
