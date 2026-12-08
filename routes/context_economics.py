@@ -16,6 +16,8 @@ returns empty lists so the tab renders an honest "no compactions yet" state.
 """
 from __future__ import annotations
 
+import math
+
 from flask import Blueprint, jsonify, request
 
 bp_context_economics = Blueprint("context_economics", __name__)
@@ -44,6 +46,31 @@ def _coerce(payload):
     if isinstance(payload, dict) and "result" in payload and isinstance(payload["result"], dict):
         return payload["result"]
     return payload if isinstance(payload, dict) else {}
+
+
+def _dict_rows(value) -> list[dict]:
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def _finite_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _safe_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 @bp_context_economics.route("/api/context-economics")
@@ -78,16 +105,18 @@ def api_context_economics():
         # 400s the proxy call and _ls_call falls back to a direct read.
         kwargs["runtime"] = runtime
     data = _coerce(_ls_call("query_context_economics", **kwargs))
-    utilization = data.get("utilization") or []
-    compactions = data.get("compactions") or []
-    overflow_sessions = data.get("overflow_sessions") or []
+    utilization = _dict_rows(data.get("utilization"))
+    compactions = _dict_rows(data.get("compactions"))
+    overflow_sessions = _dict_rows(data.get("overflow_sessions"))
 
-    # When a session is picked, scope compactions to it so the list matches
-    # the gauge. (query_context_economics returns compactions workspace-wide
-    # so the cross-session overflow flag stays meaningful.)
+    # When a session is picked, scope compactions and overflow flags to it so
+    # the list and summary chips match the gauge.
     if session_id:
         compactions = [
             c for c in compactions if str(c.get("session_id")) == session_id
+        ]
+        overflow_sessions = [
+            o for o in overflow_sessions if str(o.get("session_id")) == session_id
         ]
 
     # Session chips for the picker: distinct sessions seen in the gauge,
@@ -98,23 +127,23 @@ def api_context_economics():
         if not sid:
             continue
         entry = chips.setdefault(sid, {"session_id": sid, "peak_pct": 0.0, "ts": ""})
-        try:
-            entry["peak_pct"] = max(entry["peak_pct"], float(u.get("pct") or 0))
-        except (TypeError, ValueError):
-            pass
+        pct = _finite_float(u.get("pct"))
+        if pct is not None:
+            entry["peak_pct"] = max(entry["peak_pct"], pct)
         ts = str(u.get("ts") or "")
         if ts > entry["ts"]:
             entry["ts"] = ts
     session_chips = sorted(chips.values(), key=lambda c: c["ts"], reverse=True)
 
     known_reclaimed = [
-        int(c["reclaimed"])
-        for c in compactions
-        if c.get("measurement_status") == "observed" and c.get("reclaimed") is not None
+        val for c in compactions
+        if c.get("measurement_status") == "observed"
+        for val in (_safe_int(c.get("reclaimed")),) if val is not None
     ]
     total_reclaimed = sum(known_reclaimed)
     overflow_count = sum(1 for c in compactions if c.get("trigger") == "overflow")
-    peak_pct = max((float(u.get("pct") or 0) for u in utilization), default=None)
+    valid_pcts = [p for u in utilization for p in (_finite_float(u.get("pct")),) if p is not None]
+    peak_pct = max(valid_pcts, default=None)
     summary = {
         "compaction_count":     len(compactions),
         "overflow_count":       overflow_count,
@@ -154,8 +183,9 @@ def api_context_coverage():
     """
     since = (request.args.get("since") or "").strip() or None
     data = _coerce(_ls_call("query_context_coverage", since=since))
-    rows = data.get("runtimes") or []
-    summary = data.get("summary") or {
+    rows = _dict_rows(data.get("runtimes"))
+    raw_summary = data.get("summary")
+    summary = raw_summary if isinstance(raw_summary, dict) and raw_summary else {
         "runtimes": 0, "fully_observable": 0, "partially_observable": 0,
         "signals": ["utilization", "compaction", "overflow"],
     }
