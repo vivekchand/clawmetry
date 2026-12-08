@@ -1758,6 +1758,18 @@ def read_runtime_file(runtime_id: str, root: str, path: str,
     if entry is None:
         return {"ok": False, "error": "unknown_runtime", "status": 404}
 
+    if not isinstance(root, str) or "\x00" in root:
+        return {"ok": False, "error": "root not in catalog for runtime", "status": 403}
+    if path is None:
+        path = ""
+    if not isinstance(path, str) or "\x00" in path:
+        return {"ok": False, "error": "path escapes root", "status": 403}
+
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+        max_bytes = 500_000
+    elif max_bytes < 0:
+        max_bytes = 0
+
     # Match root against catalog (post-expansion)
     matched_spec: Optional[RootSpec] = None
     root_norm = os.path.abspath(os.path.expanduser(root))
@@ -1769,8 +1781,14 @@ def read_runtime_file(runtime_id: str, root: str, path: str,
         return {"ok": False, "error": "root not in catalog for runtime", "status": 403}
 
     if os.path.isdir(root_norm):
-        full = os.path.normpath(os.path.join(root_norm, path or ""))
-        if not full.startswith(root_norm + os.sep) and full != root_norm:
+        if path and (os.path.isabs(path) or os.path.splitdrive(path)[0]):
+            return {"ok": False, "error": "path escapes root", "status": 403}
+        full = os.path.normpath(os.path.join(root_norm, path))
+        try:
+            inside = os.path.commonpath([root_norm, full]) == root_norm
+        except ValueError:
+            inside = False
+        if not inside:
             return {"ok": False, "error": "path escapes root", "status": 403}
     else:
         # Single-file root: path must be empty (or match basename)
@@ -1784,11 +1802,21 @@ def read_runtime_file(runtime_id: str, root: str, path: str,
     try:
         with open(full, "rb") as fh:
             raw = fh.read(max_bytes + 1)
+            try:
+                st = os.fstat(fh.fileno())
+                size = int(st.st_size)
+                mtime = int(st.st_mtime)
+            except OSError:
+                size = len(raw)
+                mtime = 0
     except OSError as e:
         return {"ok": False, "error": str(e), "status": 500}
 
     truncated = len(raw) > max_bytes
     raw = raw[:max_bytes]
+    if size < len(raw):
+        size = len(raw)
+    is_truncated = truncated or size > len(raw)
     ext = os.path.splitext(full)[1].lower().lstrip(".")
     # Preserve image bytes rather than decoding them as replacement characters.
     # An explicit allowlist keeps HTML and other active documents out of previews.
@@ -1803,7 +1831,7 @@ def read_runtime_file(runtime_id: str, root: str, path: str,
         try:
             # Ignore only an incomplete UTF-8 codepoint at the preview boundary.
             content = codecs.getincrementaldecoder("utf-8")().decode(
-                raw, final=not truncated)
+                raw, final=not is_truncated)
             binary = any(ord(c) < 32 and c not in "\t\n\r" for c in content)
         except UnicodeDecodeError:
             binary = True
@@ -1816,14 +1844,6 @@ def read_runtime_file(runtime_id: str, root: str, path: str,
         "html": "html", "css": "css", "sql": "sql",
     }.get(ext, "text")
 
-    try:
-        st = os.stat(full)
-        size = int(st.st_size)
-        mtime = int(st.st_mtime)
-    except OSError:
-        size = len(raw)
-        mtime = 0
-
     return {
         "ok": True,
         "path": path,
@@ -1832,12 +1852,12 @@ def read_runtime_file(runtime_id: str, root: str, path: str,
         "mtime": mtime,
         "language": lang,
         "binary": binary,
-        "truncated": size > len(raw),
+        "truncated": is_truncated,
         "preview_type": "image" if image_mime else ("binary" if binary else "text"),
         "mime_type": image_mime or ("application/octet-stream" if binary else "text/plain"),
         # Never offer a partial image as if it were the original file.
         "data_url": ("data:" + image_mime + ";base64," + base64.b64encode(raw).decode("ascii"))
-                    if image_mime and size <= len(raw) else None,
+                    if image_mime and not is_truncated else None,
     }
 
 
@@ -1884,7 +1904,12 @@ def project_relative_roots(categories: Optional[Iterable] = None) -> list:
                 continue
             # Skip clones that live outside this repo, and the degenerate
             # "the repo root itself is the root" case.
-            if rel == os.curdir or rel.startswith(os.pardir) or os.path.isabs(rel):
+            if (
+                rel == os.curdir
+                or rel == os.pardir
+                or rel.startswith(os.pardir + os.sep)
+                or os.path.isabs(rel)
+            ):
                 continue
             key = (entry.id, spec.category, rel)
             if key in seen:
