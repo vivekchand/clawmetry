@@ -150,3 +150,76 @@ def test_loopback_http_test_service_remains_supported(client, monkeypatch):
     monkeypatch.setattr(lic, '_cloud_base', lambda: 'http://127.0.0.1:8999')
     upstream(monkeypatch, {'eligible': False})
     assert client.get('/api/trial/extension').status_code == 200
+
+
+def test_trial_activate_handles_non_dict_client_and_upstream_json(client, monkeypatch):
+    assert client.post('/api/trial/activate', json=['not', 'a', 'dict']).status_code == 400
+    assert client.post('/api/trial/activate', json={'email': 123, 'code': 123456}).status_code == 400
+
+    monkeypatch.setattr(lic, '_cloud_base', lambda: 'https://app.clawmetry.com')
+    upstream(monkeypatch, ['not-a-dict'])
+    resp = client.post('/api/trial/activate', json={'email': 'a@b.com', 'code': '123456'})
+    assert resp.status_code == 502 and resp.json['ok'] is False
+
+    def bad_http(*a, **kw):
+        raise HTTPError('https://app.clawmetry.com/api/license/trial', 400, 'bad', {}, io.BytesIO(b'["bad"]'))
+
+    monkeypatch.setattr(trial.urllib.request, 'urlopen', bad_http)
+    resp = client.post('/api/trial/activate', json={'email': 'a@b.com', 'code': '123456'})
+    assert resp.status_code == 400 and resp.json['ok'] is False
+
+
+def test_trial_checkout_returns_200_even_on_non_dict_json_body(client, monkeypatch):
+    monkeypatch.setattr(trial, '_local_api_key', lambda: '')
+    resp = client.post('/api/trial/checkout', json=['pro'])
+    assert resp.status_code == 200
+    assert resp.json['ok'] is True and resp.json['url']
+
+
+def test_mark_warned_recovers_from_non_dict_warnings_file_and_bool_days_left(
+    client, monkeypatch, tmp_path
+):
+    warn_file = tmp_path / 'trial_warnings.json'
+    warn_file.write_text('["corrupt"]', encoding='utf-8')
+    monkeypatch.setattr(trial, '_HB_WARNINGS_PATH', str(warn_file))
+
+    resp = client.post('/api/trial/mark-warned', json={'days_left': True})
+    assert resp.status_code == 200
+    assert resp.json['ok'] is True and resp.json['days_left'] == -1
+
+    resp = client.post('/api/trial/mark-warned', json={'days_left': 2})
+    assert resp.status_code == 200
+    assert resp.json['ok'] is True and resp.json['days_left'] == 2
+    stored = json.loads(warn_file.read_text(encoding='utf-8'))
+    assert isinstance(stored, dict) and stored[resp.json['recorded']] == 2
+
+
+def test_trial_extension_accepts_case_insensitive_same_origin(client, monkeypatch):
+    upstream(monkeypatch, {'eligible': True})
+    resp = client.get('/api/trial/extension', headers={'Origin': 'HTTP://LOCALHOST'})
+    assert resp.status_code == 200
+
+
+def test_ensure_local_daemon_closes_log_file_when_popen_raises(monkeypatch, tmp_path):
+    import builtins
+
+    monkeypatch.delenv('PYTEST_CURRENT_TEST', raising=False)
+    monkeypatch.setattr(trial.os.path, 'expanduser', lambda p: str(tmp_path / p.lstrip('~/')))
+    monkeypatch.setattr('clawmetry.sync.ensure_local_config', lambda: None)
+    monkeypatch.setattr(
+        trial.subprocess, 'Popen',
+        lambda *a, **kw: (_ for _ in ()).throw(OSError('spawn failed')),
+    )
+    opened = []
+    real_open = builtins.open
+
+    def tracking_open(path, *a, **kw):
+        fh = real_open(path, *a, **kw)
+        if str(path).endswith('sync.log'):
+            opened.append(fh)
+        return fh
+
+    monkeypatch.setattr(builtins, 'open', tracking_open)
+    trial._ensure_local_daemon()
+    assert len(opened) == 1
+    assert opened[0].closed is True
