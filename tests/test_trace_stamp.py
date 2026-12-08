@@ -276,3 +276,69 @@ def test_installed_prepush_hook_is_owner_only(tmp_path):
 def test_no_hook_installer_widens_past_owner(tmp_path):
     """The mask is one constant, so a new installer cannot quietly differ."""
     assert trace_stamp._HOOK_MODE & 0o077 == 0
+
+
+def test_stamp_places_trailer_before_git_verbose_scissors_and_diff():
+    """`git commit -v` appends a scissors line followed by non-comment diff
+    lines; the trailer must land before the comments and scissors so git does
+    not discard it."""
+    msg = (
+        "fix: handle empty payload\n"
+        "\n"
+        "# Please enter the commit message for your changes.\n"
+        "# ------------------------ >8 ------------------------\n"
+        "# Do not modify or remove the line above.\n"
+        "diff --git a/app.py b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    out = trace_stamp.stamp(msg, session_id="claude_code:abc")
+    assert out.index("Clawmetry-Session: claude_code:abc") < out.index("# Please enter")
+    assert out.index("Clawmetry-Session: claude_code:abc") < out.index(">8")
+    assert "+new\n" in out
+
+
+def test_existing_trailer_and_stamp_ignore_trailer_lines_below_scissors():
+    """A `Clawmetry-Session:` line inside the diff below git's scissors line
+    must not suppress stamping the actual commit message."""
+    msg = (
+        "docs: mention session trailer\n"
+        "\n"
+        "# ------------------------ >8 ------------------------\n"
+        "diff --git a/README.md b/README.md\n"
+        "Clawmetry-Session: claude_code:from-diff\n"
+    )
+    assert trace_stamp.existing_trailer(msg) is None
+    out = trace_stamp.stamp(msg, session_id="claude_code:real1")
+    assert trace_stamp.existing_trailer(out) == "claude_code:real1"
+    assert out.index("Clawmetry-Session: claude_code:real1") < out.index(">8")
+
+
+def test_stamp_rejects_malformed_explicit_session_id():
+    msg = "fix: keep clean\n"
+    assert trace_stamp.stamp(msg, session_id="bad id\nInjected: yes") == msg
+    assert trace_stamp.stamp(msg, session_id="   ") == msg
+
+
+def test_stamp_preserves_crlf_line_endings():
+    msg = "fix: win\r\n\r\n# Please enter\r\n"
+    out = trace_stamp.stamp(msg, session_id="claude_code:win1")
+    assert "Clawmetry-Session: claude_code:win1" in out
+    assert out.index("Clawmetry-Session: claude_code:win1") < out.index("# Please enter")
+    assert "\n" not in out.replace("\r\n", "")
+
+
+def test_install_and_prepush_fail_outside_git_repo_without_creating_hooks_dir(tmp_path):
+    """Outside a git repository, git rev-parse fails; hook installers must
+    report an error instead of creating a bogus `hooks/` directory."""
+    plain = str(tmp_path)
+    res_commit = trace_stamp.install(plain)
+    assert res_commit["ok"] is False and res_commit["status"] == "error"
+    res_push = trace_stamp.install_prepush(plain)
+    assert res_push["ok"] is False and res_push["status"] == "error"
+    res_uninst = trace_stamp.uninstall(plain)
+    assert res_uninst["ok"] is False and res_uninst["status"] == "error"
+    assert not (tmp_path / "hooks").exists()
+    st = trace_stamp.status(plain)
+    assert st["hook_installed"] is False and st["hook_path"] is None

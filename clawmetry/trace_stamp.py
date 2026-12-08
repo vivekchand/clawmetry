@@ -52,6 +52,14 @@ _ENV_LADDER: tuple[tuple[str, str], ...] = (
 _TRAILER_RE = re.compile(
     rf"^{re.escape(TRAILER_KEY)}:\s*(\S+)\s*$", re.MULTILINE
 )
+_SCISSORS_RE = re.compile(r"^#\s*-{4,}\s*>8\s*-{4,}\s*$")
+
+
+def _split_scissors(lines: list[str]) -> tuple[list[str], list[str]]:
+    for i, ln in enumerate(lines):
+        if _SCISSORS_RE.match(ln.strip()):
+            return lines[:i], lines[i:]
+    return lines, []
 
 #: A session id is opaque, but it lands in a commit message and later in a URL
 #: path, so keep it to characters that survive both without quoting.
@@ -82,7 +90,10 @@ def detect_session_id() -> str | None:
 
 def existing_trailer(message: str) -> str | None:
     """Return the session id already stamped on ``message``, if any."""
-    m = _TRAILER_RE.search(message or "")
+    if not message:
+        return None
+    editable, _ = _split_scissors(message.replace("\r\n", "\n").split("\n"))
+    m = _TRAILER_RE.search("\n".join(editable))
     return m.group(1) if m else None
 
 
@@ -91,39 +102,48 @@ def stamp(message: str, session_id: str | None = None) -> str:
 
     Idempotent: a message that already carries the trailer is returned
     unchanged, so amends and rebases do not accumulate duplicates. Comment
-    lines (``#``) are left at the end of the buffer where git put them, so
-    the trailer stays inside the message body.
+    lines (``#``) and git's ``--verbose`` scissors/diff block are left at the
+    end of the buffer where git put them, so the trailer stays inside the
+    message body.
     """
     try:
         if message is None:
             return ""
         if existing_trailer(message):
             return message
-        sid = session_id or detect_session_id()
-        if not sid:
-            return message
+        if session_id is not None:
+            sid = session_id.strip() if isinstance(session_id, str) else ""
+            if not sid or not _SAFE_ID.match(sid):
+                logger.warning("ignoring malformed explicit session id")
+                return message
+        else:
+            sid = detect_session_id()
+            if not sid:
+                return message
 
-        lines = message.split("\n")
+        eol = "\r\n" if "\r\n" in message else "\n"
+        lines = message.replace("\r\n", "\n").split("\n")
+        editable, scissors_tail = _split_scissors(lines)
         # git's prepare-commit-msg buffer ends with a block of '#' comments and
-        # possibly a scissors line; the trailer belongs before them. Blank
-        # lines adjacent to that block belong to it, but a buffer that is only
-        # blank at the end (the ordinary trailing newline) has no comment tail
-        # at all -- treating it as one is how the trailer ends up orphaned
-        # after two blank lines.
-        cut = len(lines)
-        for i in range(len(lines) - 1, -1, -1):
-            s = lines[i].strip()
+        # possibly a scissors line followed by a verbose diff; the trailer
+        # belongs before both. Blank lines adjacent to that block belong to it,
+        # but a buffer that is only blank at the end (the ordinary trailing
+        # newline) has no comment tail at all.
+        cut = len(editable)
+        for i in range(len(editable) - 1, -1, -1):
+            s = editable[i].strip()
             if s.startswith("#") or not s:
                 cut = i
             else:
                 break
 
-        body = lines[:cut]
-        tail = lines[cut:]
+        body = editable[:cut]
+        tail = editable[cut:]
         if not any(ln.strip().startswith("#") for ln in tail):
             tail = []  # nothing but the trailing newline
         while tail and not tail[0].strip():
             tail.pop(0)  # we re-add exactly one separator blank line below
+        tail.extend(scissors_tail)
 
         while body and not body[-1].strip():
             body.pop()
@@ -140,8 +160,8 @@ def stamp(message: str, session_id: str | None = None) -> str:
                 body.append("")
         body.append(f"{TRAILER_KEY}: {sid}")
         if tail:
-            return "\n".join(body + [""] + tail)
-        return "\n".join(body) + "\n"
+            return eol.join(body + [""] + tail)
+        return eol.join(body) + eol
     except Exception as exc:  # never block a commit
         logger.warning("commit stamping failed, leaving message untouched: %s", exc)
         return message
@@ -221,7 +241,10 @@ def _hooks_dir(repo: str) -> str:
         ["git", "rev-parse", "--git-path", "hooks"],
         cwd=repo, capture_output=True, text=True, timeout=10, check=False,
     )
-    rel = (out.stdout or "").strip() or "hooks"
+    rel = (out.stdout or "").strip()
+    if out.returncode != 0 or not rel:
+        msg = (out.stderr or "").strip() or "not a git repository"
+        raise RuntimeError(msg)
     return rel if os.path.isabs(rel) else os.path.join(repo, rel)
 
 
@@ -292,11 +315,12 @@ def status(repo: str | None = None) -> dict:
                 installed = _HOOK_MARKER in fh.read()
     except Exception:
         pass
+    sid = detect_session_id()
     return {
         "hook_installed": installed,
         "hook_path": path,
-        "session_id": detect_session_id(),
-        "runtime_detected": detect_session_id() is not None,
+        "session_id": sid,
+        "runtime_detected": sid is not None,
     }
 
 # ── pre-push hook: the trigger for automatic tracing ───────────────────────
