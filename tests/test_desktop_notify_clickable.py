@@ -687,3 +687,127 @@ def test_windows_finds_a_real_powershell_on_a_real_windows_host():
     cap = dn.capability()
     assert cap["mechanism"] == "windows-toast"
     assert cap["can_notify"] is True and cap["clickable"] is True
+
+
+def test_osascript_terminates_options_before_leading_dash_title(on, run_spy, monkeypatch):
+    """A title starting with '-' (e.g. '-e' or '--force') must not be parsed
+    as an osascript flag."""
+    monkeypatch.setattr(dn.sys, "platform", "darwin")
+    monkeypatch.setattr(dn, "_macos_notifier", lambda: "")
+    monkeypatch.setattr(dn.shutil, "which", lambda n: "/usr/bin/osascript")
+    assert dn.notify("-e", "body text", url=_URL) is True
+    argv = run_spy[0]
+    assert argv[-3:] == ["--", "-e", "body text"]
+
+
+def test_linux_notify_send_terminates_options_before_leading_dash_title(on, run_spy, monkeypatch):
+    """Both action and plain notify-send paths must pass '--' before title/message
+    so leading-dash titles are not parsed as CLI options."""
+    monkeypatch.setattr(dn.sys, "platform", "linux")
+    monkeypatch.setattr(dn.shutil, "which", lambda n: "/usr/bin/notify-send")
+
+    # Plain path (no --action support)
+    monkeypatch.setattr(dn, "_notify_send_supports_actions", lambda p: False)
+    assert dn.notify("--force push blocked", "details", url=_URL) is True
+    assert run_spy[0][-3:] == ["--", "--force push blocked", "details"]
+
+    # Action path (-A default=Open)
+    started = {}
+
+    class _Thread:
+        def __init__(self, target=None, args=(), **kw):
+            started["args"] = args
+
+        def start(self):
+            started["started"] = True
+
+    monkeypatch.setattr(dn, "_notify_send_supports_actions", lambda p: True)
+    monkeypatch.setattr(dn.threading, "Thread", _Thread)
+    assert dn.notify("-rf blocked", "details", url=_URL) is True
+    assert started["started"] is True
+    assert started["args"][0][-3:] == ["--", "-rf blocked", "details"]
+
+
+def test_windows_toast_xml_strips_xml10_illegal_control_chars(on, run_spy, monkeypatch):
+    """ANSI escapes or NUL/control bytes in incident text must be stripped so
+    Windows XmlDocument.LoadXml does not reject the toast as malformed XML."""
+    import xml.etree.ElementTree as ET
+
+    monkeypatch.setattr(dn.sys, "platform", "win32")
+    monkeypatch.setattr(dn, "_windows_powershell", lambda: r"C:\ps\powershell.exe")
+    title = "\x1b[31mCRITICAL\x1b[0m\x00\x07"
+    message = "line1\tcol2\nline2\x0c\x1f"
+    assert dn.notify(title, message, url=_URL) is True
+
+    argv = run_spy[0]
+    script = base64.b64decode(
+        argv[argv.index("-EncodedCommand") + 1]).decode("utf-16-le")
+    xml = base64.b64decode(
+        script.split("FromBase64String('")[1].split("'")[0]).decode("utf-8")
+
+    root = ET.fromstring(xml)
+    texts = [t.text for t in root.iter("text")]
+    assert texts == ["[31mCRITICAL[0m", "line1\tcol2\nline2"]
+
+
+def test_linux_opener_falls_back_to_gio_when_xdg_open_exits_nonzero(monkeypatch):
+    """If xdg-open exits non-zero, _open_url_linux must try gio open instead
+    of stopping immediately."""
+    monkeypatch.setattr(
+        dn.shutil, "which",
+        lambda n: f"/usr/bin/{n}" if n in ("xdg-open", "gio") else None,
+    )
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        rc = 4 if argv[0].endswith("xdg-open") else 0
+        return subprocess.CompletedProcess(argv, rc, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(dn.subprocess, "run", fake_run)
+    dn._open_url_linux(_URL)
+    assert calls == [["/usr/bin/xdg-open", _URL], ["/usr/bin/gio", "open", _URL]]
+
+
+def test_macos_capability_recovers_after_terminal_notifier_succeeds(
+    on, monkeypatch, tmp_path
+):
+    """Once terminal-notifier succeeds, a previously cached negative
+    -diagnose authorization state must not keep capability() stuck at
+    clickable=False."""
+    notifier = _mac_with_notifier(
+        monkeypatch,
+        "terminal-notifier 3.1.0\n  authorization       notDetermined\n",
+        tmp_path,
+    )
+    assert dn.capability()["clickable"] is False
+    assert dn._tn_authorization[notifier] == "notDetermined"
+
+    assert dn.notify("t", "m", url=_URL) is True
+    cap = dn.capability()
+    assert cap["clickable"] is True
+    assert cap["mechanism"] == "terminal-notifier"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", 1800),
+    ("not-a-number", 1800),
+    ("0", 1800),
+    ("-5", 1800),
+    ("42", 42),
+])
+def test_invalid_linux_action_timeout_env_falls_back_to_default(raw, expected):
+    """Bad or non-positive CLAWMETRY_NOTIFY_ACTION_WAIT values must not crash
+    module import."""
+    env = dict(os.environ)
+    env["CLAWMETRY_NOTIFY_ACTION_WAIT"] = raw
+    env["PYTHONPATH"] = _REPO_ROOT + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "from clawmetry import desktop_notify as dn; print(dn._LINUX_ACTION_TIMEOUT)"],
+        check=False, env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert int(proc.stdout.strip()) == expected
