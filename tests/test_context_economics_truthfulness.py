@@ -99,3 +99,117 @@ ctx.loadContextEconomics().then(() => console.log(JSON.stringify(els['ce-summary
     for label, expected in (("Peak window", peak), ("Tokens reclaimed", reclaimed)):
         value = re.search(re.escape(label) + r"</div><div[^>]*>([^<]+)</div>", html).group(1)
         assert value == expected, (label, value)
+
+
+def test_session_filter_scopes_overflow_sessions_and_summary(monkeypatch):
+    client = _client(monkeypatch, {
+        "utilization": [
+            {"session_id": "s2", "pct": 42.5, "ts": "2026-08-01T10:00:00Z"},
+        ],
+        "compactions": [
+            {"session_id": "s1", "trigger": "overflow", "reclaimed": 500,
+             "measurement_status": "observed"},
+            {"session_id": "s2", "trigger": "proactive", "reclaimed": 100,
+             "measurement_status": "observed"},
+        ],
+        "overflow_sessions": [
+            {"session_id": "s1", "compaction_count": 3, "overflow_count": 2},
+            {"session_id": "s2", "compaction_count": 2, "overflow_count": 1},
+        ],
+    })
+
+    body = client.get("/api/context-economics?session_id=s2").get_json()
+
+    assert [c["session_id"] for c in body["compactions"]] == ["s2"]
+    assert [o["session_id"] for o in body["overflow_sessions"]] == ["s2"]
+    assert body["summary"]["overflow_sessions"] == 1
+
+    none_body = client.get("/api/context-economics?session_id=s3").get_json()
+    assert none_body["overflow_sessions"] == []
+    assert none_body["summary"]["overflow_sessions"] == 0
+
+
+def test_malformed_and_nonfinite_metrics_never_500_or_fabricate_values(monkeypatch):
+    client = _client(monkeypatch, {
+        "utilization": [
+            "corrupt-row",
+            None,
+            {"session_id": "s1", "pct": "not-a-number", "ts": "2026-08-01T10:00:00Z"},
+            {"session_id": "s1", "pct": float("nan"), "ts": "2026-08-01T10:01:00Z"},
+            {"session_id": "s1", "pct": float("inf"), "ts": "2026-08-01T10:02:00Z"},
+            {"session_id": "s1", "pct": True, "ts": "2026-08-01T10:03:00Z"},
+            {"session_id": "s1", "pct": 33.456, "ts": "2026-08-01T10:04:00Z"},
+        ],
+        "compactions": [
+            "corrupt-compaction",
+            {"session_id": "s1", "trigger": "proactive", "reclaimed": "bad",
+             "measurement_status": "observed"},
+            {"session_id": "s1", "trigger": "proactive", "reclaimed": True,
+             "measurement_status": "observed"},
+            {"session_id": "s1", "trigger": "proactive", "reclaimed": float("inf"),
+             "measurement_status": "observed"},
+            {"session_id": "s1", "trigger": "proactive", "reclaimed": 250,
+             "measurement_status": "observed"},
+        ],
+        "overflow_sessions": ["corrupt-overflow", {"session_id": "s1", "overflow_count": 1}],
+    })
+
+    response = client.get("/api/context-economics")
+    assert response.status_code == 200
+    body = response.get_json()
+
+    assert body["summary"]["peak_pct"] == 33.46
+    assert body["session_chips"][0]["peak_pct"] == 33.456
+    assert body["summary"]["total_reclaimed"] == 250
+    assert body["summary"]["reclaimed_known_count"] == 1
+    assert body["summary"]["reclaimed_data_available"] is True
+    assert body["summary"]["overflow_sessions"] == 1
+
+
+def test_unmeasured_pct_only_keeps_peak_pct_none(monkeypatch):
+    client = _client(monkeypatch, {
+        "utilization": [
+            {"session_id": "s1", "pct": None, "ts": "2026-08-01T10:00:00Z"},
+            {"session_id": "s1", "pct": "bad", "ts": "2026-08-01T10:01:00Z"},
+        ],
+        "compactions": [],
+        "overflow_sessions": [],
+    })
+
+    response = client.get("/api/context-economics")
+    assert response.status_code == 200
+    assert response.get_json()["summary"]["peak_pct"] is None
+
+    zero_client = _client(monkeypatch, {
+        "utilization": [{"session_id": "s1", "pct": 0, "ts": "2026-08-01T10:00:00Z"}],
+        "compactions": [{"session_id": "s1", "trigger": "proactive", "reclaimed": 0,
+                         "measurement_status": "observed"}],
+        "overflow_sessions": [],
+    })
+    zero_summary = zero_client.get("/api/context-economics").get_json()["summary"]
+    assert zero_summary["peak_pct"] == 0.0
+    assert zero_summary["total_reclaimed"] == 0
+    assert zero_summary["reclaimed_known_count"] == 1
+    assert zero_summary["reclaimed_data_available"] is True
+
+
+def test_non_list_store_payloads_never_500(monkeypatch):
+    client = _client(monkeypatch, {
+        "utilization": "invalid",
+        "compactions": 123,
+        "overflow_sessions": {"not": "a list"},
+    })
+    econ_resp = client.get("/api/context-economics")
+    assert econ_resp.status_code == 200
+    econ = econ_resp.get_json()
+    assert econ["utilization"] == []
+    assert econ["compactions"] == []
+    assert econ["overflow_sessions"] == []
+    assert econ["summary"]["peak_pct"] is None
+
+    cov_client = _client(monkeypatch, {"runtimes": "invalid", "summary": "bad"})
+    cov_resp = cov_client.get("/api/context-coverage")
+    assert cov_resp.status_code == 200
+    cov = cov_resp.get_json()
+    assert cov["runtimes"] == []
+    assert cov["summary"]["runtimes"] == 0
