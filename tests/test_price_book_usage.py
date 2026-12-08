@@ -443,3 +443,103 @@ def test_the_24h_cap_keeps_the_reasons_for_today(engine):
     usage._cap_price_book(capped)
     assert [u["events"] for u in capped["priceBook"]["unknown"]] == [1]
     assert "equal precedence" in capped["priceBook"]["unknown"][0]["reason"]
+
+
+def test_restatement_withholds_ambiguous_or_wrong_version_contract_records():
+    _ambiguous_book()
+
+    def liar(payload):
+        rv = payload["restate_against"]["version"]
+        return {"valuations": [
+            {"index": 0, "priced_from": "contract", "amount": 9.0, "currency": "USD",
+             "rate_version": rv, "effective_from": "2026-01-01T00:00:00Z",
+             "effective_to": None, "restated": True, "restatement_of": "val-0",
+             "original_rate_version": rv, "original_amount": 1.0},
+        ]}
+
+    extensions.register(pb.VALUE_USAGE_EVENT, liar)
+    try:
+        block = pbu.build_block([_fact(LATER)], now=NOW_LOCAL, restate="current")
+    finally:
+        extensions.unregister(pb.VALUE_USAGE_EVENT, liar)
+    rs = block["restatement"]["windows"]["month"]
+    assert rs["restated_usd"] is None and rs["original_usd"] is None and rs["delta_usd"] is None
+
+
+def test_restatement_withholds_wrong_version_contract_record():
+    v1, _v2 = _save_v1_then_v2()
+
+    def wrong_ver(payload):
+        return {"valuations": [
+            {"index": 0, "priced_from": "contract", "amount": 2.0, "currency": "USD",
+             "rate_version": v1, "effective_from": "2026-01-01T00:00:00Z",
+             "effective_to": None, "restated": True, "restatement_of": "val-0",
+             "original_rate_version": v1, "original_amount": 1.0},
+        ]}
+
+    extensions.register(pb.VALUE_USAGE_EVENT, wrong_ver)
+    try:
+        block2 = pbu.build_block([_fact(BEFORE_EDIT)], now=NOW_LOCAL, restate="current")
+    finally:
+        extensions.unregister(pb.VALUE_USAGE_EVENT, wrong_ver)
+    rs2 = block2["restatement"]["windows"]["month"]
+    assert rs2["restated_usd"] is None and rs2["original_usd"] is None
+
+
+def test_restatement_ignores_non_finite_or_bool_original_amount():
+    v1, v2 = _save_v1_then_v2()
+    for bad_orig in (float("nan"), float("inf"), True, "not-a-number"):
+        def bad_engine(payload, _orig=bad_orig):
+            return {"valuations": [
+                {"index": 0, "priced_from": "contract", "amount": 2.0, "currency": "USD",
+                 "rate_version": v2, "effective_from": "2026-01-01T00:00:00Z",
+                 "effective_to": None, "restated": True, "restatement_of": "val-0",
+                 "original_rate_version": v1, "original_amount": _orig},
+            ]}
+
+        extensions.register(pb.VALUE_USAGE_EVENT, bad_engine)
+        try:
+            block = pbu.build_block([_fact(BEFORE_EDIT)], now=NOW_LOCAL, restate="current")
+        finally:
+            extensions.unregister(pb.VALUE_USAGE_EVENT, bad_engine)
+        assert block["usable"] is True
+        rs = block["restatement"]["windows"]["month"]
+        assert rs["restated_usd"] is None and rs["original_usd"] is None and rs["delta_usd"] is None
+
+
+def test_bool_index_in_engine_valuation_is_withheld():
+    _v1, v2 = _save_v1_then_v2()
+
+    def bool_idx(payload):
+        return {"valuations": [
+            {"index": False, "priced_from": "contract", "amount": 2.0, "currency": "USD",
+             "rate_version": v2, "effective_from": "2026-01-01T00:00:00Z",
+             "effective_to": None, "restated": False},
+        ]}
+
+    extensions.register(pb.VALUE_USAGE_EVENT, bool_idx)
+    try:
+        block = pbu.build_block([_fact(LATER)], now=NOW_LOCAL)
+    finally:
+        extensions.unregister(pb.VALUE_USAGE_EVENT, bool_idx)
+    assert block["withheld"] == 1
+    assert _month(block)["contract_usd"] is None
+
+
+def test_no_timestamp_facts_surface_in_unknown_reasons(engine):
+    _save_v1_then_v2()
+    block = pbu.build_block([_fact(None, rid="no-ts")], now=NOW_LOCAL)
+    assert len(block["unknown"]) == 1
+    assert block["unknown"][0]["events"] == 1
+    assert "time the usage was observed" in block["unknown"][0]["reason"].lower()
+
+
+def test_usage_block_cache_key_separates_calendar_days(engine):
+    _save_v1_then_v2()
+    day1_fact = _fact("2026-09-12T12:00:00Z", rid="d1")
+    b1 = pbu.usage_block(facts_loader=lambda since, limit: [day1_fact], now=datetime(2026, 9, 12, 12, 0))
+    b2 = pbu.usage_block(facts_loader=lambda since, limit: [day1_fact], now=datetime(2026, 9, 13, 12, 0))
+    assert b1["days"][-1]["date"] == "2026-09-12"
+    assert b1["windows"]["today"]["events"] == 1
+    assert b2["days"][-1]["date"] == "2026-09-13"
+    assert b2["windows"]["today"]["events"] == 0

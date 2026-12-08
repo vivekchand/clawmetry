@@ -42,6 +42,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import json
+import math
 import threading
 import time
 from datetime import datetime, timedelta
@@ -167,9 +168,15 @@ def _empty_window():
 
 
 def _add(bucket, key, amount):
-    if amount is None:
+    if amount is None or isinstance(amount, bool):
         return
-    bucket[key] = round((bucket.get(key) or 0.0) + float(amount), 8)
+    try:
+        val = float(amount)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(val):
+        return
+    bucket[key] = round((bucket.get(key) or 0.0) + val, 8)
 
 
 def build_block(facts, *, now=None, restate=None, book=None, truncated=False):
@@ -232,12 +239,16 @@ def _build_block(facts, *, now, restate, book, truncated):
     for version, members in by_version.items():
         vbook = load(version) if version else None
         facts_v = [g["fact"] for g in members]
-        resolutions = [pb.resolve_usage(f, vbook) for f in facts_v]
+        resolutions = [
+            pb.resolve_usage(f, vbook if vbook is not None or pb.parse_observed_at(f.get("observed_at")) is not None else book)
+            for f in facts_v
+        ]
+        restated_resolutions = ([pb.resolve_usage(f, restate_book) for f in facts_v]
+                                if restate_book else None)
         payload = {"facts": facts_v, "resolutions": resolutions,
                    "book": pb.public_book(vbook) if vbook else None,
                    "restate_against": pb.public_book(restate_book) if restate_book else None,
-                   "restated_resolutions": ([pb.resolve_usage(f, restate_book) for f in facts_v]
-                                            if restate_book else None)}
+                   "restated_resolutions": restated_resolutions}
         answer = _engine_answer(payload)
         records = answer.get("valuations") if isinstance(answer, dict) else None
         if isinstance(records, list):
@@ -248,7 +259,7 @@ def _build_block(facts, *, now, restate, book, truncated):
                 withheld += 1
                 continue
             idx = rec.get("index")
-            if not isinstance(idx, int) or not 0 <= idx < len(members):
+            if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < len(members):
                 withheld += 1
                 continue
             (restated if rec.get("restated") else originals)[idx] = rec
@@ -304,22 +315,31 @@ def _build_block(facts, *, now, restate, book, truncated):
                     t["unknown_events"] += n
                 if day_row is not None:
                     day_row["unknown_events"] += n
-                if "month" in names:
+                if "month" in names or not day:
                     unknown[reason] = unknown.get(reason, 0) + n
                 if "today" in names:
                     unknown_today[reason] = unknown_today.get(reason, 0) + n
 
             if restatement is not None and idx in restated:
                 r = restated[idx]
+                restate_status = ((restated_resolutions[idx].get("contract") or {}).get("status")
+                                  if restated_resolutions else None)
+                restate_ok = (
+                    r.get("priced_from") == "contract"
+                    and restate_status == "matched"
+                    and restate_version is not None
+                    and r.get("rate_version") == restate_version
+                    and pb._rate_number(r.get("amount"))
+                    and pb._rate_number(r.get("original_amount"))
+                )
                 for w in _WINDOWS:
                     if day and day >= windows_by[w]:
                         rw = restatement["windows"][w]
                         rw["events"] += n
                         # One basis per figure: only usage the restated book
-                        # prices at a contract rate is summed, beside what
-                        # that same usage was originally reported as.
-                        if r.get("priced_from") == "contract" and r.get("amount") is not None \
-                                and r.get("original_amount") is not None:
+                        # prices at a verified contract rate is summed, beside
+                        # what that same usage was originally reported as.
+                        if restate_ok:
                             _add(rw, "restated_usd", r["amount"])
                             _add(rw, "original_usd", r["original_amount"])
 
@@ -335,13 +355,14 @@ def _build_block(facts, *, now, restate, book, truncated):
                 rw["delta_usd"] = round(rw["restated_usd"] - rw["original_usd"], 6)
 
     in_window = sorted({g["version"]["version"] for g in groups if g["version"]})
+    has_engine = engine_seen or _engine_registered()
     block = {
         "present": True,
         "usable": True,
         "book_version": book.get("version"),
-        "engine": engine_seen or _engine_registered(),
+        "engine": has_engine,
         "rule": RULE,
-        "message": None if (engine_seen or _engine_registered()) else NO_ENGINE,
+        "message": None if has_engine else NO_ENGINE,
         "versions": [row for row in ledger if row["version"] in in_window or row["version"] == book.get("version")],
         "windows": windows,
         "days": [days[d] for d in chart_days],
@@ -419,7 +440,9 @@ def usage_block(*, runtime=None, restate=None, facts_loader=None, now=None):
             except OSError:
                 return None
 
-        key = (runtime or "", restate or "", pb.default_path(), _stat(pb.default_path()),
+        book_path = pb.default_path()
+        today = _day_windows(now)[2]
+        key = (runtime or "", restate or "", today, book_path, _stat(book_path),
                _stat(pe.ledger_path()), _engine_registered())
         with _cache_lock:
             hit = _cache.get(key)
