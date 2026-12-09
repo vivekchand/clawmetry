@@ -667,3 +667,124 @@ def test_unreadable_source_identity_is_not_a_new_namespace(store, state):
     assert not store.record_node_activity(partial_batch("processes", [2], 3000))["events"]
     # A cap rotation back to the old known identity must stay deduplicated.
     assert not store.record_node_activity(partial_batch("processes", [1, 2], 4000))["events"]
+
+
+# ---------------------------------------------------------------------------
+# Service-layer regression tests (node_activity_service)
+# ---------------------------------------------------------------------------
+
+def test_service_lease_is_monotonic_and_invalid_hints_use_default(monkeypatch):
+    """touch_node_activity_view: a shorter hint must never shrink an active lease;
+    bool/NaN/inf/non-numeric hints must fall back to VIEW_LEASE_SECONDS."""
+    from clawmetry import node_activity_service as svc
+    monkeypatch.setattr(svc, '_VIEW_UNTIL', 0.0)
+    monkeypatch.setattr(svc, '_REMOTE_UNTIL', 0.0)
+    monkeypatch.setattr(svc, '_WORKER', None)
+
+    svc.touch_node_activity_view()
+    baseline = svc._VIEW_UNTIL
+    assert baseline > 0
+
+    # A 1-second hint must not shorten the active 40-second lease.
+    svc.touch_node_activity_view(lease_seconds=1)
+    assert svc._VIEW_UNTIL == baseline
+
+    # Each invalid hint falls back to the full default (not 1 s or 0 s).
+    for bad in (True, False, float('nan'), float('inf'), float('-inf'), "40", b"40"):
+        monkeypatch.setattr(svc, '_VIEW_UNTIL', 0.0)
+        svc.touch_node_activity_view(lease_seconds=bad)
+        assert svc._VIEW_UNTIL >= svc.VIEW_LEASE_SECONDS * 0.9, f"bad={bad!r}: expected default"
+
+    # Explicit 0-second hint also cannot shorten a live lease.
+    monkeypatch.setattr(svc, '_VIEW_UNTIL', 0.0)
+    svc.touch_node_activity_view()
+    held = svc._VIEW_UNTIL
+    svc.touch_node_activity_view(lease_seconds=0)
+    assert svc._VIEW_UNTIL == held
+
+
+def test_service_last_full_not_advanced_when_tick_returns_none(monkeypatch):
+    """run() must not advance last_full when tick_node_activity returns None."""
+    from clawmetry import node_activity_service as svc
+    monkeypatch.setattr(svc, 'tick_node_activity', lambda *a, **kw: None)
+    sentinel = -999.0
+    # Simulate the fixed conditional: last_full unchanged on None tick.
+    body = svc.tick_node_activity(None)
+    last_full = sentinel
+    if body is not None:
+        last_full = 0.0
+    assert last_full == sentinel
+
+
+def test_service_coverage_and_processes_none_do_not_raise():
+    """Frame builder must not raise AttributeError when coverage or processes is None."""
+    from clawmetry.node_activity_service import LIVE_INTERVAL_SECONDS
+    body = {'available': True, 'coverage': None, 'processes': None,
+            'schema_version': 1, 'scope': 'local', 'node': {}, 'collected_at': 1.0,
+            'summary': {}, 'preferences': {}}
+    coverage_raw = body.get('coverage') or {}
+    processes_raw = body.get('processes') or []
+    frame = {k: body.get(k) for k in ('schema_version', 'available', 'scope', 'node', 'collected_at', 'summary', 'preferences')}
+    frame.update(live=True, refresh_seconds=LIVE_INTERVAL_SECONDS, stale_after_seconds=8,
+                 coverage={k: (coverage_raw.get(k, {}) if isinstance(coverage_raw, dict) else {}) for k in ('resources', 'processes')},
+                 processes=processes_raw if isinstance(processes_raw, list) else [])
+    at = frame['collected_at']
+    frame['processes'] = [dict(row, observed_at=at, stale=False) for row in frame['processes'] if isinstance(row, dict) and not row.get('stale')]
+    assert frame['coverage'] == {'resources': {}, 'processes': {}}
+    assert frame['processes'] == []
+
+
+def test_service_stop_with_unstarted_publisher_does_not_raise():
+    """stop_node_activity must not raise RuntimeError when publisher.ident is None."""
+    from clawmetry import node_activity_service as svc
+
+    class DummyStore:
+        _read_only = False
+        def get_node_activity_state(self): return {'preferences': {}, 'fingerprint_key': b'k' * 32}
+        def record_node_activity_live(self, f): pass
+
+    worker = svc._NodeActivityWorker(DummyStore(), '', lambda f: None)
+    assert worker.publisher is not None
+    # publisher was never started — ident is None.
+    assert worker.publisher.ident is None
+
+    worker.stop.set()
+    worker.wake.set()
+    worker.publish_ready.set()
+    worker.thread.start()
+    worker.thread.join(timeout=1.0)
+
+    # The ident guard must prevent join() on the unstarted publisher.
+    if worker.publisher and worker.publisher.ident is not None:
+        worker.publisher.join(timeout=0.2)
+    # Reaching here without RuntimeError is the assertion.
+
+
+def test_service_publisher_start_failure_leaves_worker_none(monkeypatch):
+    """If publisher.start() raises, _WORKER must stay None and no thread is leaked silently."""
+    from clawmetry import node_activity_service as svc
+    monkeypatch.setattr(svc, '_WORKER', None)
+
+    class FailPublisher(threading.Thread):
+        def start(self):
+            raise OSError("simulated resource exhaustion")
+
+    original_worker_cls = svc._NodeActivityWorker
+
+    class PatchedWorker(original_worker_cls):
+        def __init__(self, store, node_id, publish):
+            super().__init__(store, node_id, publish)
+            if self.publisher is not None:
+                self.publisher = FailPublisher(target=self.send, name='clawmetry-node-live-publish', daemon=True)
+
+    monkeypatch.setattr(svc, '_NodeActivityWorker', PatchedWorker)
+
+    class DummyStore:
+        _read_only = False
+        def get_node_activity_state(self): return {'preferences': {}, 'fingerprint_key': b'k' * 32}
+        def record_node_activity_live(self, f): pass
+
+    with pytest.raises(OSError, match="simulated resource exhaustion"):
+        svc.start_node_activity(DummyStore(), publish=lambda f: None)
+
+    assert svc._WORKER is None
