@@ -166,3 +166,96 @@ def test_activity_projection_uses_the_query_contract_runtime(session, agent_type
     row = _stored_brain_events([{'id': 'call', 'event_type': 'tool_call',
                                 'session_id': session, 'agent_type': agent_type, 'data': {}}])[0]
     assert row['runtime'] == expected
+
+
+def test_sse_releases_slot_when_closed_before_iteration_and_never_double_releases(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from routes import activity
+
+    releases = []
+    monkeypatch.setitem(sys.modules, 'dashboard', SimpleNamespace(
+        _acquire_stream_slot=lambda key: True,
+        _release_stream_slot=lambda key: releases.append(key), SSE_MAX_SECONDS=60))
+    app = Flask(__name__)
+    app.add_url_rule('/stream', view_func=activity.brain_stream)
+    with app.test_request_context('/stream'):
+        response = activity.brain_stream()
+        response.close()
+    assert releases == ['brain']
+
+
+@pytest.mark.parametrize('payload', [
+    None,
+    ['not', 'a', 'dict'],
+    {'brain_events': None, 'cursor': 'c1'},
+    {'brain_events': []},
+    {'brain_events': [], 'cursor': None},
+    {'brain_events': [], 'cursor': 'c1\nevent: injected\ndata: {}'},
+])
+def test_sse_rejects_malformed_activity_pages_without_crashing_or_injecting(monkeypatch, payload):
+    import sys
+    from types import SimpleNamespace
+
+    from routes import activity
+
+    releases = []
+    monkeypatch.setitem(sys.modules, 'dashboard', SimpleNamespace(
+        _acquire_stream_slot=lambda key: True,
+        _release_stream_slot=lambda key: releases.append(key), SSE_MAX_SECONDS=60))
+    monkeypatch.setattr(activity, '_dispatch', lambda shape, args: payload)
+    app = Flask(__name__)
+    app.add_url_rule('/stream', view_func=activity.brain_stream)
+    with app.test_request_context('/stream'):
+        response = activity.brain_stream()
+        chunks = list(response.response)
+        response.close()
+    assert chunks == ['event: unavailable\ndata: {"available":false}\n\n']
+    assert releases == ['brain']
+
+
+def test_sse_resync_recovers_once_then_stops_persistent_resync_loop(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from routes import activity
+
+    releases = []
+    seen_cursors = []
+    pages = iter([
+        {'resync_required': True},
+        {'resync_required': True},
+    ])
+    monkeypatch.setitem(sys.modules, 'dashboard', SimpleNamespace(
+        _acquire_stream_slot=lambda key: True,
+        _release_stream_slot=lambda key: releases.append(key), SSE_MAX_SECONDS=60))
+
+    def fake_dispatch(shape, args):
+        seen_cursors.append(args.get('cursor'))
+        return next(pages)
+
+    monkeypatch.setattr(activity, '_dispatch', fake_dispatch)
+    app = Flask(__name__)
+    app.add_url_rule('/stream', view_func=activity.brain_stream)
+    with app.test_request_context('/stream', headers={'Last-Event-ID': 'stale-cursor'}):
+        response = activity.brain_stream()
+        chunks = list(response.response)
+        response.close()
+    assert seen_cursors == ['stale-cursor', None]
+    assert chunks == [
+        'id:\nevent: resync\ndata: {"resync_required":true}\n\n',
+        'event: unavailable\ndata: {"available":false}\n\n',
+    ]
+    assert releases == ['brain']
+
+
+def test_activity_endpoint_rejects_non_dict_dispatch_payload(monkeypatch):
+    from routes import activity
+
+    monkeypatch.setattr(activity, '_dispatch', lambda shape, args: [('k', 'v')])
+    app = Flask(__name__)
+    app.register_blueprint(activity.bp_activity)
+    resp = app.test_client().get('/api/activity')
+    assert resp.status_code == 503
+    assert resp.get_json()['available'] is False
