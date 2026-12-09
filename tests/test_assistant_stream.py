@@ -1016,3 +1016,56 @@ print('verified', sys.argv[3])
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'verified ' + mode
+
+
+def test_stream_job_start_failure_cancels_timer_and_releases_when_closed(monkeypatch):
+    released = []
+    job = stream.StreamJob(lambda: released.append(1))
+    original = threading.Thread.start
+
+    def fail_worker(self):
+        if self.name == "assistant-stream":
+            raise RuntimeError("cannot start thread")
+        return original(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_worker)
+    with pytest.raises(RuntimeError, match="cannot start thread"):
+        job.start(lambda j: None)
+    assert job.finished.is_set()
+    assert job._timer is not None and job._timer.finished.is_set()
+    job.close()
+    assert released == [1]
+
+
+def test_stream_job_rejects_second_start_and_closed_start():
+    released = []
+    job = stream.StreamJob(lambda: released.append(1))
+    gate = threading.Event()
+    job.start(lambda j: gate.wait(2))
+    first_timer = job._timer
+    first_worker = job.worker
+    try:
+        with pytest.raises(RuntimeError, match="already started"):
+            job.start(lambda j: None)
+        assert job._timer is first_timer
+        assert job.worker is first_worker
+    finally:
+        gate.set()
+        job.close()
+        first_worker.join(2)
+    assert released == [1]
+
+    closed_job = stream.StreamJob(lambda: released.append(2))
+    closed_job.close()
+    with pytest.raises(stream.Cancelled):
+        closed_job.start(lambda j: None)
+    assert closed_job._timer is None
+    assert released == [1, 2]
+
+
+def test_response_releases_slot_if_response_constructor_fails(monkeypatch):
+    released = []
+    monkeypatch.setattr(stream, "Response", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        stream.response(lambda j: None, lambda r: r, lambda: released.append(1), lambda e: ("err", 500))
+    assert released == [1]

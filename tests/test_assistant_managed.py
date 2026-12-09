@@ -165,3 +165,112 @@ else:
 import routes.assistant
 """
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_json_request_wraps_http_exceptions_and_bounds_response_size(monkeypatch):
+    import http.client
+
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+    monkeypatch.setenv("CLAWMETRY_BUILDER_BASE_URL", "http://builder.test")
+
+    def fail_incomplete(*args, **kwargs):
+        raise http.client.IncompleteRead(b"PRIVATE_PARTIAL_BODY")
+
+    monkeypatch.setattr(managed.request, "urlopen", fail_incomplete)
+    with pytest.raises(managed.ManagedAssistantUnavailable) as exc:
+        managed._json_request("/api/config")
+    assert "PRIVATE_PARTIAL_BODY" not in str(exc.value)
+
+    class OversizedResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            size = managed._MAX_RESPONSE_BYTES + 1 if n < 0 else n
+            return b"x" * size
+
+    monkeypatch.setattr(managed.request, "urlopen", lambda *a, **k: OversizedResponse())
+    with pytest.raises(managed.ManagedAssistantUnavailable):
+        managed._json_request("/api/config")
+
+
+@pytest.mark.parametrize("bad_balance", [True, False, float("inf"), float("-inf"), float("nan")])
+def test_status_rejects_bool_and_nonfinite_numeric_fields(monkeypatch, bad_balance):
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+
+    def fake(path, **kwargs):
+        if path == "/api/config":
+            return {"managed_assistant": {
+                "complete": "/api/assistant/complete",
+                "status": "/api/assistant/status",
+                "max_tokens": float("inf"),
+            }}
+        if path == "/api/billing":
+            return {"balance_cents": bad_balance, "entries": []}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(managed, "_json_request", fake)
+    with pytest.raises(managed.ManagedAssistantUnavailable):
+        managed.status()
+
+
+def test_status_ignores_bool_and_nonfinite_starter_grants(monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+
+    def fake(path, **kwargs):
+        if path == "/api/config":
+            return {"managed_assistant": {
+                "complete": "/api/assistant/complete",
+                "status": "/api/assistant/status",
+                "max_tokens": 2400,
+            }}
+        if path == "/api/assistant/status":
+            return {
+                "endpoint_ready": True,
+                "available": True,
+                "balance": 500,
+                "starter_allowance_cents": float("inf"),
+            }
+        raise AssertionError(path)
+
+    monkeypatch.setattr(managed, "_json_request", fake)
+    res = managed.status()
+    assert res["balance_cents"] == 500
+    assert "starter_allowance_cents" not in res
+
+
+def test_decrypt_envelope_rejects_boolean_version():
+    priv = managed.X25519PrivateKey.generate()
+    srv = managed.X25519PrivateKey.generate()
+    key = managed.HKDF(
+        algorithm=managed.hashes.SHA256(), length=32, salt=None, info=managed.ENVELOPE_INFO,
+    ).derive(srv.exchange(priv.public_key()))
+    nonce = os.urandom(12)
+    env = {
+        "v": True,
+        "alg": managed.ENVELOPE_ALGORITHM,
+        "ephemeral_public_key": managed._b64(
+            srv.public_key().public_bytes(managed.serialization.Encoding.Raw, managed.serialization.PublicFormat.Raw)
+        ),
+        "nonce": managed._b64(nonce),
+        "ciphertext": managed._b64(managed.AESGCM(key).encrypt(nonce, b'{"text":"ok"}', managed.ENVELOPE_AAD)),
+    }
+    with pytest.raises(ValueError):
+        managed._decrypt_envelope(priv, env)
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://",
+    "https:///path",
+    "https://checkout.example\r\nX-Injected: 1",
+    "https://checkout.example/path with space",
+    "javascript:alert(1)",
+])
+def test_checkout_rejects_hostless_or_control_char_urls(monkeypatch, bad_url):
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+    monkeypatch.setattr(managed, "_json_request", lambda *a, **k: {"url": bad_url})
+    with pytest.raises(managed.ManagedAssistantUnavailable):
+        managed.checkout()
