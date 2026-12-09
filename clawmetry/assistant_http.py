@@ -61,7 +61,6 @@ def invoke(operation, payload, *, stream=False):
         cursor = 0
         deadline = time.monotonic() + 180
         heartbeat = time.monotonic() + assistant_stream.HEARTBEAT_SECONDS
-        done_seen = False
         try:
             while time.monotonic() < deadline:
                 try:
@@ -99,13 +98,11 @@ def invoke(operation, payload, *, stream=False):
                         return
                     yield event, item['data'], status
                     if event in ('done', 'error'):
-                        done_seen = True
                         return
                 if data.get('terminal'):
                     with _lock:
                         _cancel_done[0] = True
-                    if not done_seen:
-                        yield 'error', {'error': 'The assistant did not complete its response. Please retry.'}, 502
+                    yield 'error', {'error': 'The assistant did not complete its response. Please retry.'}, 502
                     return
                 if time.monotonic() >= heartbeat:
                     yield _HEARTBEAT, None, 200
