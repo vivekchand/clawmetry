@@ -318,3 +318,120 @@ def test_fresh_identity_required_before_read_publication(stack, monkeypatch):
     executor.start(request_id=rid, operation='panels_list', payload={}, identity=lambda **kw: allowed[0])
     final = wait(executor, rid)
     assert final['http_status'] == 499 and all(e['event'] != 'done' for e in final['events'])
+
+
+# --- assistant_http snapshot hardening regression tests (#6930) ---
+
+def _make_rpc(start_response, read_response, cancel_calls=None):
+    def fake_rpc(method, **kwargs):
+        if method == 'start_assistant_job':
+            return start_response
+        if method == 'read_assistant_job':
+            return read_response
+        if method == 'cancel_assistant_job' and cancel_calls is not None:
+            cancel_calls[0] += 1
+        return None
+    return fake_rpc
+
+
+def test_http_layer_invalid_start_status_falls_back_to_503(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'error': 'oops', 'http_status': None}, {}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 503
+
+
+def test_http_layer_invalid_start_status_bool_falls_back_to_503(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'error': 'bad', 'http_status': True}, {}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 503
+
+
+def test_http_layer_events_not_a_list_returns_502(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': 'bad', 'terminal': False, 'http_status': 200}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 502
+
+
+def test_http_layer_event_item_not_dict_returns_502(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': ['not-a-dict'], 'terminal': False, 'http_status': 200}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 502
+
+
+def test_http_layer_event_bad_seq_none_returns_502(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [{'seq': None, 'event': 'done', 'data': {}}], 'terminal': False, 'http_status': 200}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 502
+
+
+def test_http_layer_event_bad_seq_bool_returns_502(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [{'seq': True, 'event': 'done', 'data': {}}], 'terminal': False, 'http_status': 200}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 502
+
+
+def test_http_layer_event_name_with_newline_returns_502(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [{'seq': 1, 'event': 'done\nevil', 'data': {}}], 'terminal': False, 'http_status': 200}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 502
+
+
+def test_http_layer_event_missing_data_key_returns_502(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [{'seq': 1, 'event': 'done'}], 'terminal': False, 'http_status': 200}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 502
+
+
+def test_http_layer_terminal_without_done_returns_502(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [], 'terminal': True, 'http_status': 200}))
+    assert client.post('/api/assistant/chat', json={'message': 'hi'}).status_code == 502
+
+
+def test_http_layer_terminal_without_done_suppresses_cancel_rpc(stack, monkeypatch):
+    _executor, client, _ = stack
+    cancel_calls = [0]
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [], 'terminal': True, 'http_status': 200},
+        cancel_calls))
+    client.post('/api/assistant/chat', json={'message': 'hi'})
+    assert cancel_calls[0] == 0
+
+
+def test_http_layer_terminal_sse_without_done_emits_error_frame(stack, monkeypatch):
+    _executor, client, _ = stack
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [], 'terminal': True, 'http_status': 200}))
+    r = client.post('/api/assistant/chat', json={'message': 'hi', 'stream': True})
+    assert 'event: error' in r.get_data(as_text=True)
+
+
+def test_http_layer_done_event_cancel_sent_exactly_once(stack, monkeypatch):
+    _executor, client, _ = stack
+    cancel_calls = [0]
+    monkeypatch.setattr(assistant_http, 'rpc', _make_rpc(
+        {'http_status': 202},
+        {'events': [{'seq': 1, 'event': 'done', 'data': {'answer': 'ok'}}],
+         'terminal': False, 'http_status': 200},
+        cancel_calls))
+    r = client.post('/api/assistant/chat', json={'message': 'hi'})
+    assert r.status_code == 200
+    assert cancel_calls[0] == 1
