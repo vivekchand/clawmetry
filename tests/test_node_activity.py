@@ -667,3 +667,109 @@ def test_unreadable_source_identity_is_not_a_new_namespace(store, state):
     assert not store.record_node_activity(partial_batch("processes", [2], 3000))["events"]
     # A cap rotation back to the old known identity must stay deduplicated.
     assert not store.record_node_activity(partial_batch("processes", [1, 2], 4000))["events"]
+
+
+def test_touch_node_activity_view_is_monotonic_and_guards_invalid_leases(monkeypatch):
+    from clawmetry import node_activity_service as service
+
+    monkeypatch.setattr(service, "_VIEW_UNTIL", 0.0)
+    monkeypatch.setattr(service, "_REMOTE_UNTIL", 0.0)
+    service.touch_node_activity_view()
+    local_deadline = service._VIEW_UNTIL
+    service.touch_node_activity_view(remote=True, lease_seconds=1)
+    assert service._VIEW_UNTIL >= local_deadline
+    remote_deadline = service._REMOTE_UNTIL
+    for bad in ("bad", float("nan"), float("inf"), True, -5):
+        service.touch_node_activity_view(remote=True, lease_seconds=bad)
+    assert service._VIEW_UNTIL >= local_deadline
+    assert service._REMOTE_UNTIL >= remote_deadline
+
+
+def test_start_and_stop_node_activity_handle_publisher_failure_and_slow_publisher(monkeypatch):
+    import time
+    from clawmetry import node_activity_service as service
+
+    class StubStore:
+        _read_only = False
+
+        def get_node_activity_state(self):
+            return {"preferences": {"enabled": False}, "fingerprint_key": b"k" * 32}
+
+        def record_node_activity(self, obs):
+            return {"available": False, "collected_at": 1000, "coverage": None, "processes": None}
+
+        def record_node_activity_live(self, frame):
+            self.last_frame = frame
+
+        def query_node_activity(self):
+            return {"available": False}
+
+    service.stop_node_activity()
+    service._LAST_TICKS.clear()
+    orig_init = service._NodeActivityWorker.__init__
+
+    def failing_publisher_init(self, store, node_id, publish):
+        orig_init(self, store, node_id, publish)
+
+        def fail_start():
+            raise RuntimeError("publisher thread spawn failed")
+
+        self.publisher.start = fail_start
+
+    monkeypatch.setattr(service._NodeActivityWorker, "__init__", failing_publisher_init)
+    with pytest.raises(RuntimeError, match="publisher thread spawn failed"):
+        service.start_node_activity(StubStore(), publish=lambda frame: None)
+    assert service._WORKER is None
+    service.stop_node_activity()  # Must not fail on unstarted publisher thread.
+    monkeypatch.setattr(service._NodeActivityWorker, "__init__", orig_init)
+
+    started = threading.Event()
+    release = threading.Event()
+    stub = StubStore()
+
+    def slow_publish(frame):
+        started.set()
+        release.wait(3)
+
+    monkeypatch.setattr(service, "_VIEW_UNTIL", 0.0)
+    monkeypatch.setattr(service, "_REMOTE_UNTIL", 0.0)
+    service.touch_node_activity_view(remote=True, lease_seconds=30)
+    try:
+        assert service.start_node_activity(stub, publish=slow_publish) is True
+        assert started.wait(2)
+        assert stub.last_frame["coverage"] == {"resources": {}, "processes": {}}
+        assert stub.last_frame["processes"] == []
+        service.stop_node_activity(timeout=0.5)
+        # Publisher is still blocked: worker slot must stay occupied until it exits.
+        assert service._WORKER is not None
+        assert service.start_node_activity(stub, publish=slow_publish) is False
+    finally:
+        release.set()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and service._WORKER is not None:
+            service.stop_node_activity(timeout=0.5)
+            time.sleep(0.02)
+        assert service._WORKER is None
+
+
+def test_worker_does_not_advance_last_full_when_tick_returns_none(monkeypatch):
+    from clawmetry import node_activity_service as service
+
+    class MinimalStore:
+        _read_only = False
+
+        def record_node_activity_live(self, frame):
+            pass
+
+    worker = service._NodeActivityWorker(MinimalStore(), "n1", None)
+    calls = []
+
+    def fake_tick(store, **kwargs):
+        calls.append(kwargs)
+        worker.stop.set()
+        return None
+
+    monkeypatch.setattr(service, "tick_node_activity", fake_tick)
+    worker.run()
+    assert len(calls) == 1
+    assert worker.last_full == float("-inf")
