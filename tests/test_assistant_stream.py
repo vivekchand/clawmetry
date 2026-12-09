@@ -814,6 +814,71 @@ def test_windows_native_cancel_after_launcher_exit_kills_stdout_descendant(tmp_p
             kernel.CloseHandle(child_handle)
 
 
+def test_start_failure_cancels_timer(monkeypatch):
+    fired = threading.Event()
+    released = threading.Event()
+    original_start = threading.Thread.start
+
+    def fail_start(self):
+        if self.name == "assistant-stream":
+            raise RuntimeError("forced worker failure")
+        return original_start(self)
+
+    timer_cancelled = []
+    original_timer_cancel = threading.Timer.cancel
+
+    def track_cancel(self):
+        timer_cancelled.append(True)
+        original_timer_cancel(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    monkeypatch.setattr(threading.Timer, "cancel", track_cancel)
+    job = stream.StreamJob(released.set)
+    with pytest.raises(RuntimeError, match="forced worker failure"):
+        job.start(lambda j: None)
+    assert timer_cancelled, "timer was not cancelled after worker.start() failure"
+    job.close()
+    assert released.wait(1), "slot not released after start failure + close"
+
+
+def test_double_start_raises():
+    released = threading.Event()
+    work_started = threading.Event()
+    work_blocked = threading.Event()
+    job = stream.StreamJob(released.set)
+
+    def work(j):
+        work_started.set()
+        work_blocked.wait(1)
+
+    job.start(work)
+    work_started.wait(1)
+    try:
+        with pytest.raises(RuntimeError, match="already started"):
+            job.start(work)
+    finally:
+        work_blocked.set()
+        job.close()
+        released.wait(1)
+
+
+def test_response_constructor_failure_releases_slot(monkeypatch):
+    released = threading.Event()
+
+    def fail_response(gen, **kwargs):
+        raise RuntimeError("forced Response failure")
+
+    monkeypatch.setattr(stream, "Response", fail_response)
+    with pytest.raises(RuntimeError, match="forced Response failure"):
+        stream.response(
+            lambda j: "result",
+            lambda x: x,
+            released.set,
+            lambda e: ("error", False),
+        )
+    assert released.wait(1), "slot not released after Response() constructor failure"
+
+
 @pytest.mark.parametrize("send_headers", [False, True])
 def test_http_cancel_interrupts_real_blocked_socket(send_headers):
     reached, finish, exited = threading.Event(), threading.Event(), threading.Event()

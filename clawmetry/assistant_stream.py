@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 import http.client
 import json
+import math
 import queue
 import re
 import socket
@@ -144,9 +145,10 @@ class StreamJob:
     def close(self):
         with self._lock:
             self._closed = True
+            timer = self._timer
         self.abort()
-        if self._timer:
-            self._timer.cancel()
+        if timer:
+            timer.cancel()
         self._maybe_release()
 
     def start(self, work):
@@ -167,6 +169,8 @@ class StreamJob:
                 self._maybe_release()
 
         with self._lock:
+            if self._started:
+                raise RuntimeError("stream job already started")
             self.check()
             self._started = True
         self._timer = threading.Timer(
@@ -179,7 +183,12 @@ class StreamJob:
             self._timer.start()
             self.worker.start()
         except Exception:
+            with self._lock:
+                timer = self._timer
+            if timer:
+                timer.cancel()
             self.finished.set()
+            self._maybe_release()
             raise
 
 
@@ -226,10 +235,14 @@ def response(work, persist, release, error_message):
         finally:
             job.close()
 
-    result = Response(generate(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache, no-store, no-transform",
-        "X-Accel-Buffering": "no",
-    })
+    try:
+        result = Response(generate(), mimetype="text/event-stream", headers={
+            "Cache-Control": "no-cache, no-store, no-transform",
+            "X-Accel-Buffering": "no",
+        })
+    except Exception:
+        job.close()
+        raise
     # Also releases a response closed before its generator is ever entered.
     result.call_on_close(job.close)
     return result
@@ -243,6 +256,11 @@ def http_response(url, *, payload, headers, control, timeout=65, method="POST"):
     lock. Socket shutdown wakes the producer, which then closes its own buffers.
     Connect itself is bounded separately and the request-wide timer remains live.
     """
+    if (isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0):
+        raise ValueError(f"invalid timeout: {timeout!r}")
     control.check()
     target = urlsplit(url)
     if target.scheme not in ("http", "https") or not target.hostname:

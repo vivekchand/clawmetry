@@ -31,7 +31,7 @@ def test_complete_uses_server_key_and_contract(monkeypatch):
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, limit=None):
             server_key = managed.X25519PrivateKey.generate()
             public = managed.X25519PublicKey.from_public_bytes(managed._decode_b64(seen["body"]["response_public_key"]))
             key = managed.HKDF(algorithm=managed.hashes.SHA256(), length=32, salt=None, info=managed.ENVELOPE_INFO).derive(server_key.exchange(public))
@@ -146,6 +146,80 @@ def test_plaintext_managed_response_is_rejected(monkeypatch):
     monkeypatch.setattr(managed, "_json_request", lambda *a, **kw: {"text": "private answer"})
     with pytest.raises(managed.ManagedAssistantUnavailable):
         managed.complete("system", "question")
+
+
+def test_json_request_catches_incomplete_read(monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+    monkeypatch.setenv("CLAWMETRY_BUILDER_BASE_URL", "http://builder.test")
+
+    def fail(*args, **kwargs):
+        raise http.client.IncompleteRead(b"partial")
+
+    import http.client
+    monkeypatch.setattr(managed.request, "urlopen", fail)
+    with pytest.raises(managed.ManagedAssistantUnavailable):
+        managed._json_request("/api/test")
+
+
+def test_json_request_read_cap_control_none(monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+    monkeypatch.setenv("CLAWMETRY_BUILDER_BASE_URL", "http://builder.test")
+
+    class BigResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, limit):
+            return b"x" * (limit + 1)
+
+    monkeypatch.setattr(managed.request, "urlopen", lambda req, timeout: BigResponse())
+    with pytest.raises(managed.ManagedAssistantUnavailable):
+        managed._json_request("/api/test")
+
+
+@pytest.mark.parametrize("bad_balance", [True, float("inf"), float("nan")])
+def test_status_rejects_bool_and_nonfinite_as_balance(monkeypatch, bad_balance):
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+
+    def fake(path, **kwargs):
+        if path == "/api/config":
+            return {"managed_assistant": {
+                "complete": "/api/assistant/complete",
+                "status": "/api/assistant/status",
+                "max_tokens": 2400,
+            }}
+        return {"endpoint_ready": True, "available": True, "balance": bad_balance}
+
+    monkeypatch.setattr(managed, "_json_request", fake)
+    with pytest.raises(managed.ManagedAssistantUnavailable):
+        managed.status()
+
+
+def test_decrypt_envelope_rejects_bool_version():
+    if not managed._CRYPTO_AVAILABLE:
+        pytest.skip("cryptography not installed")
+    private_key = managed.X25519PrivateKey.generate()
+    with pytest.raises(ValueError):
+        managed._decrypt_envelope(private_key, {
+            "v": True, "alg": managed.ENVELOPE_ALGORITHM,
+            "ephemeral_public_key": "dGVzdA", "nonce": "dGVzdA", "ciphertext": "dGVzdA",
+        })
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://",
+    "https:///path",
+    "https://host/path\rX-Injected: evil",
+    "https://host/path\nX-Injected: evil",
+])
+def test_checkout_rejects_hostless_and_control_char_urls(monkeypatch, bad_url):
+    monkeypatch.setenv("CLAWMETRY_BUILDER_API_KEY", "cmak_test_only")
+    monkeypatch.setattr(managed, "_json_request", lambda *a, **kw: {"url": bad_url})
+    with pytest.raises(managed.ManagedAssistantUnavailable):
+        managed.checkout()
 
 
 def test_missing_crypto_does_not_prevent_dashboard_import():

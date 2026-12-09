@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import base64
 import uuid
@@ -83,10 +85,29 @@ def _decode_b64(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
+def _coerce_int(value) -> int:
+    """Convert value to int, rejecting booleans and non-finite floats."""
+    if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
+        raise ValueError(f"not a valid integer: {type(value).__name__}")
+    return int(value)
+
+
+_READ_LIMIT = 2 * 1024 * 1024
+
+
+def _read_bounded(response) -> bytes:
+    """Read at most _READ_LIMIT bytes; raise ManagedAssistantUnavailable if exceeded."""
+    raw = response.read(_READ_LIMIT + 1)
+    if len(raw) > _READ_LIMIT:
+        raise ManagedAssistantUnavailable("managed assistant returned invalid data")
+    return raw
+
+
 def _decrypt_envelope(private_key: X25519PrivateKey, envelope: dict) -> str:
     if not isinstance(envelope, dict):
         raise ValueError("invalid envelope")
-    if envelope.get("v") != ENVELOPE_VERSION or envelope.get("alg") != ENVELOPE_ALGORITHM:
+    v = envelope.get("v")
+    if type(v) is not int or v != ENVELOPE_VERSION or envelope.get("alg") != ENVELOPE_ALGORITHM:
         raise ValueError("unsupported envelope")
     server_key = X25519PublicKey.from_public_bytes(_decode_b64(envelope["ephemeral_public_key"]))
     nonce = _decode_b64(envelope["nonce"])
@@ -137,14 +158,12 @@ def _json_request(path: str, *, method: str = "GET", payload: dict | None = None
     try:
         if control is None:
             with request.urlopen(req, timeout=60) as response:  # nosec B310 - url_guard.is_http_url
-                raw = response.read()
+                raw = _read_bounded(response)
         else:
             from clawmetry.assistant_stream import http_response
             with http_response(req.full_url, payload=body, headers=headers,
                                method=method, control=control, timeout=60) as response:
-                raw = response.read(2 * 1024 * 1024 + 1)
-                if len(raw) > 2 * 1024 * 1024:
-                    raise ManagedAssistantUnavailable("managed assistant returned invalid data")
+                raw = _read_bounded(response)
     except error.HTTPError as exc:
         status = int(getattr(exc, "code", 0) or 0)
         exc.close()
@@ -153,7 +172,7 @@ def _json_request(path: str, *, method: str = "GET", payload: dict | None = None
         if status == 402:
             raise ManagedAssistantCreditsError("managed assistant credits unavailable") from None
         raise ManagedAssistantUnavailable("managed assistant unavailable") from None
-    except (error.URLError, TimeoutError, OSError):
+    except (http.client.HTTPException, error.URLError, TimeoutError, OSError):
         raise ManagedAssistantUnavailable("managed assistant unavailable") from None
 
     try:
@@ -187,7 +206,7 @@ def status(*, control=None) -> dict:
             isinstance(capability, dict)
             and capability.get("complete") == "/api/assistant/complete"
             and capability.get("status") == "/api/assistant/status"
-            and int(capability.get("max_tokens", 0)) >= MAX_MAX_TOKENS
+            and _coerce_int(capability.get("max_tokens", 0)) >= MAX_MAX_TOKENS
         )
     except (ManagedAssistantError, TypeError, ValueError):
         capability_advertised = False
@@ -216,12 +235,12 @@ def status(*, control=None) -> dict:
             "balance_cents": None,
         }
     try:
-        balance = int(value["balance_cents"])
+        balance = _coerce_int(value["balance_cents"])
     except (KeyError, TypeError, ValueError):
         raise ManagedAssistantUnavailable("managed assistant returned invalid status") from None
     starter = 0
     try:
-        starter = max(0, int(health.get("starter_allowance_cents", 0)))
+        starter = max(0, _coerce_int(health.get("starter_allowance_cents", 0)))
     except (TypeError, ValueError):
         starter = 0
     if not starter:
@@ -230,7 +249,7 @@ def status(*, control=None) -> dict:
             for entry in entries:
                 if isinstance(entry, dict) and entry.get("kind") == "signup_grant":
                     try:
-                        starter += max(0, int(entry.get("cents", 0)))
+                        starter += max(0, _coerce_int(entry.get("cents", 0)))
                     except (TypeError, ValueError):
                         continue
     result = {
@@ -283,6 +302,8 @@ def checkout(amount_cents: int = 500, *, control=None) -> str:
         **({"control": control} if control is not None else {}),
     )
     url = value.get("url")
-    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+    if (not isinstance(url, str)
+            or not _url_guard.is_http_url(url)
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url)):
         raise ManagedAssistantUnavailable("managed assistant checkout unavailable")
     return url
