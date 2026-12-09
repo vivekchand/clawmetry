@@ -39,6 +39,9 @@ bp_delegated = Blueprint("delegated", __name__)
 def _local_key_store_available() -> bool:
     """False in the hosted dashboard, which has no local filesystem to write."""
     try:
+        from helpers.node_store import running_in_cloud
+        if running_in_cloud():
+            return False
         import clawmetry.cursor_connector  # noqa: F401
         return True
     except Exception:
@@ -77,13 +80,19 @@ def api_cursor_connect():
         return jsonify({"error": "not_supported_here"}), 400
     from clawmetry import cursor_connector as cc
 
-    payload = request.get_json(silent=True) or {}
-    if not str(payload.get("apiKey") or "").strip():
+    payload = request.get_json(silent=True)
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("apiKey"), str)
+        or not payload["apiKey"].strip()
+    ):
         return jsonify({"error": "missing_api_key"}), 400
     try:
         # save_key_from_body never returns the raw secret; the handler never
         # binds it under a local name (same structural guarantee as the CLI).
         masked = cc.save_key_from_body(payload)
+    except ValueError:
+        return jsonify({"error": "invalid_api_key"}), 400
     except Exception:
         # No exception text: this path handles a credential and an exception
         # string is an uncontrolled channel.
@@ -98,7 +107,11 @@ def api_cursor_disconnect():
         return jsonify({"error": "not_supported_here"}), 400
     from clawmetry import cursor_connector as cc
 
-    return jsonify({"connected": False, "removed": bool(cc.forget_key())})
+    try:
+        return jsonify({"connected": False, "removed": bool(cc.forget_key())})
+    except Exception:
+        logger.warning("cursor disconnect failed", exc_info=False)
+        return jsonify({"error": "disconnect_failed"}), 500
 
 
 @bp_delegated.route("/api/cursor/sync", methods=["POST"])

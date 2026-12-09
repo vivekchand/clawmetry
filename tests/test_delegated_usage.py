@@ -498,3 +498,83 @@ def test_banner_is_scoped_to_the_two_runtimes_and_hides_the_key():
     assert 'id="cm-cursor-key" type="password"' in html
     # The key is POSTed in a body; a query string would leak it to logs.
     assert "apiKey=" not in html
+
+
+@pytest.mark.parametrize("raw", ["null", "[]", '"str"', '{"apiKey": true}', '{"apiKey": 123}'])
+def test_load_key_ignores_malformed_or_non_string_json(monkeypatch, tmp_path, raw):
+    import clawmetry.cursor_connector as cc
+
+    path = tmp_path / "cursor.json"
+    path.write_text(raw, encoding="utf-8")
+    monkeypatch.setenv("CLAWMETRY_CURSOR_KEY_PATH", str(path))
+    monkeypatch.delenv("CLAWMETRY_CURSOR_API_KEY", raising=False)
+    assert cc.load_key() == ""
+    assert cc.is_connected() is False
+    assert cc.masked_key() == ""
+
+
+def test_save_key_tightens_existing_permissions_and_rejects_control_chars(monkeypatch, tmp_path):
+    import clawmetry.cursor_connector as cc
+
+    path = tmp_path / "cursor.json"
+    path.write_text("{}", encoding="utf-8")
+    os.chmod(path, 0o644)
+    monkeypatch.setenv("CLAWMETRY_CURSOR_KEY_PATH", str(path))
+
+    with pytest.raises(ValueError, match="control"):
+        cc.save_key("key_abcd\r\nX-Injected: 1")
+    with pytest.raises(ValueError, match="string"):
+        cc.save_key(True)  # type: ignore[arg-type]
+
+    masked = cc.save_key("key_valid_secret_1234")
+    assert masked == "…1234"
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+@pytest.mark.parametrize("bad", [True, False, -1, float("nan"), float("inf"), float("-inf"), "5"])
+def test_cursor_int_coercion_rejects_bool_negative_and_nonfinite(bad):
+    import clawmetry.cursor_connector as cc
+
+    assert cc._int({"inputTokens": bad}, "inputTokens") == 0
+
+
+def test_delegated_routes_enforce_cloud_mode_payload_types_and_disconnect_errors(monkeypatch, tmp_path):
+    from flask import Flask
+    from clawmetry import cursor_connector as cc
+    from routes import delegated
+
+    monkeypatch.setenv("CLAWMETRY_CURSOR_KEY_PATH", str(tmp_path / "cursor.json"))
+    monkeypatch.delenv("CLAWMETRY_CURSOR_API_KEY", raising=False)
+    app = Flask(__name__)
+    app.register_blueprint(delegated.bp_delegated)
+    route_client = app.test_client()
+
+    # Cloud mode must report supported=False and refuse mutations.
+    monkeypatch.setenv("CLAWMETRY_CLOUD", "1")
+    status = route_client.get("/api/cursor/status")
+    assert status.status_code == 200
+    assert status.get_json() == {"supported": False, "connected": False}
+    assert route_client.post("/api/cursor/connect", json={"apiKey": "key_1234"}).status_code == 400
+    assert route_client.post("/api/cursor/disconnect").status_code == 400
+    assert route_client.post("/api/cursor/sync").status_code == 400
+    monkeypatch.delenv("CLAWMETRY_CLOUD", raising=False)
+
+    # Non-dict JSON and non-string apiKey must return 400, not 500 or stored "True".
+    assert route_client.post("/api/cursor/connect", json=["not-a-dict"]).status_code == 400
+    assert route_client.post("/api/cursor/connect", json={"apiKey": True}).status_code == 400
+    assert route_client.post("/api/cursor/connect", json={"apiKey": 12345}).status_code == 400
+    ctrl = route_client.post("/api/cursor/connect", json={"apiKey": "key_bad\nline"})
+    assert ctrl.status_code == 400
+    assert ctrl.get_json()["error"] == "invalid_api_key"
+    assert cc.is_connected() is False
+
+    # Disconnect errors must return structured 500 JSON without leaking tracebacks.
+    def boom():
+        raise RuntimeError("sensitive internal path")
+
+    monkeypatch.setattr(cc, "forget_key", boom)
+    disc = route_client.post("/api/cursor/disconnect")
+    assert disc.status_code == 500
+    assert disc.get_json() == {"error": "disconnect_failed"}
+    assert "sensitive" not in disc.get_data(as_text=True)
