@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 import urllib.parse
@@ -81,22 +82,33 @@ def load_key() -> str:
         return env
     try:
         with open(key_path(), encoding="utf-8") as fh:
-            return str(json.load(fh).get("apiKey") or "").strip()
+            data = json.load(fh)
     except (OSError, ValueError):
         return ""
+    if not isinstance(data, dict):
+        return ""
+    raw = data.get("apiKey")
+    return raw.strip() if isinstance(raw, str) else ""
 
 
 def save_key(api_key: str) -> str:
     """Persist the key 0600. Returns the masked form for display."""
-    api_key = (api_key or "").strip()
+    if not isinstance(api_key, str):
+        raise ValueError("api key must be a string")
+    api_key = api_key.strip()
     if not api_key:
         raise ValueError("empty api key")
+    if any(ord(c) < 32 or ord(c) == 127 for c in api_key):
+        raise ValueError("api key contains control characters")
     path = key_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Written 0600 BEFORE the secret lands in it, so there is no window in
-    # which the file exists world-readable with a key inside.
+    # which the file exists world-readable with a key inside. Also tighten an
+    # existing looser-mode file on overwrite.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         fh = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
         os.close(fd)
@@ -136,7 +148,9 @@ def save_key_from_body(payload: "dict[str, object]") -> str:
 
     Raises ValueError when the payload carries no non-empty ``apiKey``.
     """
-    return save_key(str(payload.get("apiKey") or "").strip())
+    if not isinstance(payload, dict) or not isinstance(payload.get("apiKey"), str):
+        raise ValueError("empty api key")
+    return save_key(payload["apiKey"])
 
 
 def masked_key() -> str:
@@ -217,7 +231,12 @@ def _get(path: str, api_key: str) -> dict[str, Any] | None:
 def _int(d: dict, *keys: str) -> int:
     for k in keys:
         v = d.get(k)
-        if isinstance(v, (int, float)):
+        if (
+            isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(v)
+            and v >= 0
+        ):
             return int(v)
     return 0
 
