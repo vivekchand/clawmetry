@@ -318,3 +318,126 @@ def test_fresh_identity_required_before_read_publication(stack, monkeypatch):
     executor.start(request_id=rid, operation='panels_list', payload={}, identity=lambda **kw: allowed[0])
     final = wait(executor, rid)
     assert final['http_status'] == 499 and all(e['event'] != 'done' for e in final['events'])
+
+
+@pytest.mark.parametrize('bad_status', [None, '503', True, 0, 999])
+def test_http_adapter_sanitizes_invalid_start_http_status(monkeypatch, bad_status):
+    app = Flask(__name__)
+    app.register_blueprint(bp_assistant)
+    monkeypatch.setattr(
+        assistant_http,
+        'rpc',
+        lambda method, **kw: {'error': 'Daemon rejected request.', 'http_status': bad_status},
+    )
+    response = app.test_client().get('/api/assistant/status')
+    assert response.status_code == 503
+    assert response.get_json() == {'error': 'Daemon rejected request.'}
+
+
+@pytest.mark.parametrize(
+    ('snapshot', 'stream', 'expected_status'),
+    [
+        ({'events': None, 'terminal': True}, False, 502),
+        ({'events': 'not-a-list', 'terminal': True}, False, 502),
+        ({'events': [None], 'terminal': True}, False, 502),
+        ({'events': [{'seq': None, 'event': 'done', 'data': {}}], 'terminal': True}, False, 502),
+        ({'events': [{'seq': True, 'event': 'done', 'data': {'ok': 1}}], 'terminal': True, 'http_status': 200}, False, 502),
+        ({'events': [{'seq': 0, 'event': 'done', 'data': {}}], 'terminal': True}, False, 502),
+        ({'events': [{'seq': 1, 'data': {}}], 'terminal': True}, False, 502),
+        ({'events': [{'seq': 1, 'event': 'done'}], 'terminal': True}, False, 502),
+        ({'events': [{'seq': 1, 'event': 'delta\ndata: injected', 'data': {}}], 'terminal': True}, True, 200),
+    ],
+)
+def test_http_adapter_handles_malformed_journal_snapshots(monkeypatch, snapshot, stream, expected_status):
+    app = Flask(__name__)
+    app.register_blueprint(bp_assistant)
+
+    def fake_rpc(method, **kw):
+        if method == 'start_assistant_job':
+            return {'request_id': kw['request_id'], 'http_status': 202}
+        if method == 'read_assistant_job':
+            return snapshot
+        return {'cancelled': True}
+
+    monkeypatch.setattr(assistant_http, 'rpc', fake_rpc)
+    response = app.test_client().post('/api/assistant/chat', json={'message': 'Count', 'stream': stream})
+    assert response.status_code == expected_status
+    if stream:
+        text = response.get_data(as_text=True)
+        assert 'data: injected' not in text
+        assert 'event: error\n' in text
+        assert assistant_http.INTERRUPTED in text
+    else:
+        assert response.get_json() == {'error': assistant_http.INTERRUPTED}
+
+
+def test_http_adapter_defaults_missing_error_status_and_reports_incomplete_stream(monkeypatch):
+    app = Flask(__name__)
+    app.register_blueprint(bp_assistant)
+
+    def rpc_error_without_status(method, **kw):
+        if method == 'start_assistant_job':
+            return {'request_id': kw['request_id'], 'http_status': 202}
+        if method == 'read_assistant_job':
+            return {'events': [{'seq': 1, 'event': 'error', 'data': {'error': 'Failed'}}], 'terminal': True, 'http_status': None}
+        return {'cancelled': True}
+
+    monkeypatch.setattr(assistant_http, 'rpc', rpc_error_without_status)
+    err_resp = app.test_client().get('/api/assistant/status')
+    assert err_resp.status_code == 502
+    assert err_resp.get_json() == {'error': 'Failed'}
+
+    def rpc_incomplete_terminal(method, **kw):
+        if method == 'start_assistant_job':
+            return {'request_id': kw['request_id'], 'http_status': 202}
+        if method == 'read_assistant_job':
+            return {'events': [{'seq': 1, 'event': 'status', 'data': {'message': 'Working'}}], 'terminal': True}
+        return {'cancelled': True}
+
+    monkeypatch.setattr(assistant_http, 'rpc', rpc_incomplete_terminal)
+    sse_resp = app.test_client().post('/api/assistant/chat', json={'message': 'Count', 'stream': True})
+    body = sse_resp.get_data(as_text=True)
+    assert 'event: status\n' in body
+    assert 'event: error\n' in body
+    assert assistant_http.INCOMPLETE in body
+
+
+def test_http_adapter_skips_cancel_on_terminal_and_deduplicates_on_disconnect(monkeypatch):
+    app = Flask(__name__)
+    app.register_blueprint(bp_assistant)
+
+    def run_case(mode):
+        cancels = []
+
+        def fake_rpc(method, **kw):
+            if method == 'start_assistant_job':
+                return {'request_id': kw['request_id'], 'http_status': 202}
+            if method == 'read_assistant_job':
+                if mode == 'disconnect':
+                    return {'events': [{'seq': 1, 'event': 'status', 'data': {'message': 'Working'}}], 'terminal': False}
+                return {'events': [{'seq': 1, 'event': 'done', 'data': {'ok': True}}], 'terminal': True, 'http_status': 200}
+            if method == 'cancel_assistant_job':
+                cancels.append(kw['request_id'])
+                return {'cancelled': True}
+            raise AssertionError(method)
+
+        monkeypatch.setattr(assistant_http, 'rpc', fake_rpc)
+        client = app.test_client()
+        if mode == 'json_ok':
+            resp = client.get('/api/assistant/status')
+            assert resp.status_code == 200
+            resp.close()
+        elif mode == 'stream_ok':
+            resp = client.post('/api/assistant/chat', json={'message': 'Count', 'stream': True})
+            assert 'event: done\n' in resp.get_data(as_text=True)
+            resp.close()
+        else:
+            resp = client.post('/api/assistant/chat', json={'message': 'Count', 'stream': True})
+            it = iter(resp.response)
+            assert b'event: status\n' in next(it)
+            resp.close()
+        return cancels
+
+    assert run_case('json_ok') == []
+    assert run_case('stream_ok') == []
+    assert len(run_case('disconnect')) == 1
