@@ -156,6 +156,122 @@ def test_persisted_activity_preserves_the_recorded_tool_name():
     assert rows[2]['toolCalls'] == [{'id': 'read-a', 'name': 'Read'}, {'id': 'read-b', 'name': 'Read'}]
 
 
+def _brain_stream_setup(monkeypatch, dispatch_fn, *, sse_max=60):
+    """Return (app, releases_list) with dashboard stubbed and dispatch patched."""
+    import sys
+    from types import SimpleNamespace
+    from routes import activity
+    releases = []
+    monkeypatch.setitem(sys.modules, 'dashboard', SimpleNamespace(
+        _acquire_stream_slot=lambda key: True,
+        _release_stream_slot=lambda key: releases.append(key),
+        SSE_MAX_SECONDS=sse_max))
+    monkeypatch.setattr(activity, '_dispatch', dispatch_fn)
+    app = Flask(__name__)
+    app.add_url_rule('/stream', view_func=activity.brain_stream)
+    return app, releases
+
+
+def _collect_sse(response):
+    """Drain a Flask Response object (SSE) until StopIteration."""
+    chunks = []
+    for chunk in response.response:
+        chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
+    return b''.join(chunks).decode()
+
+
+def test_slot_released_exactly_once_on_close_after_iteration(monkeypatch):
+    app, releases = _brain_stream_setup(monkeypatch,
+        lambda shape, args: {'brain_events': [{'id': 'e'}], 'cursor': 'c', 'has_more': False},
+        sse_max=60)
+    with app.test_request_context('/stream'):
+        resp = app.view_functions['brain_stream']()
+        it = iter(resp.response)
+        next(it)  # connected
+        next(it)  # data
+        next(it)  # checkpoint
+        resp.close()  # triggers call_on_close; finally also runs on GeneratorExit
+    assert releases.count('brain') == 1
+
+
+def test_non_dict_page_emits_unavailable_and_stops(monkeypatch):
+    from routes import activity
+    app, releases = _brain_stream_setup(monkeypatch,
+        lambda shape, args: ['not', 'a', 'dict'])
+    with app.test_request_context('/stream'):
+        resp = app.view_functions['brain_stream']()
+        text = _collect_sse(resp)
+    assert 'event: unavailable' in text
+    assert 'event: connected' not in text
+    assert releases.count('brain') == 1
+
+
+def test_non_list_brain_events_treated_as_empty(monkeypatch):
+    app, releases = _brain_stream_setup(monkeypatch,
+        lambda shape, args: {'brain_events': 'not-a-list', 'cursor': 'c', 'has_more': False},
+        sse_max=0.01)  # tiny budget so the loop exits after one iteration
+    with app.test_request_context('/stream'):
+        resp = app.view_functions['brain_stream']()
+        text = _collect_sse(resp)
+    assert 'event: connected' in text
+    # Only connected payload and checkpoint payload — no chars from iterating the string.
+    data_lines = [l for l in text.splitlines() if l.startswith('data: ')]
+    assert len(data_lines) == 2
+
+
+def test_cursor_newlines_stripped_from_sse_id_frame(monkeypatch):
+    app, _ = _brain_stream_setup(monkeypatch,
+        lambda shape, args: {'brain_events': [], 'cursor': 'cur\r\nsor', 'has_more': False},
+        sse_max=0.01)
+    with app.test_request_context('/stream'):
+        resp = app.view_functions['brain_stream']()
+        text = _collect_sse(resp)
+    assert 'id: cursor' in text
+    id_value = text.split('id: ')[1].split('\n')[0]
+    assert '\r' not in id_value and '\n' not in id_value
+
+
+def test_resync_once_then_unavailable_on_second_resync(monkeypatch):
+    from routes import activity
+    call_count = [0]
+    def dispatch(shape, args):
+        call_count[0] += 1
+        return {'resync_required': True}
+    app, releases = _brain_stream_setup(monkeypatch, dispatch)
+    with app.test_request_context('/stream?cursor=stale'):
+        resp = app.view_functions['brain_stream']()
+        text = _collect_sse(resp)
+    assert 'event: resync' in text
+    assert 'event: unavailable' in text
+    assert releases.count('brain') == 1
+    assert call_count[0] == 2  # one for original cursor, one for cursor=None
+
+
+def test_activity_endpoint_returns_503_on_non_dict_dispatch(monkeypatch):
+    from routes import activity
+    monkeypatch.setattr(activity, '_dispatch', lambda shape, args: [1, 2, 3])
+    app = Flask(__name__)
+    app.register_blueprint(activity.bp_activity)
+    resp = app.test_client().get('/api/activity')
+    assert resp.status_code == 503
+    assert resp.json['available'] is False
+
+
+def test_sleep_bounded_by_remaining_sse_budget(monkeypatch):
+    slept = []
+    def fake_sleep(s):
+        slept.append(s)
+    monkeypatch.setattr('time.sleep', fake_sleep)
+    app, _ = _brain_stream_setup(monkeypatch,
+        lambda shape, args: {'brain_events': [], 'cursor': 'c', 'has_more': False},
+        sse_max=0.01)
+    with app.test_request_context('/stream'):
+        resp = app.view_functions['brain_stream']()
+        _collect_sse(resp)
+    for s in slept:
+        assert 0.0 <= s <= 2.0
+
+
 @pytest.mark.parametrize('session,agent_type,expected', [
     ('codex:session', 'main', 'codex'), ('bare-session', 'codex', 'codex'),
     ('bare-session', 'main', 'openclaw'), ('bare-session', 'subagent', 'openclaw'),
