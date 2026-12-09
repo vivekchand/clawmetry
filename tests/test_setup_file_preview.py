@@ -127,3 +127,106 @@ def test_catalogued_shared_skill_symlink_stays_readable(root):
     data = memory.read_runtime_file("test", str(root), "demo/SKILL.md")
     assert data["ok"] is True
     assert data["content"] == "Shared skill"
+
+
+def test_nul_bytes_and_absolute_paths_return_403_instead_of_500(root, monkeypatch):
+    from flask import Flask
+    (root / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    assert memory.read_runtime_file("test", str(root), "icon.png\x00")["status"] == 403
+    assert memory.read_runtime_file("test", str(root) + "\x00", "icon.png")["status"] == 403
+    assert memory.read_runtime_file("test", None, "icon.png")["status"] == 403
+    assert memory.read_runtime_file("test", str(root), str((root / "icon.png").resolve()))["status"] == 403
+
+    monkeypatch.setitem(sys.modules, "clawmetry.runtime_memory", memory)
+    route_spec = importlib.util.spec_from_file_location(
+        "setup_preview_routes_nul", MODULE.parents[1] / "routes/runtime_memory.py")
+    routes = importlib.util.module_from_spec(route_spec)
+    route_spec.loader.exec_module(routes)
+    monkeypatch.setattr(routes, "_runtime_is_locked", lambda runtime: False)
+    app = Flask(__name__)
+    app.register_blueprint(routes.bp_runtime_memory)
+    resp = app.test_client().get(
+        "/api/runtimes/test/file",
+        query_string={"root": str(root), "path": "icon.png\x00"},
+    )
+    assert resp.status_code == 403
+
+
+def test_negative_max_bytes_does_not_read_unbounded_file(root, monkeypatch):
+    target = root / "big.png"
+    target.write_bytes(b"\x89PNG" + b"x" * 200)
+    read_sizes = []
+    real_open = open
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if str(file) == str(target) and "b" in mode:
+            orig_read = fh.read
+
+            class _Reader:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return fh.__exit__(*exc)
+
+                def fileno(self):
+                    return fh.fileno()
+
+                def read(self, n=-1):
+                    read_sizes.append(n)
+                    return orig_read(n)
+
+            return _Reader()
+        return fh
+
+    monkeypatch.setattr("builtins.open", tracking_open)
+    data = memory.read_runtime_file("test", str(root), "big.png", max_bytes=-2)
+    assert read_sizes and all(n >= 0 for n in read_sizes)
+    assert data["ok"] is True
+    assert data["truncated"] is True
+    assert data["data_url"] is None
+    assert data["content"] == ""
+
+
+def test_truncated_image_stays_truncated_when_stat_fails(root, monkeypatch):
+    target = root / "large.png"
+    target.write_bytes(b"\x89PNG" + b"x" * 100)
+    target_ino = target.stat().st_ino
+    real_stat = memory.os.stat
+    real_fstat = memory.os.fstat
+    stat_calls = {"count": 0}
+
+    def fail_post_open_stat(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if st.st_ino == target_ino:
+            stat_calls["count"] += 1
+            if stat_calls["count"] > 1:
+                raise OSError("stat failed after read")
+        return st
+
+    def fail_target_fstat(fd):
+        st = real_fstat(fd)
+        if st.st_ino == target_ino:
+            raise OSError("fstat failed")
+        return st
+
+    monkeypatch.setattr(memory.os, "stat", fail_post_open_stat)
+    monkeypatch.setattr(memory.os, "fstat", fail_target_fstat)
+    data = memory.read_runtime_file("test", str(root), "large.png", max_bytes=20)
+    assert data["ok"] is True
+    assert data["truncated"] is True
+    assert data["data_url"] is None
+
+
+def test_project_relative_roots_keeps_in_repo_double_dot_prefix(tmp_path, monkeypatch):
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    entry = memory.RuntimeCatalogEntry("test", "Test", (
+        memory.RootSpec("memory", str(ws / "..rules" / "AGENTS.md"), scope="project"),
+        memory.RootSpec("memory", str(tmp_path / "outside" / "AGENTS.md"), scope="project"),
+    ))
+    monkeypatch.setattr(memory, "_workspace_root", lambda: str(ws))
+    monkeypatch.setattr(memory, "_catalog", lambda: [entry])
+    rels = [r["rel"] for r in memory.project_relative_roots(["memory"])]
+    assert rels == ["..rules/AGENTS.md"]
