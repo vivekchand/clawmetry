@@ -561,3 +561,76 @@ def test_management_surfaces_a_sentence_not_a_code(admin, monkeypatch):
     assert r.status_code == 500
     err = r.get_json()["error"]
     assert "EACCES" not in err and "~/.clawmetry" in err
+
+
+@pytest.mark.parametrize("bad", [
+    "https://user:pass@example.com",
+    "https://user@example.com",
+    "http://:3000",
+    "http://localhost:",
+    "http://localhost:abc",
+    "http://localhost:99999",
+    "http://localhost:0",
+    "http://localhost:3000\r\nX-Injected: 1",
+    "http://local host:3000",
+])
+def test_normalise_origins_rejects_userinfo_bad_ports_and_control_chars(ak, bad):
+    with pytest.raises(ak.ApiKeyError) as exc:
+        ak.normalise_origins([bad])
+    assert exc.value.reason == "bad_origin"
+
+
+def test_corrupt_non_dict_entries_in_key_store_are_ignored(ak, tmp_path):
+    (tmp_path / "api_keys.json").write_text(
+        json.dumps({"version": 1, "keys": ["corrupt", None, 42]}),
+        encoding="utf-8",
+    )
+    assert ak.list_keys(include_revoked=True) == []
+    assert ak.verify("cmk_deadbeef_whatever") is None
+    assert ak.store_summary()["active"] == 0
+    assert ak.all_live_origins() == []
+
+
+def test_management_validates_payload_types_origin_none_and_ingest_reasons(admin):
+    # Non-dict JSON body must return 400, not 500 AttributeError.
+    assert admin.post("/api/apikeys", json=["not-a-dict"]).status_code == 400
+    assert admin.post("/api/apikeys", json="string-body").status_code == 400
+
+    # Non-list/non-string fields and non-bool browser must return 400, not 500.
+    assert admin.post("/api/apikeys", json={
+        "name": "a", "scopes": 123, "origins": ["http://localhost:3000"],
+    }).status_code == 400
+    assert admin.post("/api/apikeys", json={
+        "name": "a", "scopes": ["read:metrics"], "origins": 123,
+    }).status_code == 400
+    assert admin.post("/api/apikeys", json={
+        "name": 123, "scopes": ["read:metrics"], "origins": ["http://localhost:3000"],
+    }).status_code == 400
+    assert admin.post("/api/apikeys", json={
+        "name": "a", "scopes": ["read:metrics"], "origins": ["http://localhost:3000"], "note": 123,
+    }).status_code == 400
+    assert admin.post("/api/apikeys", json={
+        "name": "a", "scopes": ["read:metrics"], "origins": [], "browser": "false",
+    }).status_code == 400
+
+    # Browser key with origins=["none"] normalises to [] and must be rejected.
+    r_none = admin.post("/api/apikeys", json={
+        "name": "b", "scopes": ["read:metrics"], "origins": ["none"],
+    })
+    assert r_none.status_code == 400
+    assert "wildcard" in r_none.get_json()["error"]
+
+    # Ingest scope policy violations surface specific reason codes and sentences.
+    r_mix = admin.post("/api/apikeys", json={
+        "name": "mix", "scopes": ["write:ingest", "read:metrics"], "browser": False,
+    })
+    assert r_mix.status_code == 400
+    assert r_mix.get_json()["reason"] == "ingest_mixed_scope"
+    assert "one job" in r_mix.get_json()["error"]
+
+    r_ori = admin.post("/api/apikeys", json={
+        "name": "web-ingest", "scopes": ["write:ingest"], "origins": ["http://localhost:3000"],
+    })
+    assert r_ori.status_code == 400
+    assert r_ori.get_json()["reason"] == "ingest_with_origin"
+    assert "--origin none" in r_ori.get_json()["error"]

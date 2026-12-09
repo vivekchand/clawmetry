@@ -95,7 +95,15 @@ def test_ingest_scope_is_not_in_the_read_contract():
 def test_ingest_key_refuses_to_be_a_read_key_too(ak):
     with pytest.raises(ak.ApiKeyError) as exc:
         ak.create("mixed", ["write:ingest", "read:content"], [])
+    assert exc.value.reason == "ingest_mixed_scope"
     assert "one job" in str(exc.value)
+    assert "one job" in ak.message_for(exc.value.reason)
+
+    with pytest.raises(ak.ApiKeyError) as exc_mat:
+        ak.create_from_material(
+            "deadbeef", "a" * 64, "mixed-cli", ["write:ingest", "read:content"], []
+        )
+    assert exc_mat.value.reason == "ingest_mixed_scope"
 
 
 def test_ingest_key_refuses_a_browser_origin(ak):
@@ -103,7 +111,15 @@ def test_ingest_key_refuses_a_browser_origin(ak):
     origin on one would be dead configuration that reads like a grant."""
     with pytest.raises(ak.ApiKeyError) as exc:
         ak.create("web", ["write:ingest"], ["https://example.com"])
+    assert exc.value.reason == "ingest_with_origin"
     assert "--origin none" in str(exc.value)
+    assert "--origin none" in ak.message_for(exc.value.reason)
+
+    with pytest.raises(ak.ApiKeyError) as exc_mat:
+        ak.create_from_material(
+            "deadbeef", "a" * 64, "web-cli", ["write:ingest"], ["https://example.com"]
+        )
+    assert exc_mat.value.reason == "ingest_with_origin"
 
 
 # ── 2. the gate ─────────────────────────────────────────────────────────

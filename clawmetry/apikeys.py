@@ -157,6 +157,16 @@ REFUSAL_REASONS: dict = {
         f"This machine already has {MAX_KEYS} active keys, which is the "
         "limit. Revoke one you no longer use: clawmetry key revoke <id>"
     ),
+    "ingest_mixed_scope": (
+        "An ingest key does one job. Create it with write:ingest "
+        "alone, and mint a separate read key for anything that "
+        "needs to read data back."
+    ),
+    "ingest_with_origin": (
+        "An ingest key is used by a server, a container or a CI "
+        "job, never by a browser, so it takes no origin. Create "
+        "it with --origin none."
+    ),
 }
 
 
@@ -198,13 +208,15 @@ def _read_store() -> dict:
     unreadable file must not take the dashboard down, it must behave as
     "no keys are configured" so every request 401s honestly."""
     try:
-        with open(_store_path()) as fh:
+        with open(_store_path(), encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
             return {"version": 1, "keys": []}
         keys = data.get("keys")
         if not isinstance(keys, list):
             data["keys"] = []
+        else:
+            data["keys"] = [k for k in keys if isinstance(k, dict)]
         return data
     except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
         return {"version": 1, "keys": []}
@@ -221,19 +233,28 @@ def _write_store(doc: dict) -> None:
         except OSError:
             pass  # NFS home, Windows: best effort, never block a create
     body = json.dumps(doc, indent=2, sort_keys=True) + "\n"
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     # os.open with the mode arg so umask cannot widen a fresh key file to
     # 0o644. Mirrors clawmetry/license.py::_secure_write.
-    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, _FILE_MODE)
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, _FILE_MODE)
     try:
-        os.write(fd, body.encode("utf-8"))
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(tmp, _FILE_MODE)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, _FILE_MODE)
+            os.write(fd, body.encode("utf-8"))
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, _FILE_MODE)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ── Validation ──────────────────────────────────────────────────────────
@@ -246,8 +267,19 @@ def normalise_scopes(scopes) -> list:
     source to find out what they typed wrong.
     """
     out = set()
-    for raw in scopes or ():
-        s = str(raw).strip()
+    if scopes is None:
+        items = ()
+    elif isinstance(scopes, (str, bytes)):
+        raise ApiKeyError(REFUSAL_REASONS["unknown_scope"], "unknown_scope")
+    else:
+        try:
+            items = list(scopes)
+        except TypeError:
+            raise ApiKeyError(REFUSAL_REASONS["unknown_scope"], "unknown_scope")
+    for raw in items:
+        if not isinstance(raw, str):
+            raise ApiKeyError(REFUSAL_REASONS["unknown_scope"], "unknown_scope")
+        s = raw.strip()
         if not s:
             continue
         if s not in SCOPES:
@@ -276,8 +308,19 @@ def normalise_origins(origins) -> list:
     from urllib.parse import urlsplit
 
     out = []
-    for raw in origins or ():
-        o = str(raw).strip().rstrip("/")
+    if origins is None:
+        items = ()
+    elif isinstance(origins, (str, bytes)):
+        raise ApiKeyError(REFUSAL_REASONS["bad_origin"], "bad_origin")
+    else:
+        try:
+            items = list(origins)
+        except TypeError:
+            raise ApiKeyError(REFUSAL_REASONS["bad_origin"], "bad_origin")
+    for raw in items:
+        if not isinstance(raw, str):
+            raise ApiKeyError(REFUSAL_REASONS["bad_origin"], "bad_origin")
+        o = raw.strip().rstrip("/")
         if not o or o.lower() == ORIGIN_NONE:
             continue
         if o == "*":
@@ -286,6 +329,12 @@ def normalise_origins(origins) -> list:
                 "then read this machine's telemetry. Name the site you are "
                 "building, for example https://my-app.vercel.app.",
                 "wildcard_origin",
+            )
+        if any(ord(c) <= 32 or ord(c) == 127 for c in o):
+            raise ApiKeyError(
+                f"{o!r} is not an origin. An origin looks like "
+                "https://my-app.vercel.app or http://localhost:3000.",
+                "bad_origin",
             )
         parts = urlsplit(o)
         if parts.scheme not in ("http", "https"):
@@ -298,6 +347,32 @@ def normalise_origins(origins) -> list:
             raise ApiKeyError(
                 f"{o!r} has a path or query. An origin is just the scheme, "
                 "host and port: " + f"{parts.scheme}://{parts.netloc}",
+                "bad_origin",
+            )
+        if (
+            parts.username is not None
+            or parts.password is not None
+            or "@" in parts.netloc
+            or not parts.hostname
+            or parts.netloc.endswith(":")
+        ):
+            raise ApiKeyError(
+                f"{o!r} is not an origin. An origin looks like "
+                "https://my-app.vercel.app or http://localhost:3000.",
+                "bad_origin",
+            )
+        try:
+            port = parts.port
+        except ValueError:
+            raise ApiKeyError(
+                f"{o!r} has an invalid port. An origin looks like "
+                "https://my-app.vercel.app or http://localhost:3000.",
+                "bad_origin",
+            )
+        if port is not None and not (1 <= port <= 65535):
+            raise ApiKeyError(
+                f"{o!r} has an invalid port. An origin looks like "
+                "https://my-app.vercel.app or http://localhost:3000.",
                 "bad_origin",
             )
         out.append(f"{parts.scheme}://{parts.netloc}".lower())
@@ -317,13 +392,33 @@ def _hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
+def _validate_ingest_policy(scope_list: list, origin_list: list) -> None:
+    """Enforce that ``write:ingest`` stays isolated from read scopes and origins."""
+    # An ingest key is server-to-server and is never granted a CORS
+    # header, so browser origins on one would be dead configuration that
+    # reads like a permission. Refusing the mix also keeps a single key
+    # from being both "pasted into a web page" and "allowed to write",
+    # which is the combination worth not having.
+    if SCOPE_INGEST in scope_list:
+        if len(scope_list) > 1:
+            raise ApiKeyError(
+                REFUSAL_REASONS["ingest_mixed_scope"],
+                "ingest_mixed_scope",
+            )
+        if origin_list:
+            raise ApiKeyError(
+                REFUSAL_REASONS["ingest_with_origin"],
+                "ingest_with_origin",
+            )
+
+
 def create(name: str, scopes, origins, *, note: str = "") -> tuple:
     """Mint a key. Returns ``(record, plaintext_key)``.
 
     The plaintext is returned once and never stored. Callers show it and
     forget it.
     """
-    label = (name or "").strip()
+    label = name.strip() if isinstance(name, str) else ""
     if not label:
         raise ApiKeyError(
             "Give the key a name so you can tell it apart later, for "
@@ -335,25 +430,7 @@ def create(name: str, scopes, origins, *, note: str = "") -> tuple:
                           "name_too_long")
     scope_list = normalise_scopes(scopes)
     origin_list = normalise_origins(origins)
-
-    # An ingest key is server-to-server and is never granted a CORS
-    # header, so browser origins on one would be dead configuration that
-    # reads like a permission. Refusing the mix also keeps a single key
-    # from being both "pasted into a web page" and "allowed to write",
-    # which is the combination worth not having.
-    if SCOPE_INGEST in scope_list:
-        if len(scope_list) > 1:
-            raise ApiKeyError(
-                "An ingest key does one job. Create it with write:ingest "
-                "alone, and mint a separate read key for anything that "
-                "needs to read data back."
-            )
-        if origin_list:
-            raise ApiKeyError(
-                "An ingest key is used by a server, a container or a CI "
-                "job, never by a browser, so it takes no origin. Create "
-                "it with --origin none."
-            )
+    _validate_ingest_policy(scope_list, origin_list)
 
     doc = _read_store()
     live = [k for k in doc["keys"] if not k.get("revoked_at")]
@@ -369,7 +446,7 @@ def create(name: str, scopes, origins, *, note: str = "") -> tuple:
     record = {
         "id": key_id,
         "name": label,
-        "note": (note or "").strip()[:200],
+        "note": note.strip()[:200] if isinstance(note, str) else "",
         "hash": _hash_secret(wire_secret),
         "scopes": scope_list,
         "origins": origin_list,
@@ -406,7 +483,7 @@ def create_from_material(
     ``create()`` itself is unchanged and remains the correct path for every
     caller that does not have that constraint (e.g. the HTTP endpoint).
     """
-    label = (name or "").strip()
+    label = name.strip() if isinstance(name, str) else ""
     if not label:
         raise ApiKeyError(
             "Give the key a name so you can tell it apart later, for "
@@ -418,6 +495,7 @@ def create_from_material(
                           "name_too_long")
     scope_list = normalise_scopes(scopes)
     origin_list = normalise_origins(origins)
+    _validate_ingest_policy(scope_list, origin_list)
 
     doc = _read_store()
     live = [k for k in doc["keys"] if not k.get("revoked_at")]
@@ -431,7 +509,7 @@ def create_from_material(
     record = {
         "id": key_id,
         "name": label,
-        "note": (note or "").strip()[:200],
+        "note": note.strip()[:200] if isinstance(note, str) else "",
         "hash": _hash_secret(wire_secret),
         "scopes": scope_list,
         "origins": origin_list,

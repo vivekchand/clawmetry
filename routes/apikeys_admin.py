@@ -69,28 +69,75 @@ def api_keys_list():
 def api_keys_create():
     """Mint a key. The secret is in this response and nowhere else, ever."""
     from clawmetry import apikeys as _ak
-    body = request.get_json(silent=True) or {}
-    origins = body.get("origins") or []
-    if isinstance(origins, str):
-        origins = [o.strip() for o in origins.replace(",", " ").split() if o.strip()]
-    scopes = body.get("scopes") or []
-    if isinstance(scopes, str):
-        scopes = [s.strip() for s in scopes.replace(",", " ").split() if s.strip()]
-    browser = bool(body.get("browser", True))
-    if browser and not origins:
+    raw_body = request.get_json(silent=True)
+    if raw_body is None:
+        body = {}
+    elif isinstance(raw_body, dict):
+        body = raw_body
+    else:
         return jsonify({
             "ok": False,
-            "error": "Name the site that will use this key, for example "
-                     "http://localhost:3000. There is no wildcard: any page "
-                     "in any tab can already reach this machine, and the "
-                     "origin list is what stops it reading the answer.",
+            "error": "Request body must be a JSON object.",
         }), 400
+
+    raw_origins = body.get("origins")
+    if raw_origins is None:
+        origins = []
+    elif isinstance(raw_origins, str):
+        origins = [o.strip() for o in raw_origins.replace(",", " ").split() if o.strip()]
+    elif isinstance(raw_origins, list):
+        origins = raw_origins
+    else:
+        return jsonify({
+            "ok": False,
+            "reason": "bad_origin",
+            "error": _ak.message_for("bad_origin"),
+        }), 400
+
+    raw_scopes = body.get("scopes")
+    if raw_scopes is None:
+        scopes = []
+    elif isinstance(raw_scopes, str):
+        scopes = [s.strip() for s in raw_scopes.replace(",", " ").split() if s.strip()]
+    elif isinstance(raw_scopes, list):
+        scopes = raw_scopes
+    else:
+        return jsonify({
+            "ok": False,
+            "reason": "unknown_scope",
+            "error": _ak.message_for("unknown_scope"),
+        }), 400
+
+    raw_name = body.get("name")
+    if raw_name is not None and not isinstance(raw_name, str):
+        return jsonify({
+            "ok": False,
+            "reason": "no_name",
+            "error": _ak.message_for("no_name"),
+        }), 400
+    raw_note = body.get("note")
+    if raw_note is not None and not isinstance(raw_note, str):
+        return jsonify({"ok": False, "error": "Key note must be a string."}), 400
+    raw_browser = body.get("browser", True)
+    if not isinstance(raw_browser, bool):
+        return jsonify({"ok": False, "error": "Field 'browser' must be a boolean."}), 400
+    browser = raw_browser
+
     try:
+        normalised_origins = [] if not browser else _ak.normalise_origins(origins)
+        if browser and not normalised_origins:
+            return jsonify({
+                "ok": False,
+                "error": "Name the site that will use this key, for example "
+                         "http://localhost:3000. There is no wildcard: any page "
+                         "in any tab can already reach this machine, and the "
+                         "origin list is what stops it reading the answer.",
+            }), 400
         record, plaintext = _ak.create(
-            body.get("name") or "",
+            raw_name or "",
             scopes,
-            [] if not browser else origins,
-            note=body.get("note") or "",
+            normalised_origins,
+            note=raw_note or "",
         )
     except _ak.ApiKeyError as exc:
         # The sentence comes from apikeys.REFUSAL_REASONS, keyed by the
