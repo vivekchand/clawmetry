@@ -47,6 +47,7 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -149,13 +150,18 @@ def _db() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     if not _INIT_DONE:
         with _DB_LOCK:
-            conn.executescript(_DDL)
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-            except Exception:
-                pass
-            conn.commit()
-            _INIT_DONE = True
+            if not _INIT_DONE:
+                try:
+                    conn.executescript(_DDL)
+                    try:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                    except Exception:
+                        pass
+                    conn.commit()
+                    _INIT_DONE = True
+                except Exception:
+                    conn.close()
+                    raise
     return conn
 
 
@@ -172,13 +178,46 @@ def _reset_for_tests() -> None:
 # ── Auth helpers ────────────────────────────────────────────────────────────
 
 
+def _safe_nonneg_int(val, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        return max(0, int(val)) if math.isfinite(val) else default
+    if isinstance(val, str):
+        try:
+            return max(0, int(val.strip()))
+        except ValueError:
+            return default
+    return default
+
+
+def _json_dict_body():
+    raw = request.get_json(silent=True)
+    if raw is None:
+        return {}
+    return raw if isinstance(raw, dict) else None
+
+
+def _bearer_token() -> str:
+    auth = request.headers.get("Authorization")
+    if not isinstance(auth, str):
+        return ""
+    parts = auth.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
 def _request_api_key():
     key = request.headers.get("X-Api-Key", "")
     if key:
         return key
     body = request.get_json(silent=True)
     if isinstance(body, dict):
-        return body.get("api_key", "")
+        val = body.get("api_key", "")
+        return val if isinstance(val, str) else ""
     return ""
 
 
@@ -298,9 +337,11 @@ def _accept_ingest(path: str, extract_events_key: str = None):
 
 @bp_selfhosted.route("/auth", methods=["POST"])
 def sh_auth():
-    payload = request.get_json(silent=True) or {}
     if not check_api_key(_request_api_key()):
         return jsonify({"ok": False, "error": "invalid_api_key"}), 401
+    payload = _json_dict_body()
+    if payload is None:
+        return jsonify({"ok": False, "error": "invalid_json"}), 400
     node_id = str(
         payload.get("existing_node_id") or payload.get("hostname") or ""
     ).strip()
@@ -348,6 +389,9 @@ def sh_heartbeat():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "invalid_json"}), 400
+    raw_pushes = payload.get("cache_pushes")
+    if raw_pushes is not None and not isinstance(raw_pushes, list):
+        return jsonify({"ok": False, "error": "invalid_json"}), 400
     node_id = str(payload.get("node_id") or "")
     pending = []
     with _DB_LOCK:
@@ -360,7 +404,7 @@ def sh_heartbeat():
                 version=str(payload.get("version") or ""),
             )
             now = _now()
-            for push in payload.get("cache_pushes") or []:
+            for push in raw_pushes or []:
                 if not isinstance(push, dict) or not push.get("key"):
                     continue
                 conn.execute(
@@ -373,7 +417,7 @@ def sh_heartbeat():
                         push.get("blob"),
                         "",
                         "",
-                        int(push.get("ttl_s") or 0),
+                        _safe_nonneg_int(push.get("ttl_s")),
                         now,
                     ),
                 )
@@ -425,6 +469,9 @@ def sh_ingest_sessions():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "invalid_json"}), 400
+    raw_sessions = payload.get("sessions")
+    if raw_sessions is not None and not isinstance(raw_sessions, list):
+        return jsonify({"ok": False, "error": "invalid_json"}), 400
     node_id = str(payload.get("node_id") or "")
     with _DB_LOCK:
         conn = _db()
@@ -432,7 +479,7 @@ def sh_ingest_sessions():
             _log_ingest(conn, "/ingest/sessions", payload)
             _touch_node(conn, node_id)
             now = _now()
-            for sess in payload.get("sessions") or []:
+            for sess in raw_sessions or []:
                 if not isinstance(sess, dict):
                     continue
                 sid = str(sess.get("session_id") or "")
@@ -503,7 +550,9 @@ def sh_ingest_cache():
                     payload.get("blob"),
                     str(payload.get("shape") or ""),
                     str(payload.get("args_hash") or ""),
-                    int(payload.get("ttl") or payload.get("ttl_s") or 0),
+                    _safe_nonneg_int(
+                        payload.get("ttl") if payload.get("ttl") is not None else payload.get("ttl_s")
+                    ),
                     _now(),
                 ),
             )
@@ -525,7 +574,9 @@ def sh_subscribe():
     err = _admin_auth_or_401()
     if err:
         return err
-    payload = request.get_json(silent=True) or {}
+    payload = _json_dict_body()
+    if payload is None:
+        return jsonify({"ok": False, "error": "invalid_json"}), 400
     node_id = str(payload.get("node_id") or "")
     if not node_id:
         return jsonify({"ok": False, "error": "node_id required"}), 400
@@ -610,10 +661,11 @@ def sh_alerts_dispatch():
 @bp_selfhosted.route("/api/approvals/request", methods=["POST"])
 def sh_approval_request():
     # Daemon authenticates with Authorization: Bearer <token> on /api/* paths.
-    bearer = (request.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
-    if not check_api_key(bearer or _request_api_key()):
+    if not check_api_key(_bearer_token() or _request_api_key()):
         return jsonify({"ok": False, "error": "invalid_api_key"}), 401
-    payload = request.get_json(silent=True) or {}
+    payload = _json_dict_body()
+    if payload is None:
+        return jsonify({"ok": False, "error": "invalid_json"}), 400
     approval_id = str(payload.get("id") or uuid.uuid4().hex)
     with _DB_LOCK:
         conn = _db()
@@ -636,8 +688,7 @@ def sh_approval_request():
 
 @bp_selfhosted.route("/api/approvals/<approval_id>", methods=["GET"])
 def sh_approval_status(approval_id):
-    bearer = (request.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
-    if not check_api_key(bearer or _request_api_key()):
+    if not check_api_key(_bearer_token() or _request_api_key()):
         return jsonify({"ok": False, "error": "invalid_api_key"}), 401
     with _DB_LOCK:
         conn = _db()
@@ -657,7 +708,10 @@ def sh_approval_decide(approval_id):
     err = _admin_auth_or_401()
     if err:
         return err
-    decision = str((request.get_json(silent=True) or {}).get("status") or "").lower()
+    payload = _json_dict_body()
+    if payload is None:
+        return jsonify({"ok": False, "error": "invalid_json"}), 400
+    decision = str(payload.get("status") or "").lower()
     if decision not in ("approved", "denied"):
         return jsonify({"ok": False, "error": "status must be approved|denied"}), 400
     with _DB_LOCK:
@@ -717,13 +771,12 @@ def sh_export_events():
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY ts"
 
-    def _rows():
-        with _DB_LOCK:
-            conn = _db()
-            try:
-                yield from conn.execute(sql, params).fetchall()
-            finally:
-                conn.close()
+    with _DB_LOCK:
+        conn = _db()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
 
     if fmt == "csv":
         def _gen_csv():
@@ -731,7 +784,7 @@ def sh_export_events():
             writer = csv.writer(buf)
             writer.writerow(_EXPORT_COLS)
             yield buf.getvalue()
-            for row in _rows():
+            for row in rows:
                 buf.seek(0)
                 buf.truncate()
                 writer.writerow([row[c] for c in _EXPORT_COLS])
@@ -740,7 +793,7 @@ def sh_export_events():
         return Response(_gen_csv(), mimetype="text/csv")
 
     def _gen_jsonl():
-        for row in _rows():
+        for row in rows:
             rec = {c: row[c] for c in _EXPORT_COLS}
             if rec.get("data"):
                 try:

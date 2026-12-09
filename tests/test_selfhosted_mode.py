@@ -330,3 +330,107 @@ def test_fleet_page_lists_heartbeating_node(sh_app):
     assert "online" in body  # heartbeat just happened -> liveness green
     # HTML escaping sanity: node ids render inside <code>, not raw script.
     assert "<script" not in body.lower()
+
+
+def test_auth_helpers_enforce_strict_types_and_rfc_basic_parsing(monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_ADMIN_USER", "admin")
+    monkeypatch.setenv("CLAWMETRY_ADMIN_PASSWORD", "pw")
+    monkeypatch.setenv("CLAWMETRY_API_TOKENS", "12345, cm_tok")
+    b64 = base64.b64encode(b"admin:pw").decode()
+
+    # Case-insensitive Basic scheme per RFC 7617, strict base64 validation.
+    assert selfhosted.check_admin_basic_auth("basic " + b64) is True
+    assert selfhosted.check_admin_basic_auth("BASIC  " + b64) is True
+    assert selfhosted.check_admin_basic_auth("Basic !!" + b64 + "!!") is False
+    assert selfhosted.check_admin_basic_auth("Basic " + base64.b64encode(b"nocolon").decode()) is False
+    assert selfhosted.check_admin_basic_auth(12345) is False
+
+    # Non-string API keys must never be coerced via str().
+    assert selfhosted.check_api_key("12345") is True
+    assert selfhosted.check_api_key(12345) is False
+    assert selfhosted.check_api_key(["cm_tok"]) is False
+
+
+def test_selfhosted_endpoints_validate_json_types_and_bearer_auth(sh_app):
+    hdr_node = {"X-Api-Key": TOKEN}
+    hdr_admin = {"Authorization": ADMIN_AUTH}
+
+    # Non-dict JSON bodies must return 400, not 500 AttributeError.
+    for path, hdr in (
+        ("/auth", hdr_node),
+        ("/api/selfhosted/subscribe", hdr_admin),
+        ("/api/approvals/request", hdr_node),
+        ("/api/selfhosted/approvals/ap1/decision", hdr_admin),
+    ):
+        r = sh_app.post(path, json=["not-a-dict"], headers=hdr)
+        assert r.status_code == 400, (path, r.status_code)
+
+    # Non-list batch fields return 400; malformed TTL degrades safely without 500.
+    assert sh_app.post(
+        "/ingest/heartbeat", json={"node_id": "n1", "cache_pushes": 123}, headers=hdr_node
+    ).status_code == 400
+    assert sh_app.post(
+        "/ingest/sessions", json={"node_id": "n1", "sessions": 123}, headers=hdr_node
+    ).status_code == 400
+    assert sh_app.post(
+        "/ingest/heartbeat",
+        json={"node_id": "n1", "cache_pushes": [{"key": "k1", "ttl_s": "bad"}]},
+        headers=hdr_node,
+    ).status_code == 200
+    assert sh_app.post(
+        "/ingest/cache", json={"cache_key": "k2", "ttl": "bad", "blob": "x"}, headers=hdr_node
+    ).status_code == 200
+
+    # /api/approvals/* honors case-insensitive Bearer, rejects bare tokens,
+    # and falls back to X-Api-Key when Authorization carries another scheme.
+    assert sh_app.post(
+        "/api/approvals/request",
+        json={"id": "ap-lc"},
+        headers={"Authorization": f"bearer {TOKEN}"},
+    ).status_code == 200
+    assert sh_app.get(
+        "/api/approvals/ap-lc",
+        headers={"Authorization": f"BEARER {TOKEN}"},
+    ).status_code == 200
+    assert sh_app.post(
+        "/api/approvals/request",
+        json={"id": "ap-bare"},
+        headers={"Authorization": TOKEN},
+    ).status_code == 401
+    assert sh_app.post(
+        "/api/approvals/request",
+        json={"id": "ap-fallback"},
+        headers={"Authorization": ADMIN_AUTH, "X-Api-Key": TOKEN},
+    ).status_code == 200
+
+
+def test_export_events_releases_db_lock_before_streaming(sh_app):
+    import threading
+
+    headers = {"X-Api-Key": TOKEN}
+    for i in range(2):
+        assert sh_app.post(
+            "/ingest/events",
+            json={"node_id": "n1", "events": [{"id": f"e{i}", "ts": f"2026-07-0{i + 1}T00:00:00"}]},
+            headers=headers,
+        ).status_code == 200
+
+    resp = sh_app.get("/api/export/events", headers={"Authorization": ADMIN_AUTH}, buffered=False)
+    try:
+        it = iter(resp.response)
+        first = next(it)
+        assert b"e0" in first
+        acquired = []
+
+        def probe():
+            ok = shi._DB_LOCK.acquire(blocking=False)
+            acquired.append(ok)
+            if ok:
+                shi._DB_LOCK.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(2)
+        assert acquired == [True], "_DB_LOCK must not be held across HTTP streaming"
+    finally:
+        resp.close()
