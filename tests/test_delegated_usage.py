@@ -578,3 +578,59 @@ def test_delegated_routes_enforce_cloud_mode_payload_types_and_disconnect_errors
     assert disc.status_code == 500
     assert disc.get_json() == {"error": "disconnect_failed"}
     assert "sensitive" not in disc.get_data(as_text=True)
+
+
+def test_price_bills_cache_write_tokens_and_clamps_negative_or_bool_tokens():
+    cw_only = price(DelegatedUsage(agent_id=AGENT, cache_write_tokens=100_000))
+    inp_only = price(DelegatedUsage(agent_id=AGENT, input_tokens=100_000))
+    assert cw_only.cost_usd is not None and cw_only.cost_usd > 0
+    assert cw_only.cost_usd > inp_only.cost_usd
+    assert cw_only.cost_status == "estimated"
+
+    sanitized = price(DelegatedUsage(
+        agent_id=AGENT,
+        input_tokens=-1000,
+        output_tokens=500,
+        cache_read_tokens=True,  # type: ignore[arg-type]
+        cache_write_tokens=-50,
+    ))
+    assert sanitized.input_tokens == 0
+    assert sanitized.output_tokens == 500
+    assert sanitized.cache_read_tokens == 0
+    assert sanitized.cache_write_tokens == 0
+    assert sanitized.total_tokens == 500
+    assert sanitized.cost_usd is not None and sanitized.cost_usd > 0
+
+
+@pytest.mark.parametrize("bad_id", [
+    f"{AGENT}\r\nX-Injected: 1",
+    f"{AGENT}/../other",
+    f"{AGENT}\\other",
+    f"{AGENT} extra",
+    f"{AGENT}\tmore",
+])
+def test_agent_id_rejects_control_chars_whitespace_and_slashes(bad_id):
+    assert is_delegated_agent_id(bad_id) is False
+
+
+def test_store_normalizes_whitespace_and_flags_floor_for_unsynced_agents(store):
+    assert store.observe([f"  {AGENT}  "]) == 1
+    assert store.observed() == {AGENT}
+    assert store.is_observed(AGENT) is True
+    assert store.is_observed(f"  {AGENT}  ") is True
+
+    assert store.record(_usage(agent_id=f" {AGENT} ")) is True
+    assert store.get(AGENT) is not None
+    assert store.get(f" {AGENT} ") is not None
+
+    # Deduplicated whitespace variants must not double-count agentsSeen.
+    dedup = store.rollup([AGENT, f" {AGENT} "])
+    assert dedup["agentsSeen"] == 1
+    assert dedup["agentsPriced"] == 1
+    assert dedup["isFloor"] is False
+
+    # A second seen agent without synced usage yet makes the total a floor.
+    partial = store.rollup([AGENT, OTHER])
+    assert partial["agentsSeen"] == 2
+    assert partial["agentsPriced"] == 1
+    assert partial["isFloor"] is True

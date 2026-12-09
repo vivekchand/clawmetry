@@ -47,6 +47,7 @@ The rules this module exists to enforce
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -67,6 +68,27 @@ SOURCE_OTEL = "cursor_otel_export"     # vendor pushed it to our receiver
 SOURCE_API = "cursor_agents_api"       # we asked, with the operator's key
 
 
+def _normalize_agent_id(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    v = value.strip()
+    if not v.startswith(_CURSOR_ID_PREFIX) or len(v) <= len(_CURSOR_ID_PREFIX) + 8:
+        return ""
+    if any(ord(c) <= 32 or ord(c) == 127 or c in ("/", "\\") for c in v):
+        return ""
+    return v
+
+
+def _nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value > 0 else 0
+    return 0
+
+
 def is_delegated_agent_id(value: Any) -> bool:
     """True for an id shaped like a Cursor cloud agent id.
 
@@ -74,10 +96,7 @@ def is_delegated_agent_id(value: Any) -> bool:
     all, and treating an arbitrary string as a delegated agent would attribute
     a stranger's tokens to a local session.
     """
-    if not isinstance(value, str):
-        return False
-    v = value.strip()
-    return v.startswith(_CURSOR_ID_PREFIX) and len(v) > len(_CURSOR_ID_PREFIX) + 8
+    return bool(_normalize_agent_id(value))
 
 
 @dataclass
@@ -100,6 +119,14 @@ class DelegatedUsage:
     cost_status: str = "unavailable"
     updated_at: float = 0.0
     extra: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.agent_id, str):
+            self.agent_id = self.agent_id.strip()
+        self.input_tokens = _nonneg_int(self.input_tokens)
+        self.output_tokens = _nonneg_int(self.output_tokens)
+        self.cache_read_tokens = _nonneg_int(self.cache_read_tokens)
+        self.cache_write_tokens = _nonneg_int(self.cache_write_tokens)
 
     @property
     def total_tokens(self) -> int:
@@ -136,6 +163,10 @@ def price(usage: DelegatedUsage) -> DelegatedUsage:
     is ``estimated`` rather than ``derived`` -- the same distinction the Kimi
     adapter draws, and for the same reason.
     """
+    usage.input_tokens = _nonneg_int(usage.input_tokens)
+    usage.output_tokens = _nonneg_int(usage.output_tokens)
+    usage.cache_read_tokens = _nonneg_int(usage.cache_read_tokens)
+    usage.cache_write_tokens = _nonneg_int(usage.cache_write_tokens)
     if usage.total_tokens <= 0:
         usage.cost_usd = None
         usage.cost_status = "unavailable"
@@ -159,6 +190,11 @@ def price(usage: DelegatedUsage) -> DelegatedUsage:
             cost += estimate_cost_usd(
                 provider, usage.cache_read_tokens, 0, model=model
             ) * _CACHE_READ_MULT
+        if usage.cache_write_tokens:
+            from clawmetry.providers_pricing import _CACHE_WRITE_MULT
+            cost += estimate_cost_usd(
+                provider, usage.cache_write_tokens, 0, model=model
+            ) * _CACHE_WRITE_MULT
         usage.cost_usd = round(float(cost), 6)
         usage.cost_status = "derived" if model else "estimated"
     except Exception as exc:  # pricing must never break ingest
@@ -190,8 +226,9 @@ class DelegatedUsageStore:
         added = 0
         with self._lock:
             for a in agent_ids:
-                if is_delegated_agent_id(a) and a not in self._observed:
-                    self._observed.add(a)
+                norm = _normalize_agent_id(a)
+                if norm and norm not in self._observed:
+                    self._observed.add(norm)
                     added += 1
         return added
 
@@ -200,8 +237,11 @@ class DelegatedUsageStore:
             return set(self._observed)
 
     def is_observed(self, agent_id: str) -> bool:
+        norm = _normalize_agent_id(agent_id)
+        if not norm:
+            return False
         with self._lock:
-            return agent_id in self._observed
+            return norm in self._observed
 
     # ── what a vendor told us ───────────────────────────────────────────
 
@@ -213,24 +253,29 @@ class DelegatedUsageStore:
         delivers a whole team's traffic, so without this a colleague's agent
         would appear in your ledger.
         """
-        if not is_delegated_agent_id(usage.agent_id):
+        norm = _normalize_agent_id(usage.agent_id)
+        if not norm:
             return False
-        if require_observed and not self.is_observed(usage.agent_id):
-            logger.debug(
-                "delegated_usage: dropping %s -- not seen in any local transcript",
-                usage.agent_id,
-            )
-            return False
-        if not usage.updated_at:
-            usage.updated_at = time.time()
-        price(usage)
         with self._lock:
-            self._by_agent[usage.agent_id] = usage
+            if require_observed and norm not in self._observed:
+                logger.debug(
+                    "delegated_usage: dropping %s -- not seen in any local transcript",
+                    norm,
+                )
+                return False
+            usage.agent_id = norm
+            if not usage.updated_at:
+                usage.updated_at = time.time()
+            price(usage)
+            self._by_agent[norm] = usage
         return True
 
     def get(self, agent_id: str) -> DelegatedUsage | None:
+        norm = _normalize_agent_id(agent_id)
+        if not norm:
+            return None
         with self._lock:
-            return self._by_agent.get(agent_id)
+            return self._by_agent.get(norm)
 
     def rollup(self, agent_ids: Iterable[str]) -> dict[str, Any]:
         """Aggregate the delegated work for one session's agent ids.
@@ -239,14 +284,16 @@ class DelegatedUsageStore:
         vendor and keeps its own status, so a caller cannot fold it into the
         session's own figure without saying so.
         """
-        ids = [a for a in dict.fromkeys(agent_ids) if is_delegated_agent_id(a)]
+        ids = list(dict.fromkeys(
+            norm for a in agent_ids if (norm := _normalize_agent_id(a))
+        ))
         with self._lock:
             rows = [self._by_agent[a] for a in ids if a in self._by_agent]
         known = [r for r in rows if r.cost_usd is not None]
         cost = round(sum(r.cost_usd or 0.0 for r in known), 6) if known else None
-        # One unpriced agent makes the total a floor, and saying so is the
-        # difference between an honest sum and a quiet undercount.
-        partial = bool(known) and len(known) != len(rows)
+        # One unpriced or not-yet-synced agent makes the total a floor, and
+        # saying so is the difference between an honest sum and a quiet undercount.
+        partial = bool(known) and len(known) != len(ids)
         if not rows:
             status = "unavailable"
         elif not known:
