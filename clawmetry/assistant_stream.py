@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 import http.client
 import json
+import math
 import queue
 import re
 import socket
@@ -144,9 +145,10 @@ class StreamJob:
     def close(self):
         with self._lock:
             self._closed = True
+            timer = self._timer
         self.abort()
-        if self._timer:
-            self._timer.cancel()
+        if timer:
+            timer.cancel()
         self._maybe_release()
 
     def start(self, work):
@@ -166,20 +168,28 @@ class StreamJob:
                 self.finished.set()
                 self._maybe_release()
 
-        with self._lock:
-            self.check()
-            self._started = True
-        self._timer = threading.Timer(
+        timer = threading.Timer(
             max(0.001, self.deadline - time.monotonic()),
             lambda: self.abort(timeout=True),
         )
-        self._timer.daemon = True
-        self.worker = threading.Thread(target=produce, name="assistant-stream", daemon=True)
+        timer.daemon = True
+        worker = threading.Thread(target=produce, name="assistant-stream", daemon=True)
+        with self._lock:
+            if self._started:
+                raise RuntimeError("stream job already started")
+            if self._closed:
+                raise Cancelled()
+            self.check()
+            self._started = True
+            self._timer = timer
+            self.worker = worker
         try:
-            self._timer.start()
-            self.worker.start()
+            timer.start()
+            worker.start()
         except Exception:
+            timer.cancel()
             self.finished.set()
+            self._maybe_release()
             raise
 
 
@@ -226,13 +236,17 @@ def response(work, persist, release, error_message):
         finally:
             job.close()
 
-    result = Response(generate(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache, no-store, no-transform",
-        "X-Accel-Buffering": "no",
-    })
-    # Also releases a response closed before its generator is ever entered.
-    result.call_on_close(job.close)
-    return result
+    try:
+        result = Response(generate(), mimetype="text/event-stream", headers={
+            "Cache-Control": "no-cache, no-store, no-transform",
+            "X-Accel-Buffering": "no",
+        })
+        # Also releases a response closed before its generator is ever entered.
+        result.call_on_close(job.close)
+        return result
+    except Exception:
+        job.close()
+        raise
 
 
 @contextmanager
@@ -282,7 +296,13 @@ def http_response(url, *, payload, headers, control, timeout=65, method="POST"):
                 arguments = list(args)
                 remaining = max(0.001, control.deadline - time.monotonic())
                 original = arguments[1] if len(arguments) > 1 else kwargs.get('timeout')
-                connect_timeout = min(remaining, original) if isinstance(original, (int, float)) else remaining
+                has_original = (
+                    isinstance(original, (int, float))
+                    and not isinstance(original, bool)
+                    and math.isfinite(original)
+                    and original > 0
+                )
+                connect_timeout = min(remaining, original) if has_original else remaining
                 if len(arguments) > 1:
                     arguments[1] = connect_timeout
                 else:
