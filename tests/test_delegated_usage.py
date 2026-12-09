@@ -21,6 +21,7 @@ from clawmetry.delegated_usage import (
     SOURCE_OTEL,
     DelegatedUsage,
     DelegatedUsageStore,
+    _normalize_agent_id,
     is_delegated_agent_id,
     price,
 )
@@ -204,6 +205,68 @@ def test_cache_reads_do_not_bill_as_fresh_input():
     dear = price(_usage(input_tokens=10000, output_tokens=0))
     assert cheap.total_tokens == dear.total_tokens
     assert cheap.cost_usd < dear.cost_usd
+
+
+def test_cache_write_tokens_are_priced():
+    """Cache-creation-only agents were priced at $0.00 before this fix because
+    cache_write_tokens were never added to the cost sum in price().
+    """
+    write_only = price(_usage(input_tokens=0, output_tokens=0, cache_write_tokens=10000))
+    assert write_only.cost_usd is not None and write_only.cost_usd > 0
+
+
+def test_negative_tokens_are_clamped_to_zero():
+    u = DelegatedUsage(agent_id=AGENT, input_tokens=-500, output_tokens=-1)
+    assert u.input_tokens == 0
+    assert u.output_tokens == 0
+    assert u.total_tokens == 0
+
+
+def test_bool_tokens_are_clamped_to_zero():
+    """Python bools are ints; True == 1 would silently produce a penny-priced entry."""
+    u = DelegatedUsage(agent_id=AGENT, input_tokens=True, output_tokens=False)  # type: ignore[arg-type]
+    assert u.input_tokens == 0
+    assert u.output_tokens == 0
+
+
+def test_id_with_control_char_is_rejected():
+    assert _normalize_agent_id("bc-abc\x00def12345") is None
+    assert _normalize_agent_id("bc-abc\ndef12345") is None
+    assert not is_delegated_agent_id("bc-abc\x01def12345")
+
+
+def test_id_with_slash_is_rejected():
+    assert _normalize_agent_id("bc-abc/def12345") is None
+    assert _normalize_agent_id("bc-abc\\def12345") is None
+
+
+def test_id_with_leading_whitespace_normalizes():
+    """Leading/trailing whitespace is stripped; the canonical key is returned."""
+    assert _normalize_agent_id("  " + AGENT) == AGENT
+    assert _normalize_agent_id(AGENT + "  ") == AGENT
+
+
+def test_id_with_internal_whitespace_is_rejected():
+    assert _normalize_agent_id("bc- abc12345678") is None
+
+
+def test_whitespace_padded_ids_deduplicate_in_store(store):
+    """observe() with a padded id and the bare id should count as one entry."""
+    store.observe(["  " + AGENT, AGENT])
+    assert store.observed() == {AGENT}
+    assert store.observe([AGENT]) == 0  # already seen
+
+
+def test_rollup_is_floor_when_agent_not_yet_synced(store):
+    """isFloor was incorrectly False when an agent appeared in the transcript
+    but had not yet been synced into the store (len(rows) < len(ids)).
+    """
+    store.observe([AGENT, OTHER])
+    store.record(_usage())          # only AGENT recorded; OTHER not synced yet
+    roll = store.rollup([AGENT, OTHER])
+    assert roll["agentsSeen"] == 2
+    assert roll["agentsPriced"] == 1
+    assert roll["isFloor"] is True, "unsynced agent must raise the floor flag"
 
 
 # ── the credential ──────────────────────────────────────────────────────────
