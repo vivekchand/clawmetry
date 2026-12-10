@@ -20614,12 +20614,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         n_days = max(1, min(90, int(days or 7)))
         now = _cw_now_local()
         first = (now - timedelta(days=n_days - 1)).strftime("%Y-%m-%d")
-        # Two filters on purpose: the raw ``ts >= ?`` uses idx_events_ts to
-        # skip the bulk of the table (widened by a day so a UTC-stamped row
-        # near the boundary is not dropped before the local-day filter sees
-        # it), then the exact day filter runs on that slice only.
+        # Two filters on purpose: the raw ``ts >= ?`` prefilter skips old
+        # ISO-8601 rows (widened by a day so a UTC-stamped row near the
+        # boundary is not dropped before the local-day filter sees it), while
+        # ``substr(ts, 5, 1) != '-'`` lets non-ISO timestamps (numeric epoch
+        # seconds/milliseconds, basic YYYYMMDD dates, or padded strings that
+        # sort below 'YYYY-MM-DD' lexicographically) reach ``_DAY_EXPR``.
         raw_floor = (now - timedelta(days=n_days)).strftime("%Y-%m-%d")
-        clauses = ["ts >= ?", f"{_DAY_EXPR} >= ?"]
+        clauses = ["(ts >= ? OR substr(ts, 5, 1) != '-')", f"{_DAY_EXPR} >= ?"]
         params: list[Any] = [raw_floor, first]
         _rt_clause, _rt_params = _runtime_session_id_clause(runtime)
         if _rt_clause:
@@ -20680,7 +20682,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             SELECT {rt_expr} AS rt, {_DAY_EXPR} AS day, {_HOUR_EXPR} AS hr,
                    COUNT(*) AS n
             FROM events
-            WHERE ts >= ? AND {_DAY_EXPR} >= ?
+            WHERE (ts >= ? OR substr(ts, 5, 1) != '-') AND {_DAY_EXPR} >= ?
             GROUP BY 1, 2, 3
         """  # nosec B608 - interpolates only {rt_expr}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES), and {_DAY_EXPR}/{_HOUR_EXPR}, module-level constants built from a literal column name; every value binds as a parameter
         dates = [

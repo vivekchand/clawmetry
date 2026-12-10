@@ -164,6 +164,31 @@ def test_normalizer_handles_the_two_shapes_fromisoformat_rejects():
     assert cw._normalize_ts("2026-08-25T02:30:00.123456789Z") == (
         "2026-08-25T02:30:00.123456+00:00"
     )
+    assert cw._normalize_ts("2026-08-25T02:30:00.5Z") == (
+        "2026-08-25T02:30:00.500000+00:00"
+    )
+    assert cw._normalize_ts("2026-08-25T02:30:00.1234Z") == (
+        "2026-08-25T02:30:00.123400+00:00"
+    )
+    assert cw._normalize_ts("2026-08-25T02:30:00.123Z") == (
+        "2026-08-25T02:30:00.123+00:00"
+    )
+
+
+@pytest.mark.parametrize("ts", _SHAPES + ["2026-08-25T02:30:00.5Z", "20260824"])
+def test_sql_and_python_agree_on_local_hour_for_every_shape(ts):
+    conn = _duck()
+    sql_hour = conn.execute(f"SELECT {cw.hour_expr_sql('$1')}", [ts]).fetchone()[0]
+    assert sql_hour == cw.local_hour(ts), ts
+
+
+def test_local_hour_iso_fallback_and_non_date_rejection():
+    conn = _duck()
+    assert cw.local_hour("2026-08-24T14:99:99") == 14
+    assert conn.execute(f"SELECT {cw.hour_expr_sql('$1')}", ["2026-08-24T14:99:99"]).fetchone()[0] == 14
+    for bad in ("2026-08-24T99:99:99", "2026-08-24T123", "hello world15"):
+        assert cw.local_hour(bad) is None
+        assert conn.execute(f"SELECT {cw.hour_expr_sql('$1')}", [bad]).fetchone()[0] is None
 
 
 # ── end to end through the store ────────────────────────────────────────
