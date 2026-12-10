@@ -510,3 +510,91 @@ def test_new_user_facing_copy_has_no_dashes():
     js = _read("clawmetry/static/js/alerts.js")
     block = js.split("const AGENTOPS_RULE_UI = {", 1)[1].split("\n  };", 1)[0]
     assert "—" not in block and " -- " not in block
+
+
+def test_parse_ts_and_percentile_guards():
+    from clawmetry import agentops_metrics as am
+
+    assert am.parse_ts(True) is None
+    assert am.parse_ts(False) is None
+    assert am.parse_ts(float("nan")) is None
+    assert am.parse_ts(float("inf")) is None
+    expected_half = datetime(2026, 12, 10, 10, 0, 0, 500000, tzinfo=timezone.utc).timestamp()
+    assert am.parse_ts("2026-12-10T10:00:00.500z") == pytest.approx(expected_half)
+    assert am.parse_ts("2026-12-10T12:00:00.500+0200") == pytest.approx(expected_half)
+    expected_us = datetime(2026, 12, 10, 10, 0, 0, 123456, tzinfo=timezone.utc).timestamp()
+    assert am.parse_ts("2026-12-10T12:00:00.123456789+02:00") == pytest.approx(expected_us)
+
+    assert am.percentile([10.0, float("nan"), True, float("inf"), 20.0], 50) == pytest.approx(15.0)
+    assert am.percentile([10.0, 20.0, 30.0], 200) == pytest.approx(30.0)
+    assert am.percentile([10.0, 20.0, 30.0], -50) == pytest.approx(10.0)
+    assert am.percentile([10.0, 20.0], float("nan")) is None
+
+
+def test_window_extras_handles_invalid_and_extreme_windows(store):
+    from clawmetry import agentops_metrics as am
+
+    am.clear_cache()
+    now = time.time()
+    _seed(store, now)
+    assert isinstance(am.window_extras(store, "bad"), dict)
+    assert isinstance(am.window_extras(store, True), dict)
+    assert isinstance(am.compute_window_extras(store, 10**12, now=now), dict)
+
+
+def test_guardrail_coalesce_empty_strings_and_whitespace_ended_handoff(store):
+    from clawmetry import agentops_metrics as am
+
+    now = time.time()
+    ms = lambda t: int(t * 1000)  # noqa: E731
+    _exec(
+        store,
+        "INSERT INTO sessions (agent_type, session_id, started_at, ended_at,"
+        " last_active_at, updated_at, outcome, outcome_classified_at)"
+        " VALUES ('openclaw', 'claude_code:s_empty', ?, ?, '', ?, 'success', ?)",
+        [_iso(now - 120), _iso(now - 60), ms(now), ms(now - 60)],
+    )
+    _exec(
+        store,
+        "INSERT INTO subagents (agent_type, subagent_id, parent_session_id,"
+        " spawned_at, ended_at, status, updated_at)"
+        " VALUES ('openclaw', 'claude_code:sub_ws', 'claude_code:s_empty', ?, '   ', 'running', ?)",
+        [_iso(now - 90), ms(now)],
+    )
+    _exec(
+        store,
+        "INSERT INTO approvals (id, requestor_session_id, status, decision, created_at, resolved_at)"
+        " VALUES ('a_empty', 'claude_code:s_empty', 'denied', '', ?, '')",
+        [_iso(now - 30)],
+    )
+    m = am.compute_window_extras(store, 60, now=now)
+    assert m["guardrail_sessions"] == 1
+    assert m["guardrail_events_by_source"]["approval_denied"] == 1
+    assert m["guardrail_violating_sessions"] == 1
+    assert m["handoffs"] == 1
+    assert m["handoffs_finished"] == 0
+
+
+def test_agentops_routes_validate_strings_window_case_and_list_shape(monkeypatch):
+    seen = {}
+
+    def fake(method, **kw):
+        seen[method] = kw
+        if method == "query_session_quality_window":
+            return {"timed_sessions": 1}
+        if method == "query_ground_truth":
+            return {"error": "malformed"}
+        return {"session_id": kw["record"]["session_id"], "session_known": True,
+                "created": True, "reports": 1}
+
+    c = _agentops_app(monkeypatch, fake)
+    assert c.post("/api/ground-truth", json={"session_id": 123, "correct": True}).status_code == 400
+    assert c.post("/api/ground-truth", json={"session_id": "s1", "label": "   "}).status_code == 400
+    assert c.post("/api/ground-truth", json={"session_id": "s1", "correct": True, "note": ["a"]}).status_code == 400
+
+    gt_list = c.get("/api/ground-truth").get_json()
+    assert gt_list == {"reports": [], "count": 0, "store_available": False}
+
+    sc = c.get("/api/agentops/scorecard?window=%2015M%20").get_json()
+    assert sc["window_minutes"] == 15
+    assert seen["query_session_quality_window"] == {"window_minutes": 15}

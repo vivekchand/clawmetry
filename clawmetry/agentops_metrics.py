@@ -36,6 +36,7 @@ House rules:
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 import time
@@ -45,6 +46,9 @@ from typing import Any
 log = logging.getLogger("clawmetry.agentops_metrics")
 
 CACHE_TTL_SEC = 60.0
+MAX_WINDOW_MINUTES = 3650 * 24 * 60
+_ISO_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
 # Upper bound on rows any one block reads. Enough for a busy node's hour and
 # a quiet node's week; the tool block reports ``tool_scan_truncated`` when it
 # hits the ceiling so a reader knows the percentile is over the newest calls.
@@ -71,14 +75,45 @@ _cache_lock = threading.Lock()
 
 # ── Small pure helpers ─────────────────────────────────────────────────────
 
+def _normalize_window_minutes(window_minutes: Any, default: int = 60) -> int:
+    if isinstance(window_minutes, bool):
+        return default
+    try:
+        v = float(window_minutes)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v):
+        return default
+    return max(1, min(int(v), MAX_WINDOW_MINUTES))
+
+
 def percentile(values, p: float) -> float | None:
     """Linear-interpolated percentile (``p`` in 0..100). ``None`` when empty."""
-    vals = sorted(float(v) for v in values if v is not None)
+    if isinstance(p, bool):
+        return None
+    try:
+        pct = float(p)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(pct):
+        return None
+    pct = max(0.0, min(100.0, pct))
+    vals = []
+    for v in values or ():
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            vals.append(fv)
     if not vals:
         return None
+    vals.sort()
     if len(vals) == 1:
         return vals[0]
-    k = (len(vals) - 1) * (p / 100.0)
+    k = (len(vals) - 1) * (pct / 100.0)
     f = int(k)
     if f + 1 < len(vals):
         return vals[f] + (vals[f + 1] - vals[f]) * (k - f)
@@ -88,21 +123,24 @@ def percentile(values, p: float) -> float | None:
 def parse_ts(value: Any) -> float | None:
     """Epoch seconds from an ISO string or an epoch number (s or ms).
 
-    Tolerates a trailing ``Z`` and millisecond fractions on Python < 3.11
-    (``fromisoformat`` there rejects both). A naive timestamp is read as UTC,
-    which is what every writer in the store emits.
+    Tolerates a trailing ``Z``/``z``, compact offsets, and non-6-digit
+    fractional seconds on Python < 3.11 without dropping timezone offsets.
+    A naive timestamp is read as UTC, which is what every writer in the store emits.
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         v = float(value)
+        if not math.isfinite(v):
+            return None
         return v / 1000.0 if v > 1e11 else v
     txt = str(value).strip()
     if not txt:
         return None
-    if txt.endswith("Z"):
+    if txt[-1] in ("Z", "z"):
         txt = txt[:-1] + "+00:00"
-    dt = None
+    txt = _ISO_OFFSET_RE.sub(r"\1:\2", txt)
+    txt = _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), txt)
     try:
         dt = datetime.fromisoformat(txt)
     except ValueError:
@@ -155,13 +193,15 @@ def window_extras(store: Any, window_minutes: int, runtime: str | None = None,
     """Cached :func:`compute_window_extras`. ``now`` bypasses the cache (tests)."""
     if now is not None:
         return compute_window_extras(store, window_minutes, runtime, now=now)
-    key = (id(store), int(window_minutes), str(runtime or "all").lower())
+    wm = _normalize_window_minutes(window_minutes)
+    rt = str(runtime or "all").strip().lower() or "all"
+    key = (id(store), wm, rt)
     t = time.time()
     with _cache_lock:
         hit = _cache.get(key)
         if hit and (t - hit[0]) < CACHE_TTL_SEC:
             return dict(hit[1])
-    out = compute_window_extras(store, window_minutes, runtime)
+    out = compute_window_extras(store, wm, runtime)
     with _cache_lock:
         if len(_cache) > 64:
             _cache.clear()
@@ -178,16 +218,26 @@ def compute_window_extras(store: Any, window_minutes: int,
         clause, params = _runtime_session_id_clause(runtime)
     except Exception:
         clause, params = None, []
-    now = time.time() if now is None else float(now)
+    if now is None or isinstance(now, bool):
+        now_s = time.time()
+    else:
+        try:
+            now_s = float(now)
+            if not math.isfinite(now_s):
+                now_s = time.time()
+        except (TypeError, ValueError):
+            now_s = time.time()
+    window_minutes = _normalize_window_minutes(window_minutes)
+    cutoff_s = max(0.0, now_s - window_minutes * 60)
     try:
-        window_minutes = max(1, int(window_minutes))
-    except (TypeError, ValueError):
-        window_minutes = 60
-    cutoff_s = now - window_minutes * 60
+        cutoff_iso = datetime.fromtimestamp(cutoff_s, tz=timezone.utc).isoformat()
+    except (OSError, OverflowError, ValueError):
+        cutoff_s = max(0.0, time.time() - window_minutes * 60)
+        cutoff_iso = datetime.fromtimestamp(cutoff_s, tz=timezone.utc).isoformat()
     ctx = {
         "cutoff_s": cutoff_s,
         "cutoff_ms": int(cutoff_s * 1000),
-        "cutoff_iso": datetime.fromtimestamp(cutoff_s, tz=timezone.utc).isoformat(),
+        "cutoff_iso": cutoff_iso,
         "clause": clause,
         "params": list(params),
         "runtime": runtime,
@@ -306,7 +356,8 @@ def _handoff_block(store: Any, ctx: dict) -> dict:
         st = str(status or "").strip().lower()
         oc = str(outcome or "").strip().lower()
         is_failed = st in HANDOFF_FAILED_STATUSES or oc in FAILURE_OUTCOMES
-        if ended or is_failed:
+        has_ended = bool(str(ended).strip()) if ended is not None else False
+        if has_ended or is_failed:
             finished += 1
         if is_failed:
             failed += 1
@@ -332,7 +383,7 @@ def _guardrail_block(store: Any, ctx: dict) -> dict:
     scoped = ctx["clause"]
     row = _fetch(store, f"""
         SELECT COUNT(*) FROM sessions
-         WHERE COALESCE(last_active_at, started_at, '') >= ?
+         WHERE COALESCE(NULLIF(last_active_at, ''), NULLIF(started_at, ''), '') >= ?
            {('AND ' + scoped) if scoped else ''}
     """, [ctx["cutoff_iso"], *ctx["params"]])  # nosec B608 - runtime clause is ? placeholders; values bound
     active = int(row[0][0] or 0) if row else 0
@@ -344,8 +395,8 @@ def _guardrail_block(store: Any, ctx: dict) -> dict:
          [ctx["cutoff_ms"]]),
         ("approval_denied",
          "SELECT requestor_session_id FROM approvals "
-         "WHERE COALESCE(resolved_at, created_at, '') >= ? "
-         "AND lower(COALESCE(decision, status, '')) IN ("
+         "WHERE COALESCE(NULLIF(resolved_at, ''), NULLIF(created_at, ''), '') >= ? "
+         "AND lower(COALESCE(NULLIF(decision, ''), NULLIF(status, ''), '')) IN ("
          + ",".join("?" * len(APPROVAL_DENIED)) + ")",  # nosec B608 - ? placeholders for a module constant set
          [ctx["cutoff_iso"], *sorted(APPROVAL_DENIED)]),
         ("guardrail_block",
