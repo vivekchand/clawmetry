@@ -408,3 +408,75 @@ def test_signals_tab_has_issues_and_briefs_surfaces_without_em_dashes():
     sec = js[js.index("Signal shifts: open issues (WO-62)"):]
     assert "—" not in sec and " -- " not in sec and "—" not in tab and " -- " not in tab
     assert "'&runtime=' + encodeURIComponent(rt)" in sec, "issues respect the runtime switcher"
+
+
+def test_learned_band_and_detect_shift_guard_negative_bool_and_non_finite():
+    hist = [
+        {"day": 0, "turns": 100, "matches": -10},
+        {"day": 1, "turns": True, "matches": True},
+        {"day": 2, "turns": float("inf"), "matches": 5},
+        {"day": 3, "turns": 100, "matches": 4},
+    ]
+    band = ss.learned_band(hist)
+    assert band["n_turns"] == 200
+    assert band["mean"] == 0.02
+    assert band["mean"] >= 0.0
+
+    # Non-finite parameters must fall back safely rather than producing NaN thresholds.
+    nan_band = ss.learned_band(_hist(0.04), k=float("nan"), min_delta=float("nan"), ceil_ratio=float("nan"))
+    assert nan_band["threshold"] == ss.learned_band(_hist(0.04))["threshold"]
+    assert ss.detect_shift({"turns": 40, "matches": 1}, _hist(0.04), k=float("nan")) is None
+
+    # Negative or overflowing short counts never produce negative rates or crash.
+    assert ss.detect_shift({"turns": 40, "matches": -5}, _hist(0.04)) is None
+    assert ss.detect_shift({"turns": float("inf"), "matches": 5}, _hist(0.04)) is None
+
+
+def test_rank_breakdown_skips_malformed_counts_and_clamps_excess():
+    turns = [
+        _rows("a1", "model-a", "before", 500),
+        _rows("a1", "model-a", "during", 50),
+        _rows("bad1", "model-bad", "during", "not-an-int"),
+        _rows("bad2", "model-bad", "during", float("inf")),
+        _rows("bad3", "model-bad", "before", -100),
+        _rows("bad4", "model-bad", "during", True),
+    ]
+    matches = [
+        _rows("a1", "model-a", "before", 20),
+        _rows("a1", "model-a", "during", 80),  # exceeds 50 turns; should clamp to 50
+        _rows("bad1", "model-bad", "during", "oops"),
+        _rows("bad3", "model-bad", "before", -5),
+    ]
+    bd = ss.rank_breakdown(turns, matches)
+    assert bd["model"][0]["value"] == "model-a"
+    assert bd["model"][0]["rate_during"] == 1.0
+    assert bd["model"][0]["rate_before"] == 0.04
+    assert bd["model"][0]["n_during"] == 50
+    assert bd["model"][0]["n_before"] == 500
+    assert 0.0 <= bd["model"][0]["share"] <= 1.0
+
+
+def test_issue_headline_tolerates_null_share_non_finite_rates_and_huge_timestamps():
+    issue_null_share = _issue(
+        breakdown={"top": {"dim": "model", "value": "claude-x", "share": None}},
+    )
+    h1 = ss.issue_headline(issue_null_share)
+    assert h1.startswith("Frustration on Cursor jumped from 4% to 11%")
+    assert "mostly" not in h1
+
+    issue_bad_nums = _issue(
+        opened_at=10**20,
+        rate_before=float("nan"),
+        rate_during=float("inf"),
+        breakdown={"top": {"dim": "model", "value": "claude-x", "share": float("nan")}},
+    )
+    h2 = ss.issue_headline(issue_bad_nums)
+    assert "nan%" not in h2.lower() and "inf%" not in h2.lower()
+    assert "0% to 0% today." in h2
+
+
+def test_issue_status_route_rejects_non_object_json_with_400(client):
+    r = client.post("/api/signals/issues/si_1/status", json=["open"])
+    assert r.status_code == 400
+    body = r.get_json()
+    assert body["ok"] is False and "object" in body["error"]

@@ -95,6 +95,31 @@ _DAY_MS = 86400 * 1000
 
 # ── band math ───────────────────────────────────────────────────────────────
 
+def _parse_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _finite_float(value: Any, default: float, *, min_val: float | None = None) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(val):
+        return default
+    if min_val is not None and val < min_val:
+        return default
+    return val
+
+
 def _mean_spread(rates: list[float]) -> tuple[float, float]:
     if not rates:
         return 0.0, 0.0
@@ -119,23 +144,25 @@ def learned_band(history: Iterable[dict], *, k: float | None = None,
     Returns ``{mean, spread, threshold, raw, source, n_turns, n_days}``
     where ``source`` says which clamp (if any) set the threshold.
     """
-    k = K if k is None else float(k)
-    min_delta = SHIFT_MIN_DELTA if min_delta is None else float(min_delta)
-    ceil_ratio = SHIFT_CEIL_RATIO if ceil_ratio is None else float(ceil_ratio)
+    k = _finite_float(k, K, min_val=0.0)
+    min_delta = _finite_float(min_delta, SHIFT_MIN_DELTA, min_val=0.0)
+    ceil_ratio = _finite_float(ceil_ratio, SHIFT_CEIL_RATIO, min_val=0.0)
     day_rates: list[float] = []
     tot_m = 0
     tot_t = 0
     for row in history or []:
-        try:
-            t = int(row.get("turns") or 0)
-            m = int(row.get("matches") or 0)
-        except (AttributeError, TypeError, ValueError):
+        if not isinstance(row, dict):
             continue
-        if t <= 0:
+        t = _parse_int(row.get("turns"))
+        if t is None or t <= 0:
             continue
+        m_raw = _parse_int(row.get("matches"))
+        if row.get("matches") is not None and m_raw is None:
+            continue
+        m = max(0, min(m_raw or 0, t))
         tot_t += t
-        tot_m += min(m, t)
-        day_rates.append(min(m, t) / t)
+        tot_m += m
+        day_rates.append(m / t)
     mean = (tot_m / tot_t) if tot_t else 0.0
     _, spread = _mean_spread(day_rates)
     raw = mean + k * spread
@@ -168,19 +195,23 @@ def detect_shift(short: dict, history: Iterable[dict], *,
 
     ``short`` is ``{matches, turns}`` for the last ``SHORT_HOURS``.
     """
-    min_short = MIN_SHORT if min_short is None else int(min_short)
-    min_history = MIN_HISTORY if min_history is None else int(min_history)
-    try:
-        n_during = int((short or {}).get("turns") or 0)
-        m_during = int((short or {}).get("matches") or 0)
-    except (AttributeError, TypeError, ValueError):
+    min_short_v = _parse_int(min_short)
+    min_short = MIN_SHORT if min_short_v is None else min_short_v
+    min_history_v = _parse_int(min_history)
+    min_history = MIN_HISTORY if min_history_v is None else min_history_v
+    if not isinstance(short, dict):
         return None
-    if n_during < max(1, min_short):
+    n_during = _parse_int(short.get("turns"))
+    if n_during is None or n_during < max(1, min_short):
         return None
+    m_raw = _parse_int(short.get("matches"))
+    if short.get("matches") is not None and m_raw is None:
+        return None
+    m_during = max(0, min(m_raw or 0, n_during))
     band = learned_band(history, k=k, min_delta=min_delta, ceil_ratio=ceil_ratio)
     if band["n_turns"] < max(1, min_history):
         return None
-    rate_during = min(m_during, n_during) / n_during
+    rate_during = m_during / n_during
     if rate_during <= band["threshold"]:
         return None
     return {
@@ -189,7 +220,7 @@ def detect_shift(short: dict, history: Iterable[dict], *,
         "m_during": m_during,
         "threshold": band["threshold"], "threshold_source": band["source"],
         "mean": band["mean"], "spread": band["spread"],
-        "k": K if k is None else float(k),
+        "k": _finite_float(k, K, min_val=0.0),
     }
 
 
@@ -243,15 +274,20 @@ def rank_breakdown(turn_rows: Iterable[dict], match_rows: Iterable[dict], *,
             return _basename(cwd_of.get(sid)) or "unknown"
         return "unknown"
 
+    def _count(row: dict) -> int | None:
+        n = _parse_int(row.get("n"))
+        if n is None or n < 0:
+            return None
+        return n
+
     def _acc(rows: Iterable[dict], dim: str) -> dict[str, dict[str, int]]:
         out: dict[str, dict[str, int]] = {}
         for r in rows or []:
             if not isinstance(r, dict):
                 continue
             period = "during" if str(r.get("period") or "") == "during" else "before"
-            try:
-                n = int(r.get("n") or 0)
-            except (TypeError, ValueError):
+            n = _count(r)
+            if n is None:
                 continue
             bucket = out.setdefault(_key(r, dim), {"during": 0, "before": 0})
             bucket[period] += n
@@ -259,12 +295,16 @@ def rank_breakdown(turn_rows: Iterable[dict], match_rows: Iterable[dict], *,
 
     turn_list = [r for r in (turn_rows or []) if isinstance(r, dict)]
     match_list = [r for r in (match_rows or []) if isinstance(r, dict)]
-    tot_t_during = sum(int(r.get("n") or 0) for r in turn_list if r.get("period") == "during")
-    tot_t_before = sum(int(r.get("n") or 0) for r in turn_list if r.get("period") != "during")
-    tot_m_during = sum(int(r.get("n") or 0) for r in match_list if r.get("period") == "during")
-    tot_m_before = sum(int(r.get("n") or 0) for r in match_list if r.get("period") != "during")
-    rate_before_all = (tot_m_before / tot_t_before) if tot_t_before else 0.0
-    total_excess = tot_m_during - rate_before_all * tot_t_during
+    tot_t_during = sum(n for r in turn_list if str(r.get("period") or "") == "during"
+                       for n in (_count(r),) if n is not None)
+    tot_t_before = sum(n for r in turn_list if str(r.get("period") or "") != "during"
+                       for n in (_count(r),) if n is not None)
+    tot_m_during = sum(n for r in match_list if str(r.get("period") or "") == "during"
+                       for n in (_count(r),) if n is not None)
+    tot_m_before = sum(n for r in match_list if str(r.get("period") or "") != "during"
+                       for n in (_count(r),) if n is not None)
+    rate_before_all = (min(tot_m_before, tot_t_before) / tot_t_before) if tot_t_before else 0.0
+    total_excess = min(tot_m_during, tot_t_during) - rate_before_all * tot_t_during
 
     result: dict[str, Any] = {}
     best: dict | None = None
@@ -277,9 +317,10 @@ def rank_breakdown(turn_rows: Iterable[dict], match_rows: Iterable[dict], *,
             n_d, n_b = t["during"], t["before"]
             if n_d <= 0:
                 continue
-            r_d = min(m["during"], n_d) / n_d
+            m_d = min(m["during"], n_d)
+            r_d = m_d / n_d
             r_b = (min(m["before"], n_b) / n_b) if n_b else rate_before_all
-            excess = m["during"] - r_b * n_d
+            excess = m_d - r_b * n_d
             share = (excess / total_excess) if total_excess > 0 else 0.0
             share = max(0.0, min(1.0, share))
             entries.append({
@@ -308,26 +349,26 @@ _DIM_WORDS = {"model": "on {v}", "runtime_version": "on version {v}",
 
 
 def _pct(rate: float | None) -> str:
-    try:
-        return f"{float(rate or 0.0) * 100:.0f}%"
-    except (TypeError, ValueError):
-        return "0%"
+    val = _finite_float(rate, 0.0)
+    return f"{val * 100:.0f}%"
 
 
 def _since_words(opened_at_ms: int | None, now_ms: int | None = None) -> str:
-    try:
-        opened = int(opened_at_ms or 0)
-    except (TypeError, ValueError):
-        opened = 0
+    opened = _parse_int(opened_at_ms) or 0
     if not opened:
         return "today"
-    now = int(now_ms or time.time() * 1000)
+    now_parsed = _parse_int(now_ms)
+    now = now_parsed if now_parsed is not None else int(time.time() * 1000)
     age_days = (now - opened) / _DAY_MS
     if age_days < 1:
         return "today"
+    try:
+        opened_dt = _dt.datetime.fromtimestamp(opened / 1000, tz=_dt.timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "today"
     if age_days < 7:
-        return "since " + _dt.datetime.fromtimestamp(opened / 1000, tz=_dt.timezone.utc).strftime("%A")
-    return "since " + _dt.datetime.fromtimestamp(opened / 1000, tz=_dt.timezone.utc).strftime("%b %d")
+        return "since " + opened_dt.strftime("%A")
+    return "since " + opened_dt.strftime("%b %d")
 
 
 def issue_headline(issue: dict, now_ms: int | None = None) -> str:
@@ -346,7 +387,8 @@ def issue_headline(issue: dict, now_ms: int | None = None) -> str:
         except Exception:  # noqa: BLE001
             bd = {}
     top = bd.get("top") if isinstance(bd, dict) else None
-    if isinstance(top, dict) and top.get("value") and top.get("share", 0) >= 0.2:
+    top_share = _finite_float(top.get("share"), 0.0) if isinstance(top, dict) else 0.0
+    if isinstance(top, dict) and top.get("value") and top_share >= 0.2:
         tmpl = _DIM_WORDS.get(str(top.get("dim") or ""), "on {v}")
         head += ", mostly " + tmpl.format(v=str(top.get("value"))[:48])
     return head + "."
