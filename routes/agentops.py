@@ -71,7 +71,7 @@ def api_agentops_scorecard():
     """Every AgentOps figure over one window, from the same slice the alert
     evaluator reads, so a number here is the number a rule fires on."""
     try:
-        window = int(str(request.args.get("window") or "60").rstrip("m"))
+        window = int(str(request.args.get("window") or "60").strip().lower().rstrip("m"))
     except (TypeError, ValueError):
         window = 60
     window = max(1, min(window, MAX_WINDOW_MINUTES))
@@ -113,7 +113,10 @@ def api_ground_truth_post():
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return jsonify({"error": "Send a JSON object with a session_id."}), 400
-    sid = str(body.get("session_id") or "").strip()
+    raw_sid = body.get("session_id")
+    if not isinstance(raw_sid, str):
+        return jsonify({"error": "session_id is required (at most 256 characters)."}), 400
+    sid = raw_sid.strip()
     if not sid or len(sid) > 256:
         return jsonify({"error": "session_id is required (at most 256 characters)."}), 400
     try:
@@ -121,12 +124,15 @@ def api_ground_truth_post():
         first_pass = _flag(body, "first_pass")
     except ValueError as e:
         return jsonify({"error": f"{e.args[0]} must be true or false."}), 400
-    if correct is None and first_pass is None and not body.get("label"):
-        return jsonify({"error": "Send at least one of correct, first_pass or label."}), 400
     record = {"session_id": sid, "correct": correct, "first_pass": first_pass}
     for k in ("label", "source", "note", "external_id"):
         if body.get(k) is not None:
-            record[k] = str(body.get(k))
+            if not isinstance(body.get(k), str):
+                return jsonify({"error": f"{k} must be a string."}), 400
+            record[k] = body.get(k)
+    label_val = (record.get("label") or "").strip()
+    if correct is None and first_pass is None and not label_val:
+        return jsonify({"error": "Send at least one of correct, first_pass or label."}), 400
     result = _ls_call("ingest_ground_truth", record=record)
     if not isinstance(result, dict):
         return jsonify({
@@ -153,8 +159,10 @@ def api_ground_truth_list():
     if runtime:
         kwargs["runtime"] = runtime
     rows = _ls_call("query_ground_truth", **kwargs)
+    store_available = isinstance(rows, list)
+    reports = rows if store_available else []
     return jsonify({
-        "reports": rows or [],
-        "count": len(rows or []),
-        "store_available": rows is not None,
+        "reports": reports,
+        "count": len(reports),
+        "store_available": store_available,
     })
