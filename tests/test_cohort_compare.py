@@ -115,6 +115,18 @@ class TestFilters:
         assert session_matches(v, {"since": "2026-09-01", "until": "2026-09-03"})
         assert not session_matches(v, {"since": "2026-09-03"})
         assert not session_matches(v, {"until": "2026-09-01"})
+        # Date-only until includes same-day sessions; missing started_at does not leak in.
+        midday = _view("s2", started="2026-09-02T10:30:00")
+        assert session_matches(midday, {"since": "2026-09-02", "until": "2026-09-02"})
+        assert not session_matches(midday, {"until": "2026-09-02T09:00:00"})
+        dateless = _view("s3", started="")
+        assert not session_matches(dateless, {"since": "2026-09-01"})
+        assert not session_matches(dateless, {"until": "2026-09-02"})
+
+    def test_windows_cwd_extracts_repo_name(self):
+        from clawmetry.cohort_compare import session_view
+        assert session_view({"session_id": "s1", "cwd": r"C:\Users\dev\my-repo\\"})["repo"] == "my-repo"
+        assert session_view({"session_id": "s2", "cwd": r"C:\Users\dev\my-repo"})["repo"] == "my-repo"
 
 
 class TestDeltas:
@@ -132,6 +144,22 @@ class TestDeltas:
         d = signed_deltas({"cost": 0.0, "steps": None}, {"cost": 3.0, "steps": 4}, ("cost", "steps"), ())
         assert d["cost"]["pct"] is None and d["cost"]["favorable"] is False
         assert "steps" not in d
+
+    def test_nonfinite_metrics_are_skipped_in_deltas_and_session_view(self):
+        from clawmetry.cohort_compare import session_view, signed_deltas
+        d = signed_deltas(
+            {"cost": float("nan"), "tokens": float("inf"), "ok": 2.0},
+            {"cost": 1.0, "tokens": float("inf"), "ok": 1.0},
+            ("cost", "tokens", "ok"), (),
+        )
+        assert list(d.keys()) == ["ok"]
+        sv = session_view({
+            "session_id": "s1", "cost_usd": float("nan"),
+            "total_tokens": float("inf"), "steps": True,
+            "metadata": {"tokenSplit": {"output": 500}},
+        })
+        assert sv["cost_usd"] == 0.0 and sv["tokens"] == 0 and sv["steps"] == 0
+        assert sv["cache_read"] is None and sv["input_tokens"] is None
 
     def test_run_compare_uses_the_same_rule(self):
         """/api/run-compare's deltas are the shared helper, so a green cell
@@ -177,6 +205,16 @@ class TestStats:
                          signals_available=True)
         assert s["signals"] == {"frustration": 0.5}
         assert s["frustration_rate"] == 0.5
+
+    def test_done_rate_never_exceeds_one_with_git_linked_unknown_sessions(self):
+        from clawmetry.cohort_compare import cohort_stats, session_view
+        views = [
+            session_view({"session_id": "s1", "outcome": "success", "git_commits_linked": 1}),
+            session_view({"session_id": "s2", "outcome": "unknown", "git_commits_linked": 2}),
+        ]
+        s = cohort_stats(views)
+        assert s["done"] == 2 and s["coverage"]["finished"] == 2
+        assert s["done_rate"] == 1.0
 
 
 class TestVerdict:
@@ -424,6 +462,15 @@ class TestCompareRoute:
         assert body["comparability"]["comparable"] is False
         assert body["comparability"]["warnings"][0]["dimension"] == "repo"
 
+    def test_earliest_since_converts_offset_aware_iso_to_utc(self):
+        from routes.cohort import _earliest_since
+        now = datetime.now(timezone.utc)
+        target_utc = (now - timedelta(days=45)).replace(hour=7, minute=0, second=0, microsecond=0)
+        offset_str = (target_utc - timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%S-07:00")
+        assert _earliest_since([{"since": offset_str}]) == target_utc.strftime("%Y-%m-%dT%H:%M:%S")
+        plus_str = (target_utc + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%dT%H:%M:%S+05:30")
+        assert _earliest_since([{"since": plus_str}]) == target_utc.strftime("%Y-%m-%dT%H:%M:%S")
+
 
 @pytest.fixture
 def feature_ok_runtime_blocked(enforce, monkeypatch):
@@ -653,6 +700,47 @@ class TestStoreReads:
         body = store.query_similar_sessions(session_id="goose:quiet")
         assert body["neighbours"] == []
         assert body["coverage"] == "no tool stream exposed by goose"
+
+    def test_cohort_sessions_date_only_until_includes_same_day_and_excludes_dateless(self, fresh_store):
+        ls, store = fresh_store
+        _seed_sessions(store, [
+            {"session_id": "openclaw-same-day", "node_id": "n1",
+             "started_at": "2026-09-02T10:30:00", "last_active_at": "2026-09-02T10:30:00"},
+            {"session_id": "openclaw-next-day", "node_id": "n1",
+             "started_at": "2026-09-03T00:00:01", "last_active_at": "2026-09-03T00:00:01"},
+            {"session_id": "openclaw-dateless", "node_id": "n1",
+             "started_at": "", "last_active_at": ""},
+        ])
+        store.flush()
+        rows = store.query_cohort_sessions(until="2026-09-02")
+        assert [r["session_id"] for r in rows] == ["openclaw-same-day"]
+
+    def test_similar_sessions_prioritizes_same_runtime_for_openclaw_and_underscore_prefixes(self, fresh_store):
+        from clawmetry.cohort_queries import similar_sessions
+        ls, store = fresh_store
+        day = datetime.now(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d")
+        _seed_sessions(store, [
+            {"session_id": "openclaw-target", "node_id": "n1", "started_at": f"{day}T09:00:00", "last_active_at": f"{day}T09:00:00"},
+            {"session_id": "openclaw-twin", "node_id": "n1", "started_at": f"{day}T09:01:00", "last_active_at": f"{day}T09:01:00"},
+            {"session_id": "goose:newer", "node_id": "n1", "started_at": f"{day}T23:59:00", "last_active_at": f"{day}T23:59:00"},
+            {"session_id": "claude_code:t1", "node_id": "n1", "started_at": f"{day}T09:00:00", "last_active_at": f"{day}T09:00:00"},
+            {"session_id": "claude_code:t2", "node_id": "n1", "started_at": f"{day}T09:01:00", "last_active_at": f"{day}T09:01:00"},
+            {"session_id": "claudeXcode:newer", "node_id": "n1", "started_at": f"{day}T23:59:00", "last_active_at": f"{day}T23:59:00"},
+        ])
+        events = (
+            _tool_events("openclaw-target", ["Read", "Edit"], day)
+            + _tool_events("openclaw-twin", ["Read", "Edit"], day)
+            + _tool_events("goose:newer", ["Read", "Edit"], day)
+            + _tool_events("claude_code:t1", ["Read", "Edit"], day)
+            + _tool_events("claude_code:t2", ["Read", "Edit"], day)
+            + _tool_events("claudeXcode:newer", ["Read", "Edit"], day)
+        )
+        store.ingest_many(events)
+        store.flush()
+        sim_oc = similar_sessions(store, session_id="openclaw-target", window_days=30, limit=5, max_candidates=1)
+        assert [n["session_id"] for n in sim_oc["neighbours"]] == ["openclaw-twin"]
+        sim_cc = similar_sessions(store, session_id="claude_code:t1", window_days=30, limit=5, max_candidates=1)
+        assert [n["session_id"] for n in sim_cc["neighbours"]] == ["claude_code:t2"]
 
     def test_daemon_dispatch_shape_and_allowlist(self):
         import routes.local_query as lq

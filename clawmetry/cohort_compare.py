@@ -35,10 +35,14 @@ with fixture rows; ``clawmetry/cohort_queries.py`` owns store access and
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # ── Filters ────────────────────────────────────────────────────────────────
 
@@ -174,16 +178,17 @@ def describe_filter(f: dict) -> str:
 # ── Session rows ───────────────────────────────────────────────────────────
 
 def _num(v: Any, default: float = 0.0) -> float:
+    if v is None or isinstance(v, bool):
+        return default
     try:
-        if v is None:
-            return default
-        return float(v)
+        val = float(v)
     except (TypeError, ValueError):
         return default
+    return val if math.isfinite(val) else default
 
 
 def _repo_of(cwd: Any) -> str:
-    s = str(cwd or "").strip().rstrip("/")
+    s = str(cwd or "").strip().replace("\\", "/").rstrip("/")
     if not s:
         return ""
     return s.rsplit("/", 1)[-1] or s
@@ -239,6 +244,7 @@ def session_view(row: dict) -> dict:
     git_links = row.get("git_commits_linked")
     done = bool(git_links) if git_links is not None else (outcome == "success")
     signals = row.get("signals")
+    has_cache_split = split.get("cacheRead") is not None or split.get("input") is not None
     return {
         "session_id": str(row.get("session_id") or ""),
         "title": row.get("title") or "",
@@ -254,8 +260,8 @@ def session_view(row: dict) -> dict:
         "steps": int(_num(steps)) if steps is not None else None,
         "tool_results": int(_num(tool_results)) if tool_results is not None else None,
         "tool_errors": int(_num(tool_errors)) if tool_errors is not None else None,
-        "cache_read": int(_num(split.get("cacheRead"))) if split else None,
-        "input_tokens": int(_num(split.get("input"))) if split else None,
+        "cache_read": int(_num(split.get("cacheRead"))) if has_cache_split else None,
+        "input_tokens": int(_num(split.get("input"))) if has_cache_split else None,
         "outcome": outcome,
         "done": done,
         "done_basis": "git_commit" if git_links is not None else "outcome",
@@ -265,7 +271,14 @@ def session_view(row: dict) -> dict:
 
 
 def _ts_key(s: str) -> str:
-    return (s or "")[:19].replace(" ", "T")
+    return (s or "").strip()[:19].replace(" ", "T")
+
+
+def _ts_upper_key(s: str) -> str:
+    k = _ts_key(s)
+    if _DATE_ONLY_RE.match(k):
+        return f"{k}T23:59:59"
+    return k
 
 
 def session_matches(view: dict, f: dict) -> bool:
@@ -278,9 +291,13 @@ def session_matches(view: dict, f: dict) -> bool:
             want_prompt.lower()):
         return False
     st = _ts_key(view.get("started_at") or "")
-    if f.get("since") and st and st < _ts_key(f["since"]):
+    since = f.get("since")
+    until = f.get("until")
+    if (since or until) and not st:
         return False
-    if f.get("until") and st and st > _ts_key(f["until"]):
+    if since and st < _ts_key(since):
+        return False
+    if until and st > _ts_upper_key(until):
         return False
     return True
 
@@ -307,7 +324,7 @@ def cohort_stats(views: list[dict], *, signals_available: bool = False) -> dict:
     mix = Counter(v["outcome"] for v in views)
     outcome_mix = {k: int(mix.get(k, 0)) for k in OUTCOME_KEYS if mix.get(k, 0)}
     finished = [v for v in views
-                if v["outcome"] not in ("ongoing", "waiting", "unknown")]
+                if v["done"] or v["outcome"] not in ("ongoing", "waiting", "unknown")]
     failures = sum(1 for v in views if v["outcome"] in FAILURE_OUTCOMES)
     done = sum(1 for v in views if v["done"])
     done_basis = "git_commit" if any(v["done_basis"] == "git_commit" for v in views) else "outcome"
@@ -373,8 +390,10 @@ def signed_deltas(a: dict, b: dict, lower_better: tuple, higher_better: tuple) -
         if isinstance(va, bool) or isinstance(vb, bool):
             continue
         try:
+            if not (math.isfinite(float(va)) and math.isfinite(float(vb))):
+                continue
             absd = vb - va
-        except TypeError:
+        except (TypeError, ValueError):
             continue
         pct = (absd / va * 100.0) if va not in (0, 0.0) else None
         lower = key in lower_better
