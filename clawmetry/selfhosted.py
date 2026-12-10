@@ -78,9 +78,8 @@ def api_tokens() -> list[str]:
 
 def check_api_key(key) -> bool:
     """Constant-time membership check of ``key`` against CLAWMETRY_API_TOKENS."""
-    if not key:
+    if not isinstance(key, str) or not key:
         return False
-    key = str(key)
     ok = False
     for token in api_tokens():
         # No early exit — compare every configured token.
@@ -101,16 +100,22 @@ def check_admin_basic_auth(header_value) -> bool:
     user, password = admin_credentials()
     if not user or not password:
         return False
-    if not header_value or not str(header_value).startswith("Basic "):
+    if not isinstance(header_value, str):
+        return False
+    parts = header_value.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "basic":
         return False
     try:
-        decoded = base64.b64decode(str(header_value)[6:]).decode("utf-8")
-        got_user, _, got_pass = decoded.partition(":")
+        raw = base64.b64decode(parts[1].encode("ascii"), validate=True)
+        decoded = raw.decode("utf-8")
     except Exception:
         return False
-    return hmac.compare_digest(got_user, user) and hmac.compare_digest(
-        got_pass, password
-    )
+    got_user, sep, got_pass = decoded.partition(":")
+    if not sep:
+        return False
+    user_ok = hmac.compare_digest(got_user, user)
+    pass_ok = hmac.compare_digest(got_pass, password)
+    return bool(user_ok & pass_ok)
 
 
 def check_admin_or_token(request) -> bool:
@@ -166,6 +171,7 @@ def route_carries_own_auth(endpoint) -> bool:
 
 # ── Optional license/version ping (off by default) ──────────────────────────
 
+_ping_lock = threading.Lock()
 _ping_thread_started = False
 
 
@@ -214,7 +220,7 @@ def _license_ping_loop() -> None:
                 headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - https literal
-                resp.read()
+                resp.read(4096)
         except Exception as exc:
             log.debug("license ping failed: %s", exc)
         time.sleep(_LICENSE_PING_INTERVAL_S)
@@ -228,13 +234,14 @@ def maybe_start_license_ping() -> bool:
     the ping thread was started.
     """
     global _ping_thread_started
-    if _ping_thread_started:
+    with _ping_lock:
+        if _ping_thread_started:
+            return True
+        if not _env_truthy("CLAWMETRY_LICENSE_PING"):
+            return False
+        t = threading.Thread(
+            target=_license_ping_loop, daemon=True, name="selfhosted-license-ping"
+        )
+        t.start()
+        _ping_thread_started = True
         return True
-    if not _env_truthy("CLAWMETRY_LICENSE_PING"):
-        return False
-    t = threading.Thread(
-        target=_license_ping_loop, daemon=True, name="selfhosted-license-ping"
-    )
-    t.start()
-    _ping_thread_started = True
-    return True
