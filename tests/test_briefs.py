@@ -384,3 +384,56 @@ def test_narrator_has_a_brief_prompt():
     from clawmetry import narrator
     assert "brief" in narrator._PROMPTS
     assert "—" not in narrator._PROMPTS["brief"]
+
+
+def test_dow_stepped_cron_does_not_double_fire_sunday_via_alias_7():
+    # Day-of-week alias 7 (Sunday) must not cause 1/2 or 1/3 to spill onto
+    # Sunday (0) right next to Monday (1).
+    assert br.parse_cron("0 9 * * 1/2")[4] == {1, 3, 5}
+    assert br.parse_cron("0 9 * * 1/3")[4] == {1, 4}
+    assert br.parse_cron("0 9 * * 7/2")[4] == {0, 2, 4, 6}
+    # Explicit Sunday 7 and explicit ranges ending in 7 still work.
+    assert br.parse_cron("0 9 * * 7")[4] == {0}
+    assert br.parse_cron("0 9 * * 5-7")[4] == {0, 5, 6}
+
+
+def test_is_due_and_table_text_guard_out_of_range_and_malformed_inputs():
+    now = dt.datetime(2026, 9, 7, 9, 0, 20, tzinfo=UTC)
+    assert br.is_due({"enabled": True, "cron_expr": "0 9 * * 1", "last_run_at": 10**20}, now) is True
+    assert br.is_due({"enabled": True, "cron_expr": "0 9 * * 1", "last_run_at": True}, now) is True
+
+    assert br.table_text([None]) == "(no rows)"
+    txt = br.table_text([None, {"a": 1}, {"a": 2}], limit=-1)
+    assert txt.splitlines()[0] == "a"
+    assert "1" in txt and "... 1 more rows" in txt
+
+
+def test_brief_routes_report_503_when_store_is_unavailable(monkeypatch):
+    from flask import Flask
+    import routes.signals as rs
+
+    called = []
+
+    def fake_ls_call(method, **kw):
+        called.append(method)
+        return None
+
+    monkeypatch.setattr(rs, "_ls_call", fake_ls_call)
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    app.register_blueprint(rs.bp_signals)
+    client = app.test_client()
+
+    r_del = client.delete("/api/briefs/b1")
+    assert r_del.status_code == 503
+    assert r_del.get_json()["error"] == "store unavailable"
+
+    r_run = client.post("/api/briefs/b1/run", json={})
+    assert r_run.status_code == 503
+    assert r_run.get_json()["error"] == "store unavailable"
+
+    called.clear()
+    r_save = client.post("/api/briefs", json={"title": "Costs", "question": "q", "cron_expr": "0 9 * * 1"})
+    assert r_save.status_code == 503
+    assert r_save.get_json()["error"] == "store unavailable"
+    assert "upsert_brief" not in called

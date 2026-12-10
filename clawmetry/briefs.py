@@ -82,8 +82,9 @@ _BUILTIN_SQL = {
 _FIELD_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 
 
-def _parse_field(field: str, lo: int, hi: int) -> set[int]:
+def _parse_field(field: str, lo: int, hi: int, *, step_hi: int | None = None) -> set[int]:
     out: set[int] = set()
+    upper_step = hi if step_hi is None else step_hi
     for part in str(field).split(","):
         part = part.strip()
         if not part:
@@ -95,14 +96,16 @@ def _parse_field(field: str, lo: int, hi: int) -> set[int]:
             if step <= 0:
                 raise ValueError("cron step must be positive")
         if part == "*":
-            a, b = lo, hi
+            a, b = lo, upper_step
         elif "-" in part:
             a_s, b_s = part.split("-", 1)
             a, b = int(a_s), int(b_s)
         else:
             a = b = int(part)
             if step > 1:
-                b = hi
+                if step_hi is not None and a == hi:
+                    a = lo
+                b = upper_step
         if a < lo or b > hi or a > b:
             raise ValueError(f"cron value out of range: {part}")
         out.update(range(a, b + 1, step))
@@ -116,8 +119,8 @@ def parse_cron(expr: str) -> tuple[set[int], set[int], set[int], set[int], set[i
     if len(parts) != 5:
         raise ValueError("cron expression needs five fields")
     sets = []
-    for raw, (lo, hi) in zip(parts, _FIELD_RANGES):
-        sets.append(_parse_field(raw, lo, hi))
+    for idx, (raw, (lo, hi)) in enumerate(zip(parts, _FIELD_RANGES)):
+        sets.append(_parse_field(raw, lo, hi, step_hi=6 if idx == 4 else None))
     dow = sets[4]
     if 7 in dow:
         dow.discard(7)
@@ -170,13 +173,13 @@ def is_due(brief: dict, now: _dt.datetime) -> bool:
     except ValueError:
         return False
     last = brief.get("last_run_at")
-    if last:
+    if last and not isinstance(last, bool):
         try:
             last_dt = _dt.datetime.fromtimestamp(int(last) / 1000, tz=_dt.timezone.utc)
             now_utc = (now if now.tzinfo else now.astimezone()).astimezone(_dt.timezone.utc)
             if last_dt.replace(second=0, microsecond=0) == now_utc.replace(second=0, microsecond=0):
                 return False
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, OSError):
             pass
     return True
 
@@ -268,14 +271,22 @@ def _execute(sql: str, store) -> tuple[list[dict], str | None]:
 def table_text(rows: list[dict], limit: int = _MAX_ROWS_IN_POST) -> str:
     """A plain-text table of the first rows, for a channel that has no
     model to narrate them."""
-    if not rows:
+    dict_rows = [r for r in (rows or []) if isinstance(r, dict)]
+    if not dict_rows:
         return "(no rows)"
-    cols = list(rows[0].keys())[:8]
+    if isinstance(limit, bool):
+        cap = _MAX_ROWS_IN_POST
+    else:
+        try:
+            cap = max(1, int(limit))
+        except (TypeError, ValueError, OverflowError):
+            cap = _MAX_ROWS_IN_POST
+    cols = list(dict_rows[0].keys())[:8]
     lines = [" | ".join(str(c) for c in cols)]
-    for r in rows[:limit]:
+    for r in dict_rows[:cap]:
         lines.append(" | ".join(str(r.get(c, ""))[:32] for c in cols))
-    if len(rows) > limit:
-        lines.append(f"... {len(rows) - limit} more rows")
+    if len(dict_rows) > cap:
+        lines.append(f"... {len(dict_rows) - cap} more rows")
     return "\n".join(lines)
 
 

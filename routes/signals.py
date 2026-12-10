@@ -305,7 +305,13 @@ def api_signal_issue_status(issue_id):
     shifts again later; ``ignored`` keeps it silent until reopened here."""
     if not _origin_ok():
         return jsonify({"ok": False, "error": "cross-origin request refused"}), 403
-    body = request.get_json(silent=True) or {}
+    raw_body = request.get_json(silent=True)
+    if raw_body is None:
+        body = {}
+    elif not isinstance(raw_body, dict):
+        return jsonify({"ok": False, "error": "body must be an object"}), 400
+    else:
+        body = raw_body
     status = str(body.get("status") or "").strip().lower()
     if status not in ("open", "resolved", "ignored"):
         return jsonify({"ok": False, "error": "status must be open, resolved or ignored"}), 400
@@ -362,7 +368,9 @@ def api_briefs_save():
     if err:
         return jsonify({"ok": False, "error": err}), 400
     store = _ProxyStore()
-    existing = store.list_briefs() or []
+    existing = store.list_briefs()
+    if existing is None:
+        return jsonify({"ok": False, "error": "store unavailable"}), 503
     if not any(b.get("id") == brief["id"] for b in existing if isinstance(b, dict)) \
             and len(existing) >= _briefs.BRIEFS_MAX:
         return jsonify({"ok": False, "error": f"this node already has {_briefs.BRIEFS_MAX} briefs",
@@ -379,7 +387,9 @@ def api_briefs_delete(brief_id):
         return jsonify({"ok": False, "error": "cross-origin request refused"}), 403
     store = _ProxyStore()
     if not store.get_brief(brief_id=str(brief_id)[:64]):
-        return jsonify({"ok": False, "error": "no such brief"}), 404
+        code = 503 if store.unavailable else 404
+        return jsonify({"ok": False, "error": "store unavailable" if store.unavailable
+                        else "no such brief"}), code
     ok = store.delete_brief(brief_id=str(brief_id)[:64])
     return jsonify({"ok": bool(ok)}), (200 if ok else 503)
 
@@ -394,7 +404,9 @@ def api_briefs_run(brief_id):
     store = _ProxyStore()
     brief = store.get_brief(brief_id=str(brief_id)[:64])
     if not brief:
-        return jsonify({"ok": False, "error": "no such brief"}), 404
+        code = 503 if store.unavailable else 404
+        return jsonify({"ok": False, "error": "store unavailable" if store.unavailable
+                        else "no such brief"}), code
     res = _briefs.run_brief(brief, store)
     store.mark_brief_run(brief_id=brief["id"], status=res.get("status") or "failed",
                          error=res.get("error"))
