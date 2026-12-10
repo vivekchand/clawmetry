@@ -539,3 +539,224 @@ def test_dollars_per_done_respects_min_sessions():
                  outcome_counts={"success": 1, "failed": 1},
                  window_spend_usd=100.0)
     assert alert_evaluator.evaluate([rule], [], {}, q) == []
+
+
+# ── 9. cooldown=0, UTC ordering, malformed/non-finite guards ──────────────────
+
+
+def test_zero_cooldown_fires_on_distinct_subsequent_event_while_deduping_same():
+    """Explicit cooldown_sec=0 disables the time lockout instead of falling
+    back to DEFAULT_COOLDOWN_SEC (3600s), while last_event_id dedup still
+    suppresses repeats of the same triggering event."""
+    rule = _rule(
+        "r-zero-cd",
+        type="count_over_threshold",
+        event_type="error",
+        threshold=2,
+        window_sec=60,
+        cooldown_sec=0,
+    )
+    memo = {}
+    batch1 = _events("error", [0, 5])
+    first = alert_evaluator.evaluate([rule], batch1, memo)
+    assert len(first) == 1
+    assert first[0]["event"]["id"] == "error-1-5"
+
+    # Re-evaluating the same triggering event is still suppressed by event-id dedup.
+    assert alert_evaluator.evaluate([rule], batch1, memo) == []
+
+    # A distinct subsequent batch fires immediately when cooldown_sec is 0.
+    batch2 = _events("error", [10, 15], base_ts="2026-05-13T04:01:00+00:00")
+    for idx, ev in enumerate(batch2):
+        ev["id"] = f"error-next-{idx}"
+    second = alert_evaluator.evaluate([rule], batch2, memo)
+    assert len(second) == 1
+    assert second[0]["event"]["id"] == "error-next-1"
+
+
+def test_malformed_non_dict_rules_and_events_do_not_crash_valid_siblings():
+    valid_rule = _rule(
+        "r-ok",
+        type="count_over_threshold",
+        event_type="error",
+        threshold=1,
+        window_sec=60,
+        cooldown_sec=0,
+    )
+    valid_event = {
+        "id": "e-ok",
+        "event_type": "error",
+        "ts": "2026-05-13T04:00:00+00:00",
+        "data": {},
+    }
+    matches = alert_evaluator.evaluate(
+        [None, "bad-rule", valid_rule],
+        [None, "bad-event", valid_event],
+        {},
+    )
+    assert len(matches) == 1
+    assert matches[0]["rule"]["id"] == "r-ok"
+    assert matches[0]["event"]["id"] == "e-ok"
+
+
+def test_mixed_timezone_offsets_sort_in_utc_order_for_windows():
+    """ISO timestamps with different offsets must sort by UTC instant, not
+    lexicographically, so rolling windows neither mis-attribute nor include
+    events from outside the window."""
+    rule = _rule(
+        "r-tz",
+        type="count_over_threshold",
+        event_type="error",
+        threshold=3,
+        window_sec=30,
+        cooldown_sec=0,
+    )
+    # 04:00:00+02:00 is 02:00:00Z, five minutes before the two 02:05Z events.
+    spread = [
+        {"id": "early-offset", "event_type": "error",
+         "ts": "2026-05-13T04:00:00+02:00", "data": {}},
+        {"id": "later-1", "event_type": "error",
+         "ts": "2026-05-13T02:05:00Z", "data": {}},
+        {"id": "later-2", "event_type": "error",
+         "ts": "2026-05-13T02:05:10Z", "data": {}},
+    ]
+    assert alert_evaluator.evaluate([rule], spread, {}) == []
+
+    # When all three truly fall inside 30s UTC, the latest UTC event triggers.
+    clustered = [
+        {"id": "early-offset", "event_type": "error",
+         "ts": "2026-05-13T04:00:00+02:00", "data": {}},
+        {"id": "mid-utc", "event_type": "error",
+         "ts": "2026-05-13T02:00:10Z", "data": {}},
+        {"id": "late-utc", "event_type": "error",
+         "ts": "2026-05-13T02:00:20Z", "data": {}},
+    ]
+    matches = alert_evaluator.evaluate([rule], clustered, {})
+    assert len(matches) == 1
+    assert matches[0]["event"]["id"] == "late-utc"
+
+
+def test_error_rate_and_tool_pattern_tolerate_non_string_fields():
+    err_rule = _rule(
+        "r-err-int-status",
+        type="error_rate",
+        threshold=0.5,
+        window_sec=60,
+        cooldown_sec=0,
+    )
+    events = [
+        {"id": "e1", "event_type": "http", "ts": "2026-05-13T04:00:00Z",
+         "data": {"status": 200}},
+        {"id": "e2", "event_type": "http", "ts": "2026-05-13T04:00:01Z",
+         "data": {"status": 201}},
+        {"id": "e3", "event_type": "error", "ts": "2026-05-13T04:00:02Z",
+         "data": {"status": 500}},
+        {"id": "e4", "event_type": "error", "ts": "2026-05-13T04:00:03Z",
+         "data": {}},
+        {"id": "e5", "event_type": "error", "ts": "2026-05-13T04:00:04Z",
+         "data": {}},
+    ]
+    matches = alert_evaluator.evaluate([err_rule], events, {})
+    assert len(matches) == 1
+    assert matches[0]["metadata"]["errors"] == 3
+    assert matches[0]["metadata"]["total"] == 5
+
+    tool_rule = _rule(
+        "r-tool-int-name",
+        type="tool_call_pattern",
+        tool_name="exec",
+        cooldown_sec=0,
+    )
+    tool_events = [
+        {"id": "t1", "event_type": "tool", "ts": "2026-05-13T04:00:00Z",
+         "data": {"tool_name": 123}},
+        {"id": "t2", "event_type": "tool", "ts": "2026-05-13T04:00:01Z",
+         "data": {"tool_name": "exec"}},
+    ]
+    tool_matches = alert_evaluator.evaluate([tool_rule], tool_events, {})
+    assert len(tool_matches) == 1
+    assert tool_matches[0]["event"]["id"] == "t2"
+
+
+def test_non_finite_and_bool_thresholds_or_metrics_never_fail_open():
+    q = _quality(
+        eval_count=10,
+        eval_avg=1.0,
+        classified_total=10,
+        failed_count=5,
+        outcome_counts={"success": 5, "failed": 5},
+        window_spend_usd=100.0,
+    )
+    q["session_duration_p95_sec"] = 600.0
+    q["timed_sessions"] = 5
+    sig_win = {"turns": 50, "matches": 25, "rate": 0.5, "window_minutes": 60}
+
+    for bad_thr in (float("nan"), float("inf"), float("-inf"), "NaN", "inf", True, False):
+        rules = [
+            _rule("r-eval", alert_type="eval_score_below", threshold=bad_thr, cooldown_sec=0),
+            _rule("r-fail", alert_type="outcome_failure_rate", threshold=bad_thr, cooldown_sec=0),
+            _rule("r-dpd", alert_type="dollars_per_done_above", threshold=bad_thr, cooldown_sec=0),
+            _rule("r-lat", alert_type="latency_p95_above", threshold=bad_thr, cooldown_sec=0),
+            _rule("r-sig", alert_type="signal_rate_above", signal="frustration", threshold=bad_thr, cooldown_sec=0),
+            _rule("r-cv", type="cost_velocity", threshold=bad_thr, window_sec=60, cooldown_sec=0),
+        ]
+        ev = [{"id": "c1", "event_type": "tool", "ts": "2026-05-13T04:00:00Z", "cost_usd": 10.0}]
+        assert alert_evaluator.evaluate(
+            rules, ev, {}, q, signals={"r-sig": sig_win}
+        ) == []
+
+    # Non-finite measured values in quality / signal slices must not fail open.
+    nan_q = _quality(
+        eval_count=10,
+        eval_avg=float("nan"),
+        classified_total=10,
+        failed_count=5,
+        outcome_counts={"success": 5, "failed": 5},
+        window_spend_usd=float("nan"),
+    )
+    nan_q["failure_rate"] = float("nan")
+    nan_q["session_duration_p95_sec"] = float("nan")
+    nan_q["timed_sessions"] = 5
+    nan_sig = {"turns": 50, "matches": 25, "rate": float("nan"), "window_minutes": 60}
+    rules = [
+        _rule("r-eval", alert_type="eval_score_below", threshold=3, cooldown_sec=0),
+        _rule("r-fail", alert_type="outcome_failure_rate", threshold=20, cooldown_sec=0),
+        _rule("r-dpd", alert_type="dollars_per_done_above", threshold=5, cooldown_sec=0),
+        _rule("r-lat", alert_type="latency_p95_above", threshold=5, cooldown_sec=0),
+        _rule("r-sig", alert_type="signal_rate_above", signal="frustration", threshold=0.1, cooldown_sec=0),
+    ]
+    assert alert_evaluator.evaluate(
+        rules, [], {}, nan_q, signals={"r-sig": nan_sig}
+    ) == []
+
+
+def test_quality_window_minutes_clamps_positive_and_flattens_config_fields():
+    seen_windows = []
+
+    def quality_for(window_minutes, runtime):
+        seen_windows.append(window_minutes)
+        return _quality(eval_count=4, eval_avg=2.0, window_minutes=window_minutes)
+
+    r_zero = _rule("r-w0", alert_type="eval_score_below", threshold=3, window_minutes=0, cooldown_sec=0)
+    r_neg = _rule("r-wn", alert_type="eval_score_below", threshold=3, window_minutes=-15, cooldown_sec=0)
+    matches = alert_evaluator.evaluate([r_zero, r_neg], [], {}, quality_for=quality_for)
+    assert seen_windows == [1]
+    assert len(matches) == 2
+    assert all(m["metadata"]["window_minutes"] == 1 for m in matches)
+
+    flattened = alert_evaluator.flatten_condition({
+        "type": "tool_call_pattern",
+        "cooldown_sec": 30,
+        "config": {
+            "tool_name": "exec",
+            "arg_pattern": "deploy",
+            "min_severity": "critical",
+            "cooldown_sec": 999,
+            "error_event_types": ["tool_timeout"],
+        },
+    })
+    assert flattened["tool_name"] == "exec"
+    assert flattened["arg_pattern"] == "deploy"
+    assert flattened["min_severity"] == "critical"
+    assert flattened["error_event_types"] == ["tool_timeout"]
+    assert flattened["cooldown_sec"] == 30

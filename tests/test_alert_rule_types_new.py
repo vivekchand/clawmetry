@@ -140,3 +140,74 @@ def test_free_seed_rule_agent_needs_attention():
     assert seed["label"] == "Agent needs attention"
     assert set(seed["channels"]) == {"banner", "telegram"}
     assert "—" not in seed["description"] and "--" not in seed["description"]
+
+
+def test_cost_velocity_skips_non_finite_costs_and_orders_mixed_timezones():
+    # A NaN event must not poison spent into suppressing a real spike, and an
+    # Inf event must not fabricate a spike above a high threshold.
+    evs = [
+        {"id": "bad-nan", "event_type": "tool_call",
+         "ts": "2026-05-13T02:00:00Z", "cost_usd": float("nan"), "session_id": "codex:s"},
+        {"id": "bad-inf", "event_type": "tool_call",
+         "ts": "2026-05-13T02:00:05Z", "cost_usd": float("inf"), "session_id": "codex:s"},
+        # 04:00:10+02:00 == 02:00:10Z (earlier than 02:05:00Z, despite sorting later as text).
+        {"id": "old-offset", "event_type": "tool_call",
+         "ts": "2026-05-13T04:00:10+02:00", "cost_usd": 50.0, "session_id": "codex:s"},
+        {"id": "latest-utc", "event_type": "tool_call",
+         "ts": "2026-05-13T02:05:00Z", "cost_usd": 2.0, "session_id": "codex:s"},
+    ]
+    # Latest UTC event is 02:05:00Z with $2.00 inside the trailing 60s window
+    # ($2/min), while the $50 event at 02:00:10Z is nearly 5 minutes earlier.
+    fired = ae.evaluate([_rule("cv-ok", {"type": "cost_velocity", "threshold": 1.5,
+                                         "window_sec": 60})], evs, {})
+    assert len(fired) == 1
+    assert fired[0]["event"]["id"] == "latest-utc"
+    assert fired[0]["metadata"]["spent_usd"] == 2.0
+    assert fired[0]["metadata"]["usd_per_min"] == 2.0
+
+    # High threshold must not fire from the skipped Inf or out-of-window $50 event.
+    quiet = ae.evaluate([_rule("cv-hi", {"type": "cost_velocity", "threshold": 10.0,
+                                         "window_sec": 60})], evs, {})
+    assert quiet == []
+
+
+def test_attention_rule_config_min_severity_and_clamped_window_metadata():
+    # Cloud-authored rule carrying min_severity inside config is honored.
+    rule = _rule("attn-cfg", {"type": "agent_attention",
+                              "config": {"min_severity": "critical", "window_minutes": 0}})
+    assert ae.evaluate([rule], [], {}, loop_signals=[_sig("stuck_loop", sev="warning", age=10)]) == []
+    fired = ae.evaluate([rule], [], {}, loop_signals=[_sig("stuck_loop", sev="critical", age=10)])
+    assert len(fired) == 1
+    assert fired[0]["metadata"]["window_minutes"] == 1
+    assert "in 1m" in fired[0]["summary"]
+
+
+def test_daemon_slice_helper_skips_disabled_and_flattens_config_window():
+    from clawmetry import sync as _sync
+
+    class Store:
+        def __init__(self):
+            self.calls = []
+
+        def query_recent_loop_signals(self, limit=20, since_minutes=60):
+            self.calls.append(since_minutes)
+            return [{"session_id": "s"}]
+
+    # Disabled attention rule must not query the store.
+    st_disabled = Store()
+    disabled = {"id": "off", "name": "off", "enabled": False,
+                "condition_json": {"type": "agent_attention", "window_minutes": 60}}
+    assert _sync._alerts_loop_signals_slice(st_disabled, [disabled], ae) is None
+    assert st_disabled.calls == []
+
+    # Cloud-authored rule with window_minutes nested in config must pass 90m.
+    st_cfg = Store()
+    nested = _rule("nested", {"type": "agent_attention", "config": {"window_minutes": 90}})
+    rows = _sync._alerts_loop_signals_slice(st_cfg, [nested], ae)
+    assert rows == [{"session_id": "s"}] and st_cfg.calls == [90]
+
+    # Non-positive window_minutes falls back to the default instead of skipping fetch.
+    st_neg = Store()
+    neg = _rule("neg", {"type": "agent_attention", "window_minutes": -5})
+    rows_neg = _sync._alerts_loop_signals_slice(st_neg, [neg], ae)
+    assert rows_neg == [{"session_id": "s"}] and st_neg.calls == [ae.DEFAULT_ATTENTION_WINDOW_MINUTES]
