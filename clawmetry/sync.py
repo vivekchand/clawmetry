@@ -29457,9 +29457,13 @@ def _alerts_loop_signals_slice(store, rules, alert_evaluator):
     default. Never raises."""
     try:
         types = getattr(alert_evaluator, "ATTENTION_RULE_TYPES", frozenset())
+        default_win = getattr(alert_evaluator, "DEFAULT_ATTENTION_WINDOW_MINUTES", 30)
+        flatten = getattr(alert_evaluator, "flatten_condition", None)
         widest = 0
         for r in rules or []:
-            cond = r.get("condition_json") if isinstance(r, dict) else None
+            if not isinstance(r, dict) or not r.get("enabled", True):
+                continue
+            cond = r.get("condition_json")
             if isinstance(cond, str):
                 try:
                     cond = json.loads(cond)
@@ -29467,15 +29471,20 @@ def _alerts_loop_signals_slice(store, rules, alert_evaluator):
                     cond = None
             if not isinstance(cond, dict):
                 continue
+            if callable(flatten):
+                cond = flatten(cond)
             t = cond.get("type") or cond.get("alert_type")
             if t not in types:
                 continue
-            try:
-                wm = int(cond.get("window_minutes") or 0)
-            except (TypeError, ValueError):
+            raw_wm = cond.get("window_minutes")
+            if isinstance(raw_wm, bool):
                 wm = 0
-            widest = max(widest, wm or getattr(
-                alert_evaluator, "DEFAULT_ATTENTION_WINDOW_MINUTES", 30))
+            else:
+                try:
+                    wm = int(raw_wm or 0)
+                except (TypeError, ValueError, OverflowError):
+                    wm = 0
+            widest = max(widest, wm if wm > 0 else default_win)
         if widest <= 0:
             return None
         return store.query_recent_loop_signals(limit=200, since_minutes=widest) or []

@@ -47,6 +47,7 @@ broken.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -304,11 +305,11 @@ def evaluate(
     if not events:
         events = []
 
-    # Sort events oldest-first so windowed counts are deterministic and the
-    # "triggering" event is the one that crossed the threshold (not the most
-    # recent of an already-firing window). Stable sort on the ``ts`` ISO
-    # string is correct for our timestamp shape (zero-padded UTC isoformat).
-    events_chrono = sorted(events, key=lambda e: (e.get("ts") or "", e.get("id") or ""))
+    # Sort events oldest-first by parsed UTC epoch so windowed counts are
+    # deterministic even when adapters emit mixed timezone offsets, and skip
+    # non-dict entries rather than aborting evaluation for sibling rules.
+    valid_events = [e for e in events if isinstance(e, dict)]
+    events_chrono = sorted(valid_events, key=_event_sort_key)
 
     matches: list[dict[str, Any]] = []
     now = time.time()
@@ -317,7 +318,8 @@ def evaluate(
         try:
             rule = _normalise_rule(raw_rule)
         except Exception as e:
-            log.warning("alerts: skipping malformed rule %r: %s", raw_rule.get("id"), e)
+            rid_hint = raw_rule.get("id") if isinstance(raw_rule, dict) else None
+            log.warning("alerts: skipping malformed rule %r: %s", rid_hint, e)
             continue
         if not rule:
             continue
@@ -325,8 +327,11 @@ def evaluate(
             continue
         rid = rule["id"]
         memo = last_eval_state.setdefault(rid, {})
-        cooldown = float(rule.get("cooldown_sec") or DEFAULT_COOLDOWN_SEC)
-        last_fired = float(memo.get("last_fired_ts") or 0)
+        raw_cooldown = rule.get("cooldown_sec")
+        cooldown = float(DEFAULT_COOLDOWN_SEC if raw_cooldown is None else raw_cooldown)
+        last_fired = _finite_float(memo.get("last_fired_ts"))
+        if last_fired is None:
+            last_fired = 0.0
         if cooldown > 0 and (now - last_fired) < cooldown:
             # Within cooldown — skip even if matching events exist. Cooldown
             # protects channels from notification storms.
@@ -406,7 +411,8 @@ def evaluate(
 # evaluators read them. Without lifting them, a hosted-dashboard rule silently
 # ran on defaults: a signal rule lost its signal, a latency rule its window.
 CONFIG_FIELDS = ("signal", "window_minutes", "window_sec", "min_turns",
-                 "min_sessions", "tool_name", "kinds")
+                 "min_sessions", "tool_name", "arg_pattern", "kinds",
+                 "min_severity", "cooldown_sec", "error_event_types")
 
 
 def flatten_condition(cond: dict[str, Any]) -> dict[str, Any]:
@@ -437,6 +443,8 @@ def _normalise_rule(raw_rule: dict[str, Any]) -> dict[str, Any] | None:
     shape. Reads ``condition_json`` (the cloud rule body) and surfaces the
     fields the evaluator branches on. Returns ``None`` for rules that are too
     malformed to even attempt (no id, no condition body)."""
+    if not isinstance(raw_rule, dict):
+        return None
     rid = raw_rule.get("id")
     if not rid:
         return None
@@ -457,7 +465,7 @@ def _normalise_rule(raw_rule: dict[str, Any]) -> dict[str, Any] | None:
     rule_type = cond.get("type")
     if not rule_type:
         # Legacy cloud rule — translate ``alert_type`` to evaluator type.
-        legacy = (cond.get("alert_type") or "").strip()
+        legacy = str(cond.get("alert_type") or "").strip()
         if not legacy:
             # Rule has neither a `type` nor a legacy `alert_type` — there's
             # no condition to evaluate. Treat as malformed and skip rather
@@ -466,17 +474,26 @@ def _normalise_rule(raw_rule: dict[str, Any]) -> dict[str, Any] | None:
         rule_type = _LEGACY_ALERT_TYPE_MAP.get(legacy, "count_over_threshold")
 
     # Threshold may be under either name. Accept either.
-    threshold = cond.get("threshold")
-    if threshold is None:
-        threshold = cond.get("threshold_value")
-    if threshold is None:
-        threshold = 1  # Default — fire on the first matching event.
-
-    # Convert threshold to a numeric (cloud may send strings from the form).
-    try:
-        threshold = float(threshold)
-    except (TypeError, ValueError):
-        threshold = 1.0
+    raw_threshold = cond.get("threshold")
+    if raw_threshold is None:
+        raw_threshold = cond.get("threshold_value")
+    if raw_threshold is None:
+        threshold = 1.0  # Default: fire on the first matching event.
+    else:
+        parsed_threshold = _finite_float(raw_threshold)
+        if parsed_threshold is None:
+            if isinstance(raw_threshold, (bool, float)) or (
+                isinstance(raw_threshold, str)
+                and raw_threshold.strip().lower() in (
+                    "nan", "+nan", "-nan",
+                    "inf", "+inf", "-inf",
+                    "infinity", "+infinity", "-infinity",
+                )
+            ):
+                return None
+            threshold = 1.0
+        else:
+            threshold = parsed_threshold
 
     return {
         "id":           str(rid),
@@ -495,12 +512,24 @@ def _normalise_rule(raw_rule: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
 def _coerce_int(value: Any, default: int) -> int:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return default
     try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -553,7 +582,7 @@ def _quality_window_minutes(rule: dict[str, Any]) -> int:
     cond = rule.get("condition") or {}
     wm = cond.get("window_minutes")
     if wm is not None:
-        return _coerce_int(wm, DEFAULT_QUALITY_WINDOW_MINUTES)
+        return max(1, _coerce_int(wm, DEFAULT_QUALITY_WINDOW_MINUTES))
     # ``window_sec`` is normalised onto the rule already; convert when the
     # author set it instead of window_minutes.
     if cond.get("window_sec") is not None:
@@ -594,14 +623,14 @@ def _eval_eval_score_below(
     empty/un-scored store -> no fire (degrade gracefully, never crash)."""
     if not isinstance(quality, dict):
         return None
-    threshold = rule.get("threshold")
+    threshold = _finite_float(rule.get("threshold"))
     if threshold is None:
         return None
     min_sessions = _quality_min_sessions(rule)
     window_minutes = _quality_window_minutes(rule)
 
-    count = int(quality.get("eval_count") or 0)
-    avg = quality.get("eval_avg")
+    count = _coerce_int(quality.get("eval_count"), 0)
+    avg = _finite_float(quality.get("eval_avg"))
     if count < min_sessions or avg is None:
         return None
     if avg >= threshold:
@@ -635,25 +664,28 @@ def _eval_outcome_failure_rate(
     accept a fraction in [0,1] too (if the author sent 0.2 meaning 20%)."""
     if not isinstance(quality, dict):
         return None
-    threshold = rule.get("threshold")
+    threshold = _finite_float(rule.get("threshold"))
     if threshold is None:
         return None
     # The builder sends a percent (e.g. 20). A value <= 1 is read as a
     # fraction (0.2 == 20%); anything larger is a percent and divided by 100.
-    threshold = float(threshold)
     threshold_frac = threshold if threshold <= 1.0 else threshold / 100.0
     if threshold_frac <= 0:
         return None
     min_sessions = _quality_min_sessions(rule)
     window_minutes = _quality_window_minutes(rule)
 
-    total = int(quality.get("classified_total") or 0)
-    failed = int(quality.get("failed_count") or 0)
+    total = _coerce_int(quality.get("classified_total"), 0)
+    failed = _coerce_int(quality.get("failed_count"), 0)
     if total < min_sessions:
         return None
-    rate = quality.get("failure_rate")
-    if rate is None:
+    raw_rate = quality.get("failure_rate")
+    if raw_rate is None:
         rate = (failed / total) if total else 0.0
+    else:
+        rate = _finite_float(raw_rate)
+        if rate is None:
+            return None
     if rate <= threshold_frac:
         return None
 
@@ -689,35 +721,35 @@ def _eval_agentops(
     spec = AGENTOPS_RULES.get(rule.get("type") or "")
     if not spec or not isinstance(quality, dict):
         return None
-    threshold = rule.get("threshold")
+    threshold = _finite_float(rule.get("threshold"))
     if threshold is None:
         return None
-    threshold = float(threshold)
     cond = rule.get("condition") or {}
     value = quality.get(spec["value"])
-    sample = int(quality.get(spec["sample"]) or 0)
+    sample = _coerce_int(quality.get(spec["sample"]), 0)
     tool = ""
     if rule.get("type") == "tool_latency_p95_above":
         tool = str(cond.get("tool_name") or "").strip()
     if tool:
         row = next((t for t in (quality.get("tool_latency_by_tool") or [])
-                    if t.get("name") == tool), None)
+                    if isinstance(t, dict) and t.get("name") == tool), None)
         if not row:
             return None
-        value, sample = row.get("p95_ms"), int(row.get("timed_calls") or 0)
+        value, sample = row.get("p95_ms"), _coerce_int(row.get("timed_calls"), 0)
     min_sample = max(1, _coerce_int(cond.get("min_sessions"), spec["min_sample"]))
     window_minutes = _quality_window_minutes(rule)
-    if value is None or sample < min_sample:
+    num_value = _finite_float(value)
+    if num_value is None or sample < min_sample:
         return None
 
     is_rate = bool(spec.get("rate"))
     if is_rate:
         limit = threshold if threshold <= 1.0 else threshold / 100.0
-        measured = float(value)
+        measured = num_value
         shown, limit_shown = f"{measured:.1%}", f"{limit:.1%}"
     else:
         limit = threshold
-        measured = float(value) / float(spec["scale"])
+        measured = num_value / float(spec["scale"])
         shown = f"{measured:.2f} {spec['unit']}"
         limit_shown = f"{limit:g} {spec['unit']}"
     above = spec["direction"] == "above"
@@ -754,10 +786,7 @@ def signal_rule_fields(rule: dict[str, Any]) -> dict[str, Any]:
     thr = rule.get("threshold")
     if thr is None:
         thr = cond.get("threshold", cond.get("threshold_value"))
-    try:
-        thr = float(thr) if thr is not None else None
-    except (TypeError, ValueError):
-        thr = None
+    thr = _finite_float(thr)
     if thr is not None and thr > 1.0:
         thr = thr / 100.0
     wm = cond.get("window_minutes")
@@ -786,13 +815,12 @@ def _eval_signal_rate_above(
     f = signal_rule_fields(rule)
     if not f["signal"] or f["threshold"] is None or f["threshold"] < 0:
         return None
-    turns = int(window.get("turns") or 0)
+    turns = _coerce_int(window.get("turns"), 0)
     if turns < f["min_turns"]:
         return None
-    rate = window.get("rate")
+    rate = _finite_float(window.get("rate"))
     if rate is None:
         return None
-    rate = float(rate)
     if rate <= f["threshold"]:
         return None
     wm = int(window.get("window_minutes") or f["window_minutes"])
@@ -832,28 +860,21 @@ def _eval_dollars_per_done(
     tripping it."""
     if not isinstance(quality, dict):
         return None
-    threshold = rule.get("threshold")
-    if threshold is None:
-        return None
-    try:
-        threshold = float(threshold)
-    except (TypeError, ValueError):
-        return None
-    if threshold <= 0:
+    threshold = _finite_float(rule.get("threshold"))
+    if threshold is None or threshold <= 0:
         return None
     min_sessions = _quality_min_sessions(rule)
     window_minutes = _quality_window_minutes(rule)
 
-    total = int(quality.get("classified_total") or 0)
+    total = _coerce_int(quality.get("classified_total"), 0)
     if total < min_sessions:
         return None
-    done = int((quality.get("outcome_counts") or {}).get("success") or 0)
+    done = _coerce_int((quality.get("outcome_counts") or {}).get("success"), 0)
     if done <= 0:
         return None
-    try:
-        spend = float(quality.get("window_spend_usd") or 0.0)
-    except (TypeError, ValueError):
-        return None
+    spend = _finite_float(quality.get("window_spend_usd"))
+    if spend is None:
+        spend = 0.0
     dpd = spend / done
     if dpd <= threshold:
         return None
@@ -915,9 +936,10 @@ def _eval_signal_kinds(
     if isinstance(extra, (list, tuple)) and extra:
         kinds = frozenset(str(k) for k in extra)
     min_sev = _ATTENTION_SEVERITY_RANK.get(str(cond.get("min_severity") or "warning").lower(), 1)
-    window_min = _coerce_int(cond.get("window_minutes"), DEFAULT_ATTENTION_WINDOW_MINUTES)
-    cutoff = time.time() - max(1, window_min) * 60
-    need = max(1, int(rule.get("threshold") or 1))
+    window_min = max(1, _coerce_int(cond.get("window_minutes"), DEFAULT_ATTENTION_WINDOW_MINUTES))
+    cutoff = time.time() - window_min * 60
+    raw_need = _finite_float(rule.get("threshold"))
+    need = max(1, int(raw_need)) if raw_need is not None else 1
 
     hits: dict[str, dict[str, Any]] = {}
     for sig in signals:
@@ -970,17 +992,15 @@ def _eval_cost_velocity(
     dollars per minute. Sums ``cost_usd`` on the events themselves (derived
     at ingest), so an install with no OTLP still gets a real number. No
     events with cost -> no fire (never a fabricated rate)."""
-    threshold = float(rule.get("threshold") or 0)
-    if threshold <= 0:
+    threshold = _finite_float(rule.get("threshold"))
+    if threshold is None or threshold <= 0:
         return None
-    window_sec = max(60, int(rule.get("window_sec") or DEFAULT_WINDOW_SEC))
+    raw_window = _coerce_int(rule.get("window_sec"), DEFAULT_WINDOW_SEC)
+    window_sec = max(60, raw_window if raw_window > 0 else DEFAULT_WINDOW_SEC)
     priced = []
     for e in events_chrono:
-        try:
-            c = float(e.get("cost_usd") or 0)
-        except (TypeError, ValueError):
-            continue
-        if c <= 0:
+        c = _finite_float(e.get("cost_usd"))
+        if c is None or c <= 0:
             continue
         ts = _parse_iso_ts(e.get("ts"))
         if ts is None:
@@ -1014,7 +1034,9 @@ def _eval_count_over_threshold(
     window count over the line."""
     et = rule.get("event_type")
     window_sec = rule["window_sec"]
-    threshold = rule["threshold"]
+    if window_sec <= 0:
+        window_sec = DEFAULT_WINDOW_SEC
+    threshold = _finite_float(rule.get("threshold"))
 
     # Filter by event_type when set; otherwise count every event (which is
     # only useful for very loud rules — daemon will gate via the rule
@@ -1023,7 +1045,7 @@ def _eval_count_over_threshold(
                 if (et is None or e.get("event_type") == et)]
     if not matching:
         return None
-    if threshold <= 0:
+    if threshold is None or threshold <= 0:
         return None
 
     # Rolling window: for each event, how many matching events fall within
@@ -1069,7 +1091,11 @@ def _eval_error_rate(
     are treated as percentages and divided by 100). Min sample size of 5
     events to avoid firing on trivially small windows."""
     window_sec = rule["window_sec"]
-    threshold = rule["threshold"]
+    if window_sec <= 0:
+        window_sec = DEFAULT_WINDOW_SEC
+    threshold = _finite_float(rule.get("threshold"))
+    if threshold is None:
+        return None
     if threshold > 1.0:
         threshold = threshold / 100.0
     if threshold <= 0:
@@ -1081,7 +1107,7 @@ def _eval_error_rate(
     error_types = set(rule.get("condition", {}).get("error_event_types") or [])
 
     def _is_error(e: dict[str, Any]) -> bool:
-        et = (e.get("event_type") or "").lower()
+        et = str(e.get("event_type") or "").lower()
         if "error" in et or "fail" in et:
             return True
         if error_types and e.get("event_type") in error_types:
@@ -1090,7 +1116,7 @@ def _eval_error_rate(
         if isinstance(data, dict):
             if data.get("error"):
                 return True
-            status = (data.get("status") or "").lower()
+            status = str(data.get("status") or "").strip().lower()
             if status in ("error", "failed", "failure"):
                 return True
         return False
@@ -1146,8 +1172,9 @@ def _eval_tool_call_pattern(
     ``data.name`` fields, or against substrings in ``str(data)`` (defensive,
     since multiple agent frameworks store the tool name in different places).
     """
-    tool_name = (rule.get("tool_name") or "").strip()
-    arg_pattern = rule.get("arg_pattern")
+    tool_name = str(rule.get("tool_name") or "").strip()
+    raw_arg_pattern = rule.get("arg_pattern")
+    arg_pattern = str(raw_arg_pattern) if raw_arg_pattern else ""
     if not tool_name and not arg_pattern:
         return None
 
@@ -1164,7 +1191,7 @@ def _eval_tool_call_pattern(
         data_str = ""
         explicit_name = ""
         if isinstance(data, dict):
-            explicit_name = (data.get("tool_name") or data.get("name") or "")
+            explicit_name = str(data.get("tool_name") or data.get("name") or "")
             try:
                 import json as _json
                 data_str = _json.dumps(data, default=str)
@@ -1212,6 +1239,14 @@ def _eval_tool_call_pattern(
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
+def _event_sort_key(e: dict[str, Any]) -> tuple[int, float, str, str]:
+    ts_raw = e.get("ts")
+    parsed = _parse_iso_ts(ts_raw) if isinstance(ts_raw, str) else None
+    if parsed is not None:
+        return (1, parsed, "", str(e.get("id") or ""))
+    return (0, 0.0, str(ts_raw or ""), str(e.get("id") or ""))
+
+
 def _parse_iso_ts(ts: str | None) -> float | None:
     """Parse an ISO 8601 timestamp into epoch seconds. Returns None on bad
     input (which causes the evaluator to skip that event — preferred over
@@ -1222,8 +1257,8 @@ def _parse_iso_ts(ts: str | None) -> float | None:
         # Python's fromisoformat handles "2026-05-13T04:28:43Z" only on
         # 3.11+. Strip a trailing Z and add an explicit offset for older
         # interpreters too.
-        s = ts.rstrip()
-        if s.endswith("Z"):
+        s = ts.strip()
+        if s.endswith(("Z", "z")):
             s = s[:-1] + "+00:00"
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
