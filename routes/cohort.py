@@ -72,16 +72,24 @@ def _apply_switch(f: dict, rt: str | None) -> dict:
 def _earliest_since(filters: list[dict], default_days: int = DEFAULT_WINDOW_DAYS) -> str:
     """The scan lower bound: the earliest ``since`` any filter names, else
     the default window. Never wider than MAX_WINDOW_DAYS."""
+    from clawmetry.cost_windows import _normalize_ts
+
     floor_dt = datetime.now(timezone.utc) - timedelta(days=MAX_WINDOW_DAYS)
     default = datetime.now(timezone.utc) - timedelta(days=default_days)
     candidates = [default]
     for f in filters:
         s = f.get("since")
-        if s:
-            try:
-                candidates.append(datetime.fromisoformat(s[:19]).replace(tzinfo=timezone.utc))
-            except ValueError:
-                pass
+        if not s:
+            continue
+        try:
+            dt = datetime.fromisoformat(_normalize_ts(str(s)))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            candidates.append(dt)
+        except ValueError:
+            pass
     return _iso(max(floor_dt, min(candidates)))
 
 

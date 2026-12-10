@@ -15,8 +15,12 @@ so (``signals: "not available"``) rather than fabricating a zero rate.
 from __future__ import annotations
 
 import json
+import math
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Bounds. The sessions scan is the whole cohort universe for one request;
 # the candidate cap keeps similarity inside the daemon budget.
@@ -143,10 +147,14 @@ def cohort_sessions(store: Any, *, since: str | None = None,
     params: list[Any] = []
     if since:
         clauses.append("COALESCE(s.started_at, s.last_active_at, '') >= ?")
-        params.append(str(since))
+        params.append(str(since).strip())
     if until:
+        u = str(until).strip()
+        if _DATE_ONLY_RE.match(u):
+            u = f"{u}T23:59:59"
+        clauses.append("COALESCE(s.started_at, s.last_active_at, '') != ''")
         clauses.append("COALESCE(s.started_at, s.last_active_at, '') <= ?")
-        params.append(str(until))
+        params.append(u)
     where = "WHERE " + " AND ".join(clauses)
     sql = f"""
         SELECT s.session_id, s.node_id, s.title, s.started_at, s.last_active_at,
@@ -248,7 +256,6 @@ def similar_sessions(store: Any, *, session_id: str, window_days: int = 30,
         }
 
     cap = max(1, min(int(max_candidates), SIMILAR_MAX_CANDIDATES))
-    like = f"{prefix}:%"
     rows = store._fetch(
         """
         SELECT session_id, title, cost_usd, outcome, metadata, started_at
@@ -256,19 +263,30 @@ def similar_sessions(store: Any, *, session_id: str, window_days: int = 30,
         WHERE session_id != ?
           AND COALESCE(last_active_at, started_at, '') >= ?
           AND session_id NOT LIKE 'nemoclaw-onboard-warmup-%'
-        ORDER BY (CASE WHEN session_id LIKE ? THEN 0 ELSE 1 END),
+        ORDER BY (CASE WHEN (? = 'openclaw' AND instr(session_id, ':') = 0)
+                         OR split_part(session_id, ':', 1) = ?
+                       THEN 0 ELSE 1 END),
                  COALESCE(last_active_at, started_at, '') DESC
         LIMIT ?
         """,
-        [sid, since, like, cap],
+        [sid, since, prefix, prefix, cap],
     )
     meta_by: dict[str, dict] = {}
     for r in rows:
         meta = _decode_meta(r[4])
         rt = str(meta.get("runtime") or "").strip() or (
             r[0].split(":", 1)[0] if ":" in r[0] else "openclaw")
+        raw_cost = r[2]
+        cost_usd = 0.0
+        if raw_cost is not None and not isinstance(raw_cost, bool):
+            try:
+                f_cost = float(raw_cost)
+                if math.isfinite(f_cost):
+                    cost_usd = f_cost
+            except (TypeError, ValueError):
+                pass
         meta_by[r[0]] = {
-            "title": r[1] or "", "cost_usd": float(r[2] or 0.0),
+            "title": r[1] or "", "cost_usd": cost_usd,
             "outcome": r[3] or "unknown", "runtime": rt,
             "model": str(meta.get("model") or meta.get("recent_model") or ""),
             "started_at": r[5] or "",
