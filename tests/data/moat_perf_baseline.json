@@ -66,9 +66,9 @@
     "url": "/api/subagents"
   },
   "task_runs": {
-    "captured_at": "2026-05-20",
-    "captured_sha": "e77c721",
-    "fast_path_ms_p50": 10.177,
+    "captured_at": "2026-12-10",
+    "captured_sha": "98a3349",
+    "fast_path_ms_p50": 15.0,
     "url": "/api/task-runs?limit=200"
   },
   "token_attribution": {
