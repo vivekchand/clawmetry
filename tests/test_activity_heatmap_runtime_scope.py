@@ -128,3 +128,62 @@ def test_route_passes_runtime_through(fresh_store):
     # Unknown runtime: no fall-through to the node-wide file scan.
     body = c.get("/api/heatmap?days=1&runtime=__nope__").get_json()
     assert body["max"] == 0
+
+
+def test_epoch_timestamp_events_and_bad_clocks_bucket_into_heatmap(fresh_store):
+    store = fresh_store.get_store()
+    local_noon = datetime.now().astimezone().replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    epoch_sec = int(local_noon.timestamp())
+    # Trailing millisecond digits "17" differ from hour 12 to catch any
+    # regression back to substr(ts, 12, 2).
+    epoch_ms = epoch_sec * 1000 + 17
+    store.ingest_many([
+        {
+            "id": "ev-iso", "node_id": "n", "agent_id": "main",
+            "session_id": "claude_code:iso1", "event_type": "message",
+            "ts": local_noon.isoformat(),
+        },
+        {
+            "id": "ev-epoch-sec", "node_id": "n", "agent_id": "main",
+            "session_id": "codex:ep1", "event_type": "message",
+            "ts": epoch_sec,
+        },
+        {
+            "id": "ev-epoch-ms", "node_id": "n", "agent_id": "main",
+            "session_id": "codex:ep2", "event_type": "message",
+            "ts": epoch_ms,
+        },
+        {
+            "id": "ev-inf", "node_id": "n", "agent_id": "main",
+            "session_id": "openclaw:bad1", "event_type": "message",
+            "ts": "infinity",
+        },
+        {
+            "id": "ev-junk", "node_id": "n", "agent_id": "main",
+            "session_id": "openclaw:bad2", "event_type": "message",
+            "ts": "not-a-date",
+        },
+        {
+            "id": "ev-y10000", "node_id": "n", "agent_id": "main",
+            "session_id": "openclaw:bad3", "event_type": "message",
+            "ts": "10000-01-01T00:00:00Z",
+        },
+    ])
+    _wait_flush(store)
+
+    grid = store.activity_heatmap(days=1)
+    hours = grid["days"][-1]["hours"]
+    assert hours[local_noon.hour] == 3, hours
+    assert hours[17] == 0, hours
+    assert sum(hours) == 3
+
+    codex = store.activity_heatmap(days=1, runtime="codex")
+    assert codex["days"][-1]["hours"][local_noon.hour] == 2
+    assert sum(codex["days"][-1]["hours"]) == 2
+
+    split = store.activity_heatmap_by_runtime(days=1)
+    assert set(split) >= {"all", "claude_code", "codex"}
+    assert split["codex"]["days"] == codex["days"]
+    assert sum(sum(d["hours"]) for d in split["all"]["days"]) == 3

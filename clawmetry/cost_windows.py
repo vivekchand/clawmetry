@@ -109,24 +109,82 @@ def days_elapsed_in_month(now=None):
 def _normalize_ts(text):
     """Make a timestamp string parseable by ``datetime.fromisoformat``.
 
-    Handles the two shapes ``fromisoformat`` rejects on the Python versions we
-    support: a trailing ``Z``, and sub-second precision finer than microseconds
-    (some runtimes write nanoseconds). Both are common enough that treating
-    them as unparseable would push real rows onto the string-prefix fallback,
-    which is the behaviour this is replacing.
+    Handles the shapes ``fromisoformat`` rejects on the Python versions we
+    support: a trailing ``Z``, sub-second precision finer than microseconds
+    (some runtimes write nanoseconds), and 1/2/4/5-digit fractional seconds
+    rejected on Python 3.9/3.10. Treating those as unparseable would push real
+    rows onto the string-prefix fallback, which is the behaviour this is
+    replacing.
     """
     s = text.strip()
     if s.endswith("Z") or s.endswith("z"):
         s = s[:-1] + "+00:00"
-    # Trim fractional seconds to 6 digits: 2026-08-24T23:30:00.123456789+00:00
+    # Trim fractional seconds to 6 digits and pad 1/2/4/5-digit fractions to 6
+    # for Python 3.9/3.10 compatibility: 2026-08-24T23:30:00.123456789+00:00
     dot = s.find(".")
     if dot != -1:
         end = dot + 1
         while end < len(s) and s[end].isdigit():
             end += 1
-        if end - (dot + 1) > 6:
+        frac_len = end - (dot + 1)
+        if frac_len > 6:
             s = s[: dot + 7] + s[end:]
+        elif frac_len in (1, 2, 4, 5):
+            s = s[:end] + ("0" * (6 - frac_len)) + s[end:]
     return s
+
+
+_MIN_EPOCH = -62135596800.0   # 0001-01-01T00:00:00Z
+_MAX_EPOCH = 253402300800.0   # 10000-01-01T00:00:00Z (exclusive)
+_OUT_OF_RANGE = object()
+
+
+def _parse_local_datetime(ts):
+    """Parse ``ts`` into a node-local ``datetime`` matching
+    :func:`timestamp_expr_sql`.
+
+    Returns a ``datetime``, ``_OUT_OF_RANGE`` when the value is a valid
+    timestamp/number outside years 1..9999 (so callers do not apply a string
+    prefix fallback), or ``None`` when unparseable.
+    """
+    if ts is None or isinstance(ts, bool):
+        return _OUT_OF_RANGE
+    s = str(ts).strip()
+    if not s:
+        return _OUT_OF_RANGE
+    # Date-only basic ISO is ambiguous with early Unix seconds. Preserve this
+    # existing source shape before interpreting numeric timestamp strings.
+    if re.fullmatch(r"[0-9]{8}", s):
+        try:
+            d = _date(int(s[:4]), int(s[4:6]), int(s[6:]))
+            return datetime(d.year, d.month, d.day)
+        except ValueError:
+            pass
+    try:
+        epoch = float(s)
+    except ValueError:
+        pass
+    else:
+        if not math.isfinite(epoch):
+            return _OUT_OF_RANGE
+        if abs(epoch) > 1e11:
+            epoch /= 1000
+        if epoch < _MIN_EPOCH or epoch >= _MAX_EPOCH:
+            return _OUT_OF_RANGE
+        try:
+            return datetime.fromtimestamp(epoch)
+        except (ValueError, OverflowError, OSError):
+            return _OUT_OF_RANGE
+    try:
+        dt = datetime.fromisoformat(_normalize_ts(s))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        return dt
+    try:
+        return dt.astimezone()
+    except (ValueError, OverflowError, OSError):
+        return _OUT_OF_RANGE
 
 
 def local_day(ts):
@@ -137,46 +195,20 @@ def local_day(ts):
     must agree, and ``tests/test_day_bucket_local.py`` asserts they do on the
     same inputs.
     """
-    if ts is None or isinstance(ts, bool):
+    dt = _parse_local_datetime(ts)
+    if dt is _OUT_OF_RANGE:
         return None
+    if dt is not None:
+        return dt.date().isoformat()
     s = str(ts).strip()
-    if not s:
+    prefix = s[:10]
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", prefix):
         return None
-    # Date-only basic ISO is ambiguous with early Unix seconds. Preserve this
-    # existing source shape before interpreting numeric timestamp strings.
-    if re.fullmatch(r"[0-9]{8}", s):
-        try:
-            return _date(int(s[:4]), int(s[4:6]), int(s[6:])).isoformat()
-        except ValueError:
-            pass
     try:
-        epoch = float(s)
+        _date.fromisoformat(prefix)
     except ValueError:
-        pass
-    else:
-        if not math.isfinite(epoch):
-            return None
-        if abs(epoch) > 1e11:
-            epoch /= 1000
-        try:
-            return datetime.fromtimestamp(epoch).date().isoformat()
-        except (ValueError, OverflowError, OSError):
-            return None
-    try:
-        dt = datetime.fromisoformat(_normalize_ts(s))
-    except (TypeError, ValueError):
-        prefix = s[:10]
-        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", prefix):
-            return None
-        try:
-            _date.fromisoformat(prefix)
-        except ValueError:
-            return None
-        return prefix
-    if dt.tzinfo is None:
-        # Naive: the runtime wrote its own wall clock, which is this node's.
-        return dt.strftime("%Y-%m-%d")
-    return dt.astimezone().strftime("%Y-%m-%d")
+        return None
+    return prefix
 
 
 def day_expr_sql(col: str = "ts") -> str:
@@ -219,44 +251,77 @@ def timestamp_expr_sql(col: str = "ts") -> str:
         f" to_timestamp({epoch}), TRY_CAST({col} AS TIMESTAMPTZ))"
     )
     # DuckDB accepts literal +/-infinity and years outside datetime's range.
-    # They are not known source instants and cannot become deduplication keys.
-    return (f"CASE WHEN isfinite({candidate}) AND EXTRACT(year FROM {candidate}) "
-            f"BETWEEN 1 AND 9999 THEN {candidate} ELSE NULL END")
+    # Require both the UTC instant and the node-local proleptic AD date to stay
+    # inside years 1..9999 so e.g. '10000-01-01T00:00:00Z' in negative-offset
+    # zones and '0001-01-01T00:00:00Z' (BC in local time) cannot diverge from
+    # Python's datetime bounds.
+    return (
+        f"CASE WHEN isfinite({candidate}) "
+        f"AND {candidate} >= TIMESTAMPTZ '0001-01-01 00:00:00+00' "
+        f"AND {candidate} < TIMESTAMPTZ '10000-01-01 00:00:00+00' "
+        f"AND CAST({candidate} AS DATE) BETWEEN DATE '0001-01-01' AND DATE '9999-12-31' "
+        f"THEN {candidate} ELSE NULL END"
+    )
 
 
 def local_hour(ts):
     """Node-local hour of day (0-23) for a source timestamp, or ``None``.
 
     The hour twin of :func:`local_day`, for the activity heatmap's
-    (day x hour) buckets. Same clock rule: an offset-carrying timestamp is
-    converted to node-local first, a naive one is already local. A heatmap
-    that skipped the conversion drew a UTC-writing runtime's evening work in
-    the small hours — the same two-clocks bug ADR-046 closed for days.
+    (day x hour) buckets. Uses the same clock and epoch rules as
+    :func:`local_day`: 8-digit dates, epoch seconds/milliseconds, and
+    offset-carrying ISO strings convert to node-local time; naive strings are
+    already local.
     """
-    s = str(ts or "").strip()
-    if not s:
+    dt = _parse_local_datetime(ts)
+    if dt is _OUT_OF_RANGE:
+        return None
+    if dt is not None:
+        return dt.hour
+    s = str(ts).strip()
+    # Fall back to the literal hour field only for ISO-ish date+hour prefixes
+    # (never arbitrary text or numeric epoch-millisecond strings).
+    if len(s) < 13 or s[10] not in ("T", "t", " "):
+        return None
+    if len(s) > 13 and s[13].isdigit():
+        return None
+    prefix = s[:10]
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", prefix):
         return None
     try:
-        dt = datetime.fromisoformat(_normalize_ts(s))
-    except (TypeError, ValueError):
-        # Fall back to the literal hour field of an ISO-ish string.
-        hh = s[11:13]
-        return int(hh) if hh.isdigit() and 0 <= int(hh) <= 23 else None
-    if dt.tzinfo is None:
-        return dt.hour
-    return dt.astimezone().hour
+        _date.fromisoformat(prefix)
+    except ValueError:
+        return None
+    hh = s[11:13]
+    return int(hh) if hh.isdigit() and 0 <= int(hh) <= 23 else None
 
 
 def hour_expr_sql(col: str = "ts") -> str:
     """SQL for the same hour bucket, for DuckDB.
 
-    Mirrors :func:`day_expr_sql`: ``TRY_CAST`` to TIMESTAMPTZ (which DuckDB
-    renders in the session timezone, i.e. node-local, and which treats a
-    naive string as already local), with a COALESCE onto the literal hour
-    field so an unparseable row lands where the old string-prefix code put
-    it instead of vanishing from the grid.
+    Mirrors :func:`day_expr_sql` and :func:`local_hour`: parses basic dates,
+    epoch seconds/milliseconds, and ISO timestamps via
+    :func:`timestamp_expr_sql`, falling back to the literal hour field only
+    for unparseable ISO-ish strings whose date prefix is valid and whose hour
+    is in ``0..23``.
     """
+    text = f"trim(CAST({col} AS VARCHAR))"
+    fallback_date = (
+        f"TRY_STRPTIME("
+        f"CASE WHEN TRY_CAST({col} AS TIMESTAMPTZ) IS NULL "
+        f"AND regexp_full_match(substr({text}, 1, 13), "
+        f"'[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[Tt ][0-9]{{2}}') "
+        f"AND (length({text}) = 13 OR NOT regexp_full_match(substr({text}, 14, 1), '[0-9]')) "
+        f"THEN substr({text}, 1, 10) END, '%Y-%m-%d')"
+    )
+    fallback_hr = f"TRY_CAST(substr({text}, 12, 2) AS INTEGER)"
+    fallback = (
+        f"CASE WHEN {fallback_date} IS NOT NULL "
+        f"AND {fallback_hr} BETWEEN 0 AND 23 "
+        f"THEN {fallback_hr} ELSE NULL END"
+    )
     return (
-        f"COALESCE(CAST(EXTRACT(hour FROM TRY_CAST({col} AS TIMESTAMPTZ)) AS INTEGER),"
-        f" TRY_CAST(substr({col}, 12, 2) AS INTEGER))"
+        f"COALESCE("
+        f"CAST(EXTRACT(hour FROM {timestamp_expr_sql(col)}) AS INTEGER), "
+        f"{fallback})"
     )

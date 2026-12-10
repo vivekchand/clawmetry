@@ -174,3 +174,57 @@ def test_subagent_queries_keep_unknown_clocks_and_deduplicate_known_instants(tmp
         assert rows[0]['token_count'] == 50
     finally:
         store.stop(flush=True)
+
+
+@pytest.mark.parametrize('value', [1794060518, 1794060518.125, '1794060518',
+    '1794060518.125', '1.794060518125e9', 1794060518125, '1794060518125',
+    1794060518015, '1794060518015', 0, '0', -1, '-1', -1794060518125,
+    '-1794060518125'])
+def test_epoch_python_and_sql_use_the_same_local_hour(zone, value):
+    seconds = float(value)
+    if abs(seconds) > 1e11:
+        seconds /= 1000
+    expected = datetime.fromtimestamp(seconds, timezone.utc).astimezone().hour
+    with _duck() as db:
+        actual = db.execute('SELECT ' + cw.hour_expr_sql('$1'), [value]).fetchone()[0]
+    assert cw.local_hour(value) == actual == expected
+
+
+@pytest.mark.parametrize('iso', ['2026-03-08T07:30:00Z', '2026-03-08T10:30:00Z',
+                                 '2026-11-01T08:30:00Z', '2026-11-01T09:30:00Z'])
+def test_epoch_and_iso_hour_agree_across_local_dst_changes(zone, iso):
+    epoch = datetime.fromisoformat(iso.replace('Z', '+00:00')).timestamp()
+    with _duck() as db:
+        actual = db.execute('SELECT ' + cw.hour_expr_sql('$1'), [str(epoch)]).fetchone()[0]
+    assert actual == cw.local_hour(epoch) == cw.local_hour(iso)
+
+
+@pytest.mark.parametrize('value', [None, True, False, '', 'garbage', 'hello world15',
+    '2026-08-24T99:99:99', '2026-99-99T14:00:00', math.nan, math.inf, -math.inf,
+    'NaN', 'Infinity', 'infinity', '-infinity', 1e100, '1e100',
+    '10000-01-01T00:00:00Z', 253402300800000, -62135596801])
+def test_bad_and_out_of_range_values_yield_no_hour(zone, value):
+    assert cw.local_hour(value) is None
+    with _duck() as db:
+        assert db.execute('SELECT ' + cw.hour_expr_sql('$1'), [value]).fetchone()[0] is None
+
+
+@pytest.mark.parametrize('tz,value', [
+    ('America/Los_Angeles', '10000-01-01T00:00:00Z'),
+    ('America/Los_Angeles', '0001-01-01T00:00:00Z'),
+    ('Asia/Tokyo', '9999-12-31T23:00:00Z'),
+])
+def test_boundary_year_overflow_returns_none_in_python_and_sql(monkeypatch, tz, value):
+    if not hasattr(time, 'tzset'):
+        pytest.skip('Runtime timezone changes are unavailable')
+    monkeypatch.setenv('TZ', tz)
+    time.tzset()
+    try:
+        assert cw.local_day(value) is None
+        assert cw.local_hour(value) is None
+        with _duck() as db:
+            assert db.execute('SELECT ' + cw.timestamp_expr_sql('$1'), [value]).fetchone()[0] is None
+            assert db.execute('SELECT ' + cw.hour_expr_sql('$1'), [value]).fetchone()[0] is None
+    finally:
+        monkeypatch.undo()
+        time.tzset()
