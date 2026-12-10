@@ -231,10 +231,13 @@ def _is_failure(et: str, data: dict) -> Tuple[bool, str]:
         if sflag or _det._text_looks_failed(_det._result_text(data)):
             return True, "tool_result"
         return False, ""
-    if et in _API_ERROR_TYPES or isinstance(data.get("error"), (dict, str)):
-        if data.get("error") in (None, "", False) and et not in _API_ERROR_TYPES:
-            return False, ""
+    if et in _API_ERROR_TYPES:
         return True, "api_error"
+    err = data.get("error")
+    if isinstance(err, dict):
+        return (True, "api_error") if err else (False, "")
+    if isinstance(err, str):
+        return (True, "api_error") if err.strip() else (False, "")
     return False, ""
 
 
@@ -313,7 +316,7 @@ def classify_events(events: Iterable[dict], *, session_id: str = "",
                 continue
             code, marker, status = hit
             sid = str(ev.get("session_id") or session_id or "")
-            rt = runtime or str(ev.get("runtime_kind") or ev.get("agent_type") or "")
+            rt = runtime or str(ev.get("runtime_kind") or ev.get("runtime") or ev.get("agent_type") or "")
             out.append(make_record(
                 code, session_id=sid, runtime=rt, tool=_tool_name(data),
                 source=source, marker=marker, http_status=status,
@@ -333,7 +336,7 @@ def classify_approvals(rows: Iterable[dict]) -> List[dict]:
         return out
     for r in rows:
         try:
-            decision = str(r.get("decision") or r.get("status") or "").lower()
+            decision = str(r.get("decision") or r.get("status") or "").strip().lower()
             if decision != "denied":
                 continue
             out.append(make_record(
@@ -382,7 +385,9 @@ class Exporter:
             with open(self.seen_path, "r", encoding="utf-8") as fh:
                 keys = json.load(fh)
             if isinstance(keys, list):
-                self._seen = [str(k) for k in keys][-SEEN_CAP:]
+                deduped = list(dict.fromkeys(reversed([str(k) for k in keys if k is not None])))
+                deduped.reverse()
+                self._seen = deduped[-SEEN_CAP:]
                 self._seen_set = set(self._seen)
         except (OSError, ValueError):
             self._seen, self._seen_set = [], set()
@@ -401,11 +406,21 @@ class Exporter:
     def observe(self, records: Iterable[dict]) -> int:
         """Queue every record not seen before. Returns how many were new."""
         self._load_seen()
+        if records is None:
+            return 0
+        try:
+            items = list(records)
+        except Exception:  # noqa: BLE001
+            return 0
         n = 0
-        for rec in records:
+        for rec in items:
             try:
-                key = "%s::%s" % (rec.get("event_id") or "", rec.get("code") or "")
-                if not rec.get("event_id") or key in self._seen_set:
+                if not isinstance(rec, dict):
+                    continue
+                eid = str(rec.get("event_id") or "").strip()
+                code = str(rec.get("code") or "").strip()
+                key = "%s::%s" % (eid, code)
+                if not eid or key in self._seen_set:
                     continue
                 self._remember(key)
                 self._pending.append(rec)
@@ -440,21 +455,35 @@ class Exporter:
             lines = "".join(json.dumps(r, sort_keys=True, separators=(",", ":"),
                                        default=str) + "\n" for r in self._pending)
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            try:
+                fh = os.fdopen(fd, "a", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
                 fh.write(lines)
             n = len(self._pending)
             self._pending = []
         except OSError as exc:
             log.warning("capability gaps: export write failed: %s", exc)
             return 0
+        tmp = f"{self.seen_path}.{os.getpid()}.tmp"
         try:
-            tmp = self.seen_path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            try:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
                 json.dump(self._seen, fh)
             os.replace(tmp, self.seen_path)
         except OSError as exc:
             log.debug("capability gaps: seen file not saved: %s", exc)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return n
 
 

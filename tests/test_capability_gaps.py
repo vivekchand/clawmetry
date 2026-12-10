@@ -388,3 +388,76 @@ def test_route_reports_the_export_path_when_enabled(client, monkeypatch, tmp_pat
     assert d["export"]["enabled"] is True
     assert d["export"]["path"] == os.path.join(str(tmp_path), cg.EXPORT_FILENAME)
     assert d["export"]["env"] == ENV
+
+
+def test_empty_or_whitespace_error_field_is_not_classified_as_api_error():
+    evs = [
+        _ev("e_empty", "message", {"error": {}, "message": "we fixed the timeout bug"}),
+        _ev("e_blank", "assistant", {"error": "   ", "message": "permission denied in logs"}),
+    ]
+    assert cg.classify_events(evs) == []
+
+
+def test_classify_events_uses_runtime_field_fallback_and_strips_approval_decision():
+    ev = _ev("e_rt", "api.error", {"error": {"type": "rate_limit_error"}, "status": 429})
+    ev["runtime"] = "cursor"
+    (rec,) = cg.classify_events([ev])
+    assert rec["runtime"] == "cursor"
+
+    (app_rec,) = cg.classify_approvals([
+        {"id": "a_ws", "decision": " Denied ", "requestor_session_id": "cc:1",
+         "action": "Bash", "created_at": "2026-10-02T22:00:00Z"},
+    ])
+    assert app_rec["code"] == "E02_NO_ACCESS" and app_rec["event_id"] == "a_ws"
+
+
+def test_exporter_dedups_seen_file_before_cap_eviction(tmp_path, monkeypatch):
+    monkeypatch.setattr(cg, "SEEN_CAP", 2)
+    seen_file = tmp_path / cg.SEEN_FILENAME
+    seen_file.write_text(json.dumps(["e1::E01_NO_MATCH", "e1::E01_NO_MATCH"]), encoding="utf-8")
+
+    exp = cg.Exporter(str(tmp_path))
+    e1 = _ev("e1", "tool_result", {"tool": "Bash", "is_error": True, "output": "command not found"})
+    e2 = _ev("e2", "api.error", {"error": {"type": "rate_limit_error"}, "status": 429})
+
+    assert exp.observe_events("codex:s1", "codex", [e2]) == 1
+    assert exp.observe_events("codex:s1", "codex", [e1]) == 0
+
+
+def test_exporter_observe_handles_none_and_whitespace_event_id(tmp_path):
+    exp = cg.Exporter(str(tmp_path))
+    assert exp.observe(None) == 0
+    assert exp.observe([{"event_id": "   ", "code": "E01_NO_MATCH"}]) == 0
+    assert exp.flush() == 0
+
+
+def test_exporter_flush_cleans_tmp_file_on_seen_replace_error(tmp_path, monkeypatch):
+    exp = cg.Exporter(str(tmp_path))
+    exp.observe_events("codex:s1", "codex", [
+        _ev("e1", "tool_result", {"tool": "Bash", "is_error": True, "output": "command not found"})
+    ])
+    monkeypatch.setattr(os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("replace failed")))
+    assert exp.flush() == 1
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_route_sorts_mixed_timezone_offsets_newest_first_in_utc(monkeypatch):
+    flask = pytest.importorskip("flask")
+    import routes.capability_gaps as rc
+
+    rows = [
+        # 23:00:00+02:00 is 21:00:00Z, one hour older than 22:00:00Z despite sorting higher as text.
+        _ev("older_offset", "tool_result", {"tool": "Bash", "is_error": True, "output": "command not found"},
+            ts="2026-10-02T23:00:00+02:00", sid="codex:s1"),
+        _ev("newer_utc", "api.error", {"error": {"type": "rate_limit_error"}, "status": 429},
+            ts="2026-10-02T22:00:00Z", sid="codex:s1"),
+    ]
+    monkeypatch.setattr(rc, "_ls_call", lambda name, **kw: list(rows) if name == "query_events" else None)
+    app = flask.Flask("t_tz")
+    app.register_blueprint(rc.bp_capability_gaps)
+    c = app.test_client()
+
+    d = c.get("/api/capability-gaps?limit=1").get_json()
+    assert d["count"] == 1 and d["truncated"] is True
+    assert d["gaps"][0]["event_id"] == "newer_utc"
+    assert d["gaps"][0]["code"] == "E05_CAPACITY_GAP"
