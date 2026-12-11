@@ -50,7 +50,26 @@ log = logging.getLogger("clawmetry.local_store.projects")
 
 _BUCKET_CACHE: dict = {}
 _BUCKET_CACHE_LOCK = threading.Lock()
+_STORE_CACHE_SEQ = 0
 _IN_CHUNK = 500
+
+
+def _store_cache_token(store: Any) -> Any:
+    """Stable per-instance cache key that survives GC address reuse and
+    sample-mode DB_PATH switches without changing env vars."""
+    global _STORE_CACHE_SEQ
+    token = getattr(store, "_project_bucket_cache_token", None)
+    if token is None:
+        with _BUCKET_CACHE_LOCK:
+            token = getattr(store, "_project_bucket_cache_token", None)
+            if token is None:
+                _STORE_CACHE_SEQ += 1
+                token = _STORE_CACHE_SEQ
+                try:
+                    setattr(store, "_project_bucket_cache_token", token)
+                except Exception:  # noqa: BLE001
+                    return id(store)
+    return token
 
 # Actor on the assignments the collector records from ``CLAWMETRY_PROJECT``.
 ENV_ASSIGNMENT_ACTOR = "daemon:env"
@@ -90,13 +109,7 @@ class ProjectsMixin:
         # the upper end up only admits rows stamped after ``until_epoch``
         # (clock skew); budget status re-filters by its own period bounds.
         until_i = int(-(-int(until_epoch) // _pa.BUCKET_SECS) * _pa.BUCKET_SECS)
-        store_key = (
-            id(self),
-            id(getattr(self, "_conn", None)),
-            getattr(self, "_conn_generation", 0),
-            os.environ.get("CLAWMETRY_LOCAL_STORE_PATH", ""),
-        )
-        key = (store_key, since_b, until_i)
+        key = (_store_cache_token(self), getattr(self, "_conn_generation", 0), since_b, until_i)
         ttl = _cache_ttl()
         if ttl > 0:
             with _BUCKET_CACHE_LOCK:

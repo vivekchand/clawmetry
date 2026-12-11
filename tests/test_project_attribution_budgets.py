@@ -68,6 +68,11 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(tmp_path / "cm.duckdb"))
     monkeypatch.setenv("CLAWMETRY_AGG_CACHE_TTL", "0")
+    # Isolate from suite-order leaks (cli.main -> CLAWMETRY_ROLE=dashboard,
+    # sample_data.enable_sample_mode -> CLAWMETRY_SAMPLE=1) so get_store()
+    # always opens this fixture's tmp DuckDB.
+    monkeypatch.delenv("CLAWMETRY_ROLE", raising=False)
+    monkeypatch.delenv("CLAWMETRY_SAMPLE", raising=False)
     import clawmetry.local_store as ls
     importlib.reload(ls)
     monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
@@ -77,6 +82,9 @@ def store(tmp_path, monkeypatch):
         s.stop(flush=True)
     except Exception:
         pass
+    ls._store_rw = None
+    ls._store_ro = None
+    ls._store_proxy = None
 
 
 def _session(store, sid, cwd, started="2026-09-01T09:00:00Z", **extra):
@@ -1102,23 +1110,32 @@ def test_usage_bucket_cache_is_isolated_across_store_paths(tmp_path, monkeypatch
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CLAWMETRY_AGG_CACHE_TTL", "20")
+    monkeypatch.delenv("CLAWMETRY_ROLE", raising=False)
+    monkeypatch.delenv("CLAWMETRY_SAMPLE", raising=False)
     monkeypatch.setattr(lsp, "_BUCKET_CACHE", {})
 
-    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(tmp_path / "a.duckdb"))
+    path_a = tmp_path / "a.duckdb"
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(path_a))
     importlib.reload(ls)
     monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
     store_a = ls.get_store()
+    assert ls.DB_PATH == path_a
     try:
         _session(store_a, "claude_code:a", "/work/api")
         _spend(store_a, "claude_code:a", "2026-09-01T10:00:00Z", 5.0)
         assert store_a.query_project_usage(days=30, now=NOW)["totals"]["cost_usd"] == pytest.approx(5.0)
     finally:
         store_a.stop(flush=True)
+        ls._store_rw = None
+        ls._store_ro = None
+        ls._store_proxy = None
 
-    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(tmp_path / "b.duckdb"))
+    path_b = tmp_path / "b.duckdb"
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(path_b))
     importlib.reload(ls)
     monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
     store_b = ls.get_store()
+    assert ls.DB_PATH == path_b
     try:
         _session(store_b, "claude_code:b", "/work/web")
         _spend(store_b, "claude_code:b", "2026-09-01T10:00:00Z", 1.25)
@@ -1127,6 +1144,9 @@ def test_usage_bucket_cache_is_isolated_across_store_paths(tmp_path, monkeypatch
         assert set(_by_label(usage_b)) == {"web"}
     finally:
         store_b.stop(flush=True)
+        ls._store_rw = None
+        ls._store_ro = None
+        ls._store_proxy = None
 
 
 def test_query_project_usage_includes_exact_now_boundary_and_preserves_session_start(store):
