@@ -190,9 +190,14 @@ def to_epoch(ts: Any) -> float | None:
     if ts is None or ts == "":
         return None
     if isinstance(ts, datetime):
-        return (ts if ts.tzinfo else ts.astimezone()).timestamp()
+        try:
+            return (ts if ts.tzinfo else ts.astimezone()).timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(ts, (int, float)) and not isinstance(ts, bool):
         v = float(ts)
+        if not math.isfinite(v):
+            return None
         return v / 1000.0 if v > 1e12 else v
     s = str(ts).strip()
     try:
@@ -317,8 +322,10 @@ def annotate_superseded(assignments: list[dict]) -> list[dict]:
     out = [dict(a) for a in assignments]
     for a in out:
         a["superseded_by"] = None
-        a_from = to_epoch(a.get("effective_from")) or -math.inf
-        a_to = to_epoch(a.get("effective_to")) or math.inf
+        a_from_e = to_epoch(a.get("effective_from"))
+        a_to_e = to_epoch(a.get("effective_to"))
+        a_from = -math.inf if a_from_e is None else a_from_e
+        a_to = math.inf if a_to_e is None else a_to_e
         later = None
         for b in out:
             if b is a or (b.get("match_type"), b.get("match_value")) != (
@@ -326,13 +333,24 @@ def annotate_superseded(assignments: list[dict]) -> list[dict]:
                 continue
             if _created(b) <= _created(a):
                 continue
-            b_from = to_epoch(b.get("effective_from")) or -math.inf
-            b_to = to_epoch(b.get("effective_to")) or math.inf
+            b_from_e = to_epoch(b.get("effective_from"))
+            b_to_e = to_epoch(b.get("effective_to"))
+            b_from = -math.inf if b_from_e is None else b_from_e
+            b_to = math.inf if b_to_e is None else b_to_e
             if b_from < a_to and a_from < b_to and (later is None or _created(b) < _created(later)):
                 later = b
         if later is not None:
             a["superseded_by"] = later.get("assignment_id")
     return out
+
+
+def _serialize_bound(raw: Any, epoch: float) -> str | None:
+    if isinstance(raw, str):
+        return raw.strip()
+    try:
+        return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def validate_assignment(body: Any) -> tuple[dict | None, str | None]:
@@ -363,16 +381,18 @@ def validate_assignment(body: Any) -> tuple[dict | None, str | None]:
         return None, "reason is required, so the assignment's history explains itself"
     frm, to = body.get("effective_from"), body.get("effective_to")
     frm_e, to_e = to_epoch(frm), to_epoch(to)
-    if frm not in (None, "") and frm_e is None:
+    frm_s = _serialize_bound(frm, frm_e) if frm_e is not None else None
+    to_s = _serialize_bound(to, to_e) if to_e is not None else None
+    if frm not in (None, "") and (frm_e is None or frm_s is None):
         return None, "effective_from must be an ISO-8601 timestamp"
-    if to not in (None, "") and to_e is None:
+    if to not in (None, "") and (to_e is None or to_s is None):
         return None, "effective_to must be an ISO-8601 timestamp"
     if frm_e is not None and to_e is not None and to_e <= frm_e:
         return None, "effective_to must be later than effective_from"
     return {"match_type": mt, "match_value": mv[:200], "project_name": name,
             "reason": reason[:_MAX_REASON],
-            "effective_from": str(frm) if frm_e is not None else None,
-            "effective_to": str(to) if to_e is not None else None}, None
+            "effective_from": frm_s,
+            "effective_to": to_s}, None
 
 
 # ── budgets ──────────────────────────────────────────────────────────────
@@ -387,8 +407,11 @@ def validate_budget(body: Any) -> tuple[dict | None, str | None]:
     pid = str(body.get("project_id") or "").strip()
     if not is_project_id(pid):
         return None, "project_id must be a project id from /api/projects"
+    raw_amount = body.get("amount")
+    if isinstance(raw_amount, bool):
+        return None, "amount must be a number"
     try:
-        amount = float(body.get("amount"))
+        amount = float(raw_amount)
     except (TypeError, ValueError):
         return None, "amount must be a number"
     if not math.isfinite(amount) or amount <= 0:
@@ -418,9 +441,15 @@ def validate_budget(body: Any) -> tuple[dict | None, str | None]:
 
 def crossed_thresholds(spent: float, amount: float,
                        thresholds: Iterable[int] = THRESHOLDS) -> list[int]:
-    if not amount or amount <= 0:
+    if isinstance(spent, bool) or isinstance(amount, bool):
         return []
-    return [int(t) for t in thresholds if spent >= amount * (float(t) / 100.0) - 1e-9]
+    try:
+        spent_f, amount_f = float(spent), float(amount)
+    except (TypeError, ValueError):
+        return []
+    if not math.isfinite(spent_f) or not math.isfinite(amount_f) or amount_f <= 0:
+        return []
+    return [int(t) for t in thresholds if spent_f >= amount_f * (float(t) / 100.0) - 1e-9]
 
 
 def summarize_buckets(buckets: Iterable[dict], start: datetime, end: datetime,
@@ -434,16 +463,43 @@ def summarize_buckets(buckets: Iterable[dict], start: datetime, end: datetime,
     unpriced_events = 0
     by_day: dict[str, float] = {}
     for b in buckets:
+        if not isinstance(b, dict):
+            continue
         if sessions is not None and b.get("session_id") not in sessions:
             continue
         t = b.get("bucket")
-        if t is None or not (s_e <= t < e_e):
+        if t is None or isinstance(t, bool):
             continue
-        c = float(b.get("cost_usd") or 0.0)
+        try:
+            t_f = float(t)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(t_f) or not (s_e <= t_f < e_e):
+            continue
+        raw_c = b.get("cost_usd")
+        if raw_c is None or isinstance(raw_c, bool):
+            c = 0.0
+        else:
+            try:
+                c = float(raw_c)
+            except (TypeError, ValueError):
+                c = 0.0
+            if not math.isfinite(c):
+                c = 0.0
         cost += c
-        unpriced_tokens += int(b.get("unpriced_tokens") or 0)
-        unpriced_events += int(b.get("unpriced_events") or 0)
-        day = local_day(t, tz)
+        raw_ut = b.get("unpriced_tokens")
+        if not isinstance(raw_ut, bool):
+            try:
+                unpriced_tokens += int(raw_ut or 0)
+            except (TypeError, ValueError):
+                pass
+        raw_ue = b.get("unpriced_events")
+        if not isinstance(raw_ue, bool):
+            try:
+                unpriced_events += int(raw_ue or 0)
+            except (TypeError, ValueError):
+                pass
+        day = local_day(t_f, tz)
         by_day[day] = by_day.get(day, 0.0) + c
     return {"spent_usd": round(cost, 6), "unpriced_tokens": unpriced_tokens,
             "unpriced_events": unpriced_events, "by_day": by_day}

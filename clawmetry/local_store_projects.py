@@ -90,7 +90,13 @@ class ProjectsMixin:
         # the upper end up only admits rows stamped after ``until_epoch``
         # (clock skew); budget status re-filters by its own period bounds.
         until_i = int(-(-int(until_epoch) // _pa.BUCKET_SECS) * _pa.BUCKET_SECS)
-        key = (since_b, until_i)
+        store_key = (
+            id(self),
+            id(getattr(self, "_conn", None)),
+            getattr(self, "_conn_generation", 0),
+            os.environ.get("CLAWMETRY_LOCAL_STORE_PATH", ""),
+        )
+        key = (store_key, since_b, until_i)
         ttl = _cache_ttl()
         if ttl > 0:
             with _BUCKET_CACHE_LOCK:
@@ -176,9 +182,15 @@ class ProjectsMixin:
             for sid, cwd, started, last in self._fetch(
                     f"SELECT session_id, cwd, started_at, last_active_at FROM sessions "
                     f"WHERE session_id IN ({marks})", chunk):  # nosec B608 - marks is ? placeholders; ids are bound
-                cur = out.get(sid)
-                if cur is None or (not cur["cwd"] and cwd):
-                    out[str(sid)] = {"cwd": cwd or "", "started_at": started or last}
+                sid_key = str(sid)
+                cur = out.get(sid_key)
+                if cur is None:
+                    out[sid_key] = {"cwd": cwd or "", "started_at": started or last}
+                else:
+                    if not cur["cwd"] and cwd:
+                        cur["cwd"] = cwd
+                    if cur["started_at"] is None and (started or last):
+                        cur["started_at"] = started or last
         return out
 
     def _resolve_projects(self, session_ids: list) -> dict[str, dict]:
@@ -231,7 +243,7 @@ class ProjectsMixin:
         now_e = float(now) if now is not None else time.time()
         since_e = now_e - n_days * 86400
         try:
-            buckets = self._project_usage_buckets(since_e, now_e)
+            buckets = self._project_usage_buckets(since_e, now_e + 1)
         except Exception:  # noqa: BLE001
             return {"available": False, "reason": "store_query_failed",
                     "projects": [], "totals": {}}
