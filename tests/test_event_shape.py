@@ -302,3 +302,80 @@ def test_first_user_prompt_accepts_adapter_events():
     evs = [Ev("message", "assistant", "hello", 2.0), Ev("message", "user", "do the thing", 3.0)]
     assert es.first_user_prompt(evs) == "do the thing"
     assert es.first_user_prompt([]) == ""
+
+
+def test_first_user_prompt_orders_mixed_timezones_numeric_epochs_and_small_caps():
+    mixed_tz = [
+        {"event_type": "message", "ts": "2026-09-01T10:00:00Z",
+         "data": {"role": "user", "content": "later utc"}},
+        {"event_type": "message", "ts": "2026-09-01T11:30:00+02:00",
+         "data": {"role": "user", "content": "earlier offset"}},
+    ]
+    assert es.first_user_prompt(mixed_tz) == "earlier offset"
+
+    numeric = [
+        {"event_type": "message", "ts": 10.0,
+         "data": {"role": "user", "content": "second"}},
+        {"event_type": "message", "ts": 9.0,
+         "data": {"role": "user", "content": "first"}},
+    ]
+    assert es.first_user_prompt(numeric) == "first"
+
+    with_zero = [
+        {"event_type": "message", "ts": 5.0,
+         "data": {"role": "user", "content": "later"}},
+        {"event_type": "message", "ts": 0.0,
+         "data": {"role": "user", "content": "epoch zero"}},
+    ]
+    assert es.first_user_prompt(with_zero) == "epoch zero"
+
+    one = [{"event_type": "message", "ts": "2026-09-01T00:00:00Z",
+            "data": {"role": "user", "content": "abcdefghij"}}]
+    assert es.first_user_prompt(one, max_chars=0) == ""
+    assert es.first_user_prompt(one, max_chars=2) == "ab"
+    assert es.first_user_prompt(one, max_chars=3) == "abc"
+    assert es.first_user_prompt(one, max_chars=6) == "abc..."
+
+
+def test_flag_and_benign_error_handle_string_false_nan_and_camel_case():
+    # String "false"/"0" for benign_error must not silence a real error.
+    for falsy in ("false", "0", "no"):
+        shape = es.classify("tool_result", {
+            "role": "tool", "content": "boom", "tool_name": "Bash",
+            "is_error": True, "benign_error": falsy,
+        })
+        assert shape["is_error"] is True, falsy
+
+    # NaN is not a truthy error flag.
+    nan_shape = es.classify("tool_result", {
+        "role": "tool", "content": "ok", "tool_name": "Bash",
+        "is_error": float("nan"),
+    })
+    assert nan_shape["is_error"] is False
+
+    # Anthropic tool_result blocks: string "false" is False, camelCase isError works,
+    # and benign_error suppresses block-level errors too.
+    row_false = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "is_error": "false", "content": "ok"},
+    ]}}
+    assert es.classify("user", row_false)["is_error"] is False
+
+    row_camel = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t2", "isError": True, "content": "failed"},
+    ]}}
+    assert es.classify("user", row_camel)["is_error"] is True
+
+    row_benign = {"type": "user", "benign_error": True, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t3", "is_error": True, "content": "EISDIR"},
+    ]}}
+    assert es.classify("user", row_benign)["is_error"] is False
+
+
+def test_tool_result_blocks_fall_back_past_empty_first_result_text():
+    row = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "is_error": False, "content": ""},
+        {"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": "Permission denied"},
+    ]}}
+    shape = es.classify("user", row)
+    assert shape["block_kind"] == "tool_result"
+    assert shape["text"] == "Permission denied"

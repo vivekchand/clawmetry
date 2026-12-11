@@ -8,7 +8,61 @@ public module stays short enough to read top to bottom.
 from __future__ import annotations
 
 import json
+import math
+import re
+from datetime import datetime, timezone
 from typing import Any
+
+_ISO_FRAC_RE = re.compile(r"\.(\d+)")
+
+
+def _parse_iso_epoch(s: str) -> float | None:
+    norm = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        m = _ISO_FRAC_RE.search(norm)
+        if not m:
+            return None
+        frac = m.group(1)[:6].ljust(6, "0")
+        try:
+            dt = datetime.fromisoformat(norm[: m.start()] + "." + frac + norm[m.end() :])
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _ts_sort_key(ts: Any) -> tuple | None:
+    """Chronological sort key for ISO-8601, numeric epoch, or opaque string."""
+    if ts is None or ts == "" or isinstance(ts, bool):
+        return None
+    if isinstance(ts, (int, float)):
+        v = float(ts)
+        if not math.isfinite(v):
+            return None
+        return (0, v / 1000.0 if v > 1e12 else v)
+    if isinstance(ts, datetime):
+        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+        try:
+            return (0, dt.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return None
+    s = _s(ts).strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+        if math.isfinite(v):
+            return (0, v / 1000.0 if v > 1e12 else v)
+    except ValueError:
+        pass
+    ep = _parse_iso_epoch(s)
+    return (0, ep) if ep is not None else (1, s)
 
 # ── Classifier + helpers ───────────────────────────────────────────────────
 # Pure plumbing: never a turn, never a span. Kept in sync with the reader
@@ -119,7 +173,7 @@ def split_blocks(blocks: Any) -> dict[str, Any]:
             out["tool_results"].append({
                 "tool_use_id": b.get("tool_use_id") or "",
                 "content": b.get("content"),
-                "is_error": bool(b.get("is_error")),
+                "is_error": _flag(b.get("is_error"), b.get("isError")),
             })
     out["text"] = "\n".join(texts)
     out["thinking"] = "\n".join(out["thinking_blocks"])
@@ -144,7 +198,7 @@ def _flag(*values: Any) -> bool:
         elif isinstance(v, str):
             if v.strip().lower() in ("1", "true", "yes", "error"):
                 return True
-        elif isinstance(v, (int, float)) and v:
+        elif isinstance(v, (int, float)) and math.isfinite(v) and v:
             return True
     return False
 
@@ -341,7 +395,7 @@ def _classify(event_type: Any, data: Any) -> dict[str, Any]:
             _get("is_error", "isError"), ex.get("isError"), ex.get("is_error"),
             et.endswith("error"),
         )
-        if d.get("benign_error") or inner.get("benign_error"):
+        if _flag(d.get("benign_error"), inner.get("benign_error")):
             out["is_error"] = False
         out["tool_results"] = [{
             "tool_use_id": _get("tool_use_id", "toolUseId") or ex.get("toolUseId")
@@ -390,7 +444,8 @@ def _classify(event_type: Any, data: Any) -> dict[str, Any]:
     explicit_tool = _clean_tool_name(d.get("tool_name") or d.get("toolName") or "")
     is_err = _flag(d.get("isError"), d.get("is_error"), ex.get("isError"),
                    ex.get("is_error"))
-    if d.get("benign_error"):
+    benign = _flag(d.get("benign_error"), inner.get("benign_error"))
+    if benign:
         is_err = False
 
     if et == "thinking" or (it == "thinking" and not parts["text"]):
@@ -410,9 +465,12 @@ def _classify(event_type: Any, data: Any) -> dict[str, Any]:
         out["role"] = "tool"
         out["block_kind"] = "tool_result"
         out["tool_name"] = explicit_tool
-        out["is_error"] = is_err or any(r["is_error"] for r in parts["tool_results"])
+        out["is_error"] = False if benign else (
+            is_err or any(r["is_error"] for r in parts["tool_results"])
+        )
         if not out["text"]:
-            out["text"] = _content_text(parts["tool_results"][0].get("content"))
+            texts = [_content_text(r.get("content")) for r in parts["tool_results"]]
+            out["text"] = "\n".join(t for t in texts if t)
         return out
 
     if role == "tool":
