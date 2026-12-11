@@ -48,7 +48,29 @@ def _ls_call(method_name, **kwargs):
 
 
 def _since_iso(window_secs: int) -> str:
-    return datetime.fromtimestamp(time.time() - window_secs, tz=timezone.utc).isoformat()
+    since_epoch = max(0.0, time.time() - max(0, int(window_secs)))
+    return datetime.fromtimestamp(since_epoch, tz=timezone.utc).isoformat()
+
+
+def _gap_sort_key(gap: dict) -> tuple[int, float, str]:
+    ts = gap.get("ts")
+    ep = None
+    if isinstance(ts, str):
+        s = ts.strip()
+        if s:
+            try:
+                dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ep = dt.timestamp()
+            except ValueError:
+                ep = None
+    if ep is None:
+        from clawmetry.self_diagnostics import to_epoch
+        ep = to_epoch(ts)
+    if ep is not None:
+        return (1, ep, str(gap.get("event_id") or ""))
+    return (0, 0.0, str(ts or ""))
 
 
 @bp_capability_gaps.route("/api/capability-gaps")
@@ -86,7 +108,7 @@ def api_capability_gaps():
     gaps = _cg.classify_events(rows, runtime=runtime)
     if code:
         gaps = [g for g in gaps if g.get("code") == code]
-    gaps.sort(key=lambda g: str(g.get("ts") or ""), reverse=True)
+    gaps.sort(key=_gap_sort_key, reverse=True)
     truncated = len(gaps) > limit
     gaps = gaps[:limit]
 
