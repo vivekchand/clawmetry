@@ -44,6 +44,7 @@ import json
 import logging
 import os
 import platform
+import tempfile
 import threading
 import time
 import urllib.request
@@ -60,6 +61,9 @@ CONFIG_DIR = Path.home() / ".clawmetry"
 INSTALL_ID_FILE = CONFIG_DIR / "install_id"
 OPTOUT_MARKER = CONFIG_DIR / "notelemetry"
 STATE_FILE = CONFIG_DIR / "telemetry_state.json"
+_FALSY = frozenset({"", "0", "false", "no", "off"})
+_STATE_LOCK = threading.Lock()
+_INSTALL_ID_LOCK = threading.Lock()
 
 # CI env-var → provider name. Order matters when more than one is set
 # (some providers leave others' vars in for back-compat); pick the most
@@ -96,9 +100,9 @@ def _is_optout() -> bool:
     out of respect even though it's not a perfect fit for OSS install
     counters.
     """
-    if os.environ.get("CLAWMETRY_NO_TELEMETRY", "").strip() not in ("", "0", "false", "False"):
+    if os.environ.get("CLAWMETRY_NO_TELEMETRY", "").strip().lower() not in _FALSY:
         return True
-    if os.environ.get("DO_NOT_TRACK", "").strip() not in ("", "0", "false", "False"):
+    if os.environ.get("DO_NOT_TRACK", "").strip().lower() not in _FALSY:
         return True
     if OPTOUT_MARKER.exists():
         return True
@@ -109,11 +113,12 @@ def _detect_ci() -> tuple[bool, str | None]:
     """Return (is_ci, provider_name_or_None).
 
     Walks the ``_CI_PROVIDERS`` list in priority order; first hit wins.
-    "Hit" is any non-empty value, since some providers set the var to
-    things other than ``true``.
+    "Hit" is any non-falsy value, since some providers set the var to
+    things other than ``true`` while local overrides use ``0`` or ``false``.
     """
     for env_var, name in _CI_PROVIDERS:
-        if os.environ.get(env_var, "").strip():
+        val = os.environ.get(env_var, "").strip().lower()
+        if val and val not in _FALSY:
             return True, name
     return False, None
 
@@ -132,6 +137,25 @@ def _detect_agent() -> str:
     return "none"
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _ensure_install_id() -> str | None:
     """Read existing install_id, or create one and persist.
 
@@ -140,15 +164,15 @@ def _ensure_install_id() -> str | None:
     pollute logs every time.
     """
     try:
-        if INSTALL_ID_FILE.exists():
-            txt = INSTALL_ID_FILE.read_text(encoding="utf-8").strip()
-            # Sanity-check it's a UUID-shaped thing; otherwise regenerate.
-            if 16 < len(txt) <= 64 and all(c in "0123456789abcdef-" for c in txt):
-                return txt
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        new = str(uuid.uuid4())
-        INSTALL_ID_FILE.write_text(new + "\n", encoding="utf-8")
-        return new
+        with _INSTALL_ID_LOCK:
+            if INSTALL_ID_FILE.exists():
+                txt = INSTALL_ID_FILE.read_text(encoding="utf-8").strip()
+                # Sanity-check it's a UUID-shaped thing; otherwise regenerate.
+                if 16 < len(txt) <= 64 and all(c in "0123456789abcdefABCDEF-" for c in txt):
+                    return txt.lower()
+            new = str(uuid.uuid4())
+            _atomic_write_text(INSTALL_ID_FILE, new + "\n")
+            return new
     except Exception as e:
         log.debug("telemetry: cannot persist install_id: %s", e)
         return None
@@ -238,7 +262,8 @@ def _post(payload: dict, url: str, api_key: str = "") -> None:
         # function is fire-and-forget and swallows every exception, so neither
         # would ever be reported. Screened before the request is built.
         # See clawmetry/url_guard.py.
-        if not _url_guard.is_http_url(url):
+        clean_url = str(url or "").strip()
+        if not _url_guard.is_http_url(clean_url):
             log.debug("telemetry: post skipped, url scheme must be http/https")
             return
         body = json.dumps(payload).encode("utf-8")
@@ -246,15 +271,16 @@ def _post(payload: dict, url: str, api_key: str = "") -> None:
             "Content-Type": "application/json",
             "User-Agent":   f"clawmetry/{payload.get('version','?')} install-telemetry",
         }
-        if api_key.startswith("cm_"):
-            headers["Authorization"] = f"Bearer {api_key}"
+        clean_key = str(api_key or "").strip()
+        if clean_key.startswith("cm_"):
+            headers["Authorization"] = f"Bearer {clean_key}"
         req = urllib.request.Request(
-            url,
+            clean_url,
             data=body,
             method="POST",
             headers=headers,
         )
-        ctx = _ssl_context() if url.lower().startswith("https://") else None
+        ctx = _ssl_context() if clean_url.lower().startswith("https://") else None
         with urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
             req, timeout=TELEMETRY_TIMEOUT_SEC, context=ctx
         ) as r:
@@ -276,8 +302,7 @@ def _read_state() -> dict:
 
 def _write_state(state: dict) -> None:
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        _atomic_write_text(STATE_FILE, json.dumps(state))
     except Exception as e:
         log.debug("telemetry: cannot persist state: %s", e)
 
@@ -308,16 +333,17 @@ def _record_reported(install_id: str, version: str, event: str) -> None:
     """Persist that ``version`` has been reported, after a post attempt.
     Also writes the legacy ``.pinged`` marker so a downgrade to an older
     clawmetry (which only knows the marker) stays silent."""
-    state = _read_state()
-    now = int(time.time())
-    if not state.get("first_version"):
-        state["first_version"] = version
-        state["first_ts"] = now
-    state["install_id"] = install_id
-    state["last_version"] = version
-    state["last_ts"] = now
-    state["last_event"] = event
-    _write_state(state)
+    with _STATE_LOCK:
+        state = _read_state()
+        now = int(time.time())
+        if not state.get("first_version"):
+            state["first_version"] = version
+            state["first_ts"] = now
+        state["install_id"] = install_id
+        state["last_version"] = version
+        state["last_ts"] = now
+        state["last_event"] = event
+        _write_state(state)
     _mark_pinged(install_id)
 
 
@@ -350,7 +376,7 @@ def _resolve_telemetry_url() -> str:
     A custom endpoint (self-hosted / enterprise, see clawmetry.endpoints)
     means data stays inside the deployment: skip the managed-cloud install
     pings entirely unless CLAWMETRY_TELEMETRY_URL is explicitly set."""
-    url = os.environ.get("CLAWMETRY_TELEMETRY_URL", "")
+    url = os.environ.get("CLAWMETRY_TELEMETRY_URL", "").strip()
     if url:
         return url
     try:
@@ -446,15 +472,16 @@ def ping_once(event: str, version: str = "unknown",
     nothing was sent."""
     if _is_optout():
         return None
-    state = _read_state()
-    sent = state.get("once_events")
-    if not isinstance(sent, dict):
-        sent = {}
-    if event in sent:
-        return None
-    sent[event] = int(time.time())
-    state["once_events"] = sent
-    _write_state(state)
+    with _STATE_LOCK:
+        state = _read_state()
+        sent = state.get("once_events")
+        if not isinstance(sent, dict):
+            sent = {}
+        if event in sent:
+            return None
+        sent[event] = int(time.time())
+        state["once_events"] = sent
+        _write_state(state)
     return ping_event(event, version, extra)
 
 
@@ -529,7 +556,7 @@ def _sync_mode(cfg: dict) -> str:
         pass
     if cfg.get("local_only"):
         return "local"
-    if str(cfg.get("api_key") or "").startswith("cm_"):
+    if str(cfg.get("api_key") or "").strip().startswith("cm_"):
         return "cloud"
     return "unknown"
 
@@ -559,7 +586,7 @@ def _monitored_runtimes() -> list:
 def _build_desktop_payload(version: str) -> dict:
     cfg = _read_config()
     try:
-        open_count = int(os.environ.get("CLAWMETRY_DESKTOP_OPEN_COUNT", "") or 0)
+        open_count = max(0, int(os.environ.get("CLAWMETRY_DESKTOP_OPEN_COUNT", "") or 0))
     except ValueError:
         open_count = 0
     runtimes = _monitored_runtimes()
@@ -567,10 +594,10 @@ def _build_desktop_payload(version: str) -> dict:
         "install_id":      _ensure_install_id() or "",
         "event":           "desktop_ready",
         "stage":           "daemon",
-        "session_id":      os.environ.get("CLAWMETRY_DESKTOP_SESSION", "")[:64],
+        "session_id":      os.environ.get("CLAWMETRY_DESKTOP_SESSION", "").strip()[:64],
         "open_count":      open_count,
         "first_open":      open_count == 1,
-        "desktop_version": os.environ.get("CLAWMETRY_DESKTOP_VERSION", "")[:32],
+        "desktop_version": os.environ.get("CLAWMETRY_DESKTOP_VERSION", "").strip()[:32],
         "version":         version,
         "os":              platform.system() or "unknown",
         "os_version":      platform.release() or "",
@@ -579,7 +606,7 @@ def _build_desktop_payload(version: str) -> dict:
         "mode":            _sync_mode(cfg),
         "runtimes":        runtimes,
         "runtime_count":   len(runtimes),
-        "node_id":         str(cfg.get("node_id") or "")[:64],
+        "node_id":         str(cfg.get("node_id") or "").strip()[:64],
     }
 
 
@@ -613,7 +640,7 @@ def _send_desktop_ping(version: str) -> None:
         payload = _build_desktop_payload(version)
         if not payload.get("install_id"):
             return
-        api_key = str(_read_config().get("api_key") or "")
+        api_key = str(_read_config().get("api_key") or "").strip()
         _post(payload, url, api_key=api_key)
     except Exception as e:
         log.debug("telemetry: desktop ping failed: %s", e)

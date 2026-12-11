@@ -289,3 +289,149 @@ def test_ping_once_respects_optout(telemetry, monkeypatch):
         assert telemetry.ping_once("gate_shown", "1.0.0") is None
         urlopen.assert_not_called()
     assert "once_events" not in telemetry._read_state()
+
+
+def test_optout_env_falsy_values_are_case_insensitive(telemetry, monkeypatch):
+    for var in ("CLAWMETRY_NO_TELEMETRY", "DO_NOT_TRACK"):
+        monkeypatch.delenv("CLAWMETRY_NO_TELEMETRY", raising=False)
+        monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+        for val in ("FALSE", "No", "OFF", "  false  "):
+            monkeypatch.setenv(var, val)
+            assert telemetry._is_optout() is False, f"unexpected opt-out for {var}={val!r}"
+        monkeypatch.setenv(var, "1")
+        assert telemetry._is_optout() is True
+
+
+def test_ci_detection_ignores_falsy_env_overrides(telemetry, monkeypatch):
+    for val in ("0", "false", "FALSE", "no", "off"):
+        monkeypatch.setenv("CI", val)
+        assert telemetry._detect_ci() == (False, None), f"unexpected CI hit for CI={val!r}"
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    monkeypatch.setenv("CI", "true")
+    assert telemetry._detect_ci() == (True, "generic")
+
+
+def test_resolve_telemetry_url_and_post_strip_whitespace(telemetry, monkeypatch):
+    monkeypatch.setenv("SELF_HOSTED", "true")
+    monkeypatch.setenv("CLAWMETRY_TELEMETRY_URL", "   ")
+    assert telemetry._resolve_telemetry_url() == ""
+
+    monkeypatch.setenv("CLAWMETRY_TELEMETRY_URL", "  https://collector.acme.internal/i  ")
+    assert telemetry._resolve_telemetry_url() == "https://collector.acme.internal/i"
+
+    captured = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b""
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured.append((req.full_url, dict(req.header_items()), context))
+        return _Resp()
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        telemetry._post(
+            {"version": "1.0.0"},
+            "  https://collector.acme.internal/i  ",
+            api_key="  cm_live_123  ",
+        )
+
+    assert len(captured) == 1
+    url, headers, ctx = captured[0]
+    assert url == "https://collector.acme.internal/i"
+    assert ctx is not None
+    assert headers.get("Authorization") == "Bearer cm_live_123"
+
+
+def test_ensure_install_id_preserves_uppercase_uuid(telemetry):
+    upper = "550E8400-E29B-41D4-A716-446655440000"
+    telemetry.INSTALL_ID_FILE.write_text(upper + "\n", encoding="utf-8")
+    assert telemetry._ensure_install_id() == upper.lower()
+
+
+def test_ping_once_serializes_concurrent_calls_and_preserves_lifecycle_state(telemetry, monkeypatch):
+    import threading
+    import time
+
+    orig_read = telemetry._read_state
+
+    def slow_read():
+        data = orig_read()
+        time.sleep(0.05)
+        return data
+
+    monkeypatch.setattr(telemetry, "_read_state", slow_read)
+
+    sent = []
+    monkeypatch.setattr(
+        telemetry,
+        "ping_event",
+        lambda e, v, x=None: sent.append(e) or object(),
+    )
+
+    barrier = threading.Barrier(2)
+    results = []
+
+    def worker():
+        barrier.wait()
+        results.append(telemetry.ping_once("gate_shown", "1.0.0"))
+
+    threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=5)
+
+    assert sent == ["gate_shown"]
+    assert sum(1 for r in results if r is not None) == 1
+
+    # Concurrent _record_reported + ping_once must not clobber each other's keys.
+    barrier2 = threading.Barrier(2)
+
+    def rec_worker():
+        barrier2.wait()
+        telemetry._record_reported("id-1", "1.2.3", "install")
+
+    def once_worker():
+        barrier2.wait()
+        telemetry.ping_once("second_event", "1.2.3")
+
+    t1 = threading.Thread(target=rec_worker)
+    t2 = threading.Thread(target=once_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    final_state = orig_read()
+    assert final_state.get("last_version") == "1.2.3"
+    assert "second_event" in final_state.get("once_events", {})
+
+
+def test_build_desktop_payload_clamps_negative_open_count_and_strips_fields(telemetry, monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"api_key": "  cm_live_xyz  ", "node_id": "  node-42  "}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(telemetry, "CONFIG_JSON", cfg_path)
+    monkeypatch.setattr(telemetry, "NOCLOUD_MARKER", tmp_path / "nocloud")
+    monkeypatch.setattr(telemetry, "_monitored_runtimes", lambda: [])
+    monkeypatch.setenv("CLAWMETRY_DESKTOP_OPEN_COUNT", "-5")
+    monkeypatch.setenv("CLAWMETRY_DESKTOP_SESSION", "  sess-9  ")
+    monkeypatch.setenv("CLAWMETRY_DESKTOP_VERSION", "  0.12.900  ")
+
+    payload = telemetry._build_desktop_payload("0.12.900")
+    assert payload["open_count"] == 0
+    assert payload["first_open"] is False
+    assert payload["session_id"] == "sess-9"
+    assert payload["desktop_version"] == "0.12.900"
+    assert payload["node_id"] == "node-42"
+    assert payload["mode"] == "cloud"
