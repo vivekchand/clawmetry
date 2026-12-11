@@ -68,6 +68,11 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(tmp_path / "cm.duckdb"))
     monkeypatch.setenv("CLAWMETRY_AGG_CACHE_TTL", "0")
+    # Isolate from suite-order leaks (cli.main -> CLAWMETRY_ROLE=dashboard,
+    # sample_data.enable_sample_mode -> CLAWMETRY_SAMPLE=1) so get_store()
+    # always opens this fixture's tmp DuckDB.
+    monkeypatch.delenv("CLAWMETRY_ROLE", raising=False)
+    monkeypatch.delenv("CLAWMETRY_SAMPLE", raising=False)
     import clawmetry.local_store as ls
     importlib.reload(ls)
     monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
@@ -77,6 +82,9 @@ def store(tmp_path, monkeypatch):
         s.stop(flush=True)
     except Exception:
         pass
+    ls._store_rw = None
+    ls._store_ro = None
+    ls._store_proxy = None
 
 
 def _session(store, sid, cwd, started="2026-09-01T09:00:00Z", **extra):
@@ -999,3 +1007,164 @@ def test_the_project_panel_is_wired_into_the_usage_tab_and_the_english_catalog()
     used = set(re.findall(r"usage\.project_[a-z_]+", app + page))
     assert len(used) > 20
     assert not sorted(k for k in used if k not in catalog)
+
+
+# ── regression guards (bounds, non-finite/bool inputs, cache isolation) ──
+
+
+def test_numeric_epoch_assignment_bounds_survive_store_round_trip(store):
+    _repo(store, "/work/api")
+    _session(store, "claude_code:before", "/work/api", started="2026-08-20T09:00:00Z")
+    _session(store, "claude_code:after", "/work/api", started="2026-09-01T09:00:00Z")
+    _spend(store, "claude_code:before", "2026-08-20T10:00:00Z", 1.0)
+    _spend(store, "claude_code:after", "2026-09-01T10:00:00Z", 2.0)
+    pid = _pid(store, "api")
+
+    cutoff = int(datetime(2026, 9, 1, 0, 0, tzinfo=timezone.utc).timestamp())
+    res = store.add_project_assignment(
+        match_type="project", match_value=pid, project_name="Client Epoch",
+        reason="epoch kickoff", effective_from=cutoff, actor="lead")
+    assert res["ok"], res
+    assert res["assignment"]["effective_from"] == "2026-09-01T00:00:00+00:00"
+
+    projects = _by_label(store.query_project_usage(days=30, now=NOW))
+    assert projects["api"]["cost_usd"] == pytest.approx(1.0)
+    assert projects["Client Epoch"]["cost_usd"] == pytest.approx(2.0)
+
+
+def test_to_epoch_and_validation_reject_non_finite_and_bool_inputs(store):
+    from clawmetry import project_attribution as pa
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert pa.to_epoch(bad) is None
+
+    _session(store, "claude_code:a", "/work/api")
+    _spend(store, "claude_code:a", "2026-09-01T10:00:00Z", 1.0)
+    pid = _pid(store, "api")
+
+    for bad_ts in (float("nan"), float("inf"), 1e30):
+        clean, err = pa.validate_assignment({
+            "match_type": "project", "match_value": pid,
+            "project_name": "Client X", "reason": "r",
+            "effective_from": bad_ts,
+        })
+        assert clean is None and err is not None
+
+    assert not store.record_env_project_assignments("Client X", since=float("nan"))["ok"]
+
+    for bad_amount in (True, False):
+        clean, err = pa.validate_budget({
+            "project_id": pid, "amount": bad_amount,
+            "currency": "USD", "period": "month", "timezone": "UTC",
+        })
+        assert clean is None and "number" in (err or "")
+        res = store.upsert_project_budget(
+            project_id=pid, amount=bad_amount, currency="USD",
+            period="month", timezone_name="UTC")
+        assert not res["ok"]
+
+
+def test_annotate_superseded_preserves_epoch_zero_bounds():
+    from clawmetry import project_attribution as pa
+
+    rows = [
+        {"assignment_id": "pa_1", "match_type": "project", "match_value": _REPO_ID,
+         "project_name": "Old", "effective_from": None, "effective_to": 0, "created_at": 1},
+        {"assignment_id": "pa_2", "match_type": "project", "match_value": _REPO_ID,
+         "project_name": "New", "effective_from": 0, "effective_to": None, "created_at": 2},
+    ]
+    annotated = pa.annotate_superseded(rows)
+    assert annotated[0]["superseded_by"] is None
+    assert annotated[1]["superseded_by"] is None
+
+
+def test_crossed_thresholds_and_summarize_buckets_ignore_non_finite_and_bool():
+    from clawmetry import project_attribution as pa
+
+    assert pa.crossed_thresholds(10.0, float("nan")) == []
+    assert pa.crossed_thresholds(float("nan"), 10.0) == []
+    assert pa.crossed_thresholds(float("inf"), 10.0) == []
+    assert pa.crossed_thresholds(True, 1.0) == []
+    assert pa.crossed_thresholds(10.0, True) == []
+
+    start = datetime(2026, 9, 1, 0, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 9, 2, 0, 0, tzinfo=timezone.utc)
+    ts = int(datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc).timestamp())
+    buckets = [
+        "not-a-dict",
+        {"session_id": "s1", "bucket": ts, "cost_usd": float("nan"), "unpriced_tokens": 5, "unpriced_events": 1},
+        {"session_id": "s1", "bucket": ts, "cost_usd": float("inf")},
+        {"session_id": "s1", "bucket": ts, "cost_usd": True},
+        {"session_id": "s1", "bucket": ts, "cost_usd": 2.5, "unpriced_tokens": 10, "unpriced_events": 2},
+    ]
+    summary = pa.summarize_buckets(buckets, start, end, timezone.utc, sessions={"s1"})
+    assert summary["spent_usd"] == pytest.approx(2.5)
+    assert summary["by_day"]["2026-09-01"] == pytest.approx(2.5)
+    assert summary["unpriced_tokens"] == 15
+    assert summary["unpriced_events"] == 3
+
+
+def test_usage_bucket_cache_is_isolated_across_store_paths(tmp_path, monkeypatch):
+    import clawmetry.local_store as ls
+    import clawmetry.local_store_projects as lsp
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAWMETRY_AGG_CACHE_TTL", "20")
+    monkeypatch.delenv("CLAWMETRY_ROLE", raising=False)
+    monkeypatch.delenv("CLAWMETRY_SAMPLE", raising=False)
+    monkeypatch.setattr(lsp, "_BUCKET_CACHE", {})
+
+    path_a = tmp_path / "a.duckdb"
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(path_a))
+    importlib.reload(ls)
+    monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
+    store_a = ls.get_store()
+    assert ls.DB_PATH == path_a
+    try:
+        _session(store_a, "claude_code:a", "/work/api")
+        _spend(store_a, "claude_code:a", "2026-09-01T10:00:00Z", 5.0)
+        assert store_a.query_project_usage(days=30, now=NOW)["totals"]["cost_usd"] == pytest.approx(5.0)
+    finally:
+        store_a.stop(flush=True)
+        ls._store_rw = None
+        ls._store_ro = None
+        ls._store_proxy = None
+
+    path_b = tmp_path / "b.duckdb"
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(path_b))
+    importlib.reload(ls)
+    monkeypatch.setattr(ls, "_daemon_registered", lambda *a, **k: False)
+    store_b = ls.get_store()
+    assert ls.DB_PATH == path_b
+    try:
+        _session(store_b, "claude_code:b", "/work/web")
+        _spend(store_b, "claude_code:b", "2026-09-01T10:00:00Z", 1.25)
+        usage_b = store_b.query_project_usage(days=30, now=NOW)
+        assert usage_b["totals"]["cost_usd"] == pytest.approx(1.25)
+        assert set(_by_label(usage_b)) == {"web"}
+    finally:
+        store_b.stop(flush=True)
+        ls._store_rw = None
+        ls._store_ro = None
+        ls._store_proxy = None
+
+
+def test_query_project_usage_includes_exact_now_boundary_and_preserves_session_start(store):
+    _session(store, "claude_code:edge", "/work/api", started="2026-09-02T12:00:00Z")
+    _spend(store, "claude_code:edge", "2026-09-02T12:00:00Z", 3.25)
+    usage = store.query_project_usage(days=30, now=NOW)
+    assert usage["totals"]["cost_usd"] == pytest.approx(3.25)
+
+    class _DupRowStore(type(store)):
+        pass
+
+    dummy = object.__new__(_DupRowStore)
+    dummy._fetch = lambda sql, params: [
+        ("claude_code:dup", "", "2026-08-20T09:00:00Z", None),
+        ("claude_code:dup", "/work/api", None, None),
+    ]
+    merged = dummy._project_sessions(["claude_code:dup"])
+    assert merged["claude_code:dup"] == {
+        "cwd": "/work/api",
+        "started_at": "2026-08-20T09:00:00Z",
+    }
