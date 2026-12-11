@@ -199,6 +199,46 @@
 #   uv pip compile ll.in --generate-hashes --python-version 3.11 \
 #     --python-platform x86_64-unknown-linux-gnu -o ci-litellm-proxy.txt
 # then re-apply the security floors listed above.
+#
+# ORJSON 3.13.0 CARRIES FOUR ADVISORIES THAT NO RELEASE FIXES, AND IS DECLARED
+# IN audit-acceptance.json. This acceptance is a different shape from every
+# other entry in that file, so the distinction is written here rather than left
+# to be re-derived. The others say "a fix exists, but it needs a newer Python
+# than this job runs". This one says there is no fix to install at all:
+#
+#   GHSA-8w9h-qcf8-jg86 (CVE-2026-111182, PYSEC-2026-4403) -- hash collisions
+#       in orjson.loads() can substitute one JSON object key for another.
+#   GHSA-gxwc-9pfr-x84p (CVE-2026-111186, PYSEC-2026-4404) -- heap buffer
+#       overflow in orjson.dumps() serialising strings followed by numbers.
+#   GHSA-xx49-6mph-j9xm (CVE-2026-111189, PYSEC-2026-4405) -- use-after-free
+#       in orjson.loads() decoding a released memoryview.
+#   GHSA-x24x-6cph-g679 (CVE-2026-120506, PYSEC-2026-4406) -- heap buffer
+#       overflow in orjson.dumps() closing nested arrays.
+#
+# Measured 2026-12-11. All four OSV records end in `last_affected: 3.13.0` with
+# NO `fixed` event, and 3.13.0 is the newest orjson PyPI publishes -- so this
+# pin is already at the latest release and there is no version to bump to. The
+# audit's instruction is to "fix the pin if a fix is installable on the
+# interpreter this file serves"; here a fix is installable on no interpreter,
+# because none has been published. Neither the OSV records nor the PYSEC
+# entries carry a CVSS severity, so none is claimed here.
+#
+# WHAT ENDS IT: the first orjson release above 3.13.0 that OSV marks as fixing
+# these ids. Then bump the pin here, re-hash it, and DELETE the orjson entry
+# from .github/requirements/audit-acceptance.json.
+# tests/test_python_pin_audit_coverage.py holds every acceptance to the version
+# actually pinned, so the bump goes red until the declaration moves with it --
+# that guard, not a reviewer's memory, is what stops this acceptance outliving
+# its reason.
+#
+# HOW NARROW THE EXPOSURE IS. orjson is transitive here, via litellm, and this
+# set is installed only by litellm-gateway.yml, into its own virtualenv on an
+# ephemeral runner. It is in no published wheel, not in the self-hosted image,
+# and reaches no user machine. The JSON this job serialises and parses is the
+# traffic it generates against its own proxy, in the same job. All four
+# advisories describe parsing or serialising attacker-shaped input, which is
+# not what is on that wire.
+#
 aiohappyeyeballs==2.7.1 \
     --hash=sha256:065665c041c42a5938ed220bdcd7230f22527fbec085e1853d2402c8a3615d9d \
     --hash=sha256:9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472
