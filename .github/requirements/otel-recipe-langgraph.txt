@@ -40,6 +40,48 @@
 # otel-recipe-langgraph job is not part of `E2E Gate (required)`, so nothing
 # stopped that merge. Pair every bump by hand, here and on the page.
 
+#
+# ORJSON 3.13.0 CARRIES FOUR ADVISORIES THAT NO RELEASE FIXES, AND IS DECLARED
+# IN audit-acceptance.json. This acceptance is a different shape from every
+# other entry in that file, so the distinction is written here rather than left
+# to be re-derived. The others say "a fix exists, but it needs a newer Python
+# than this job runs". This one says there is no fix to install at all:
+#
+#   GHSA-8w9h-qcf8-jg86 (CVE-2026-111182, PYSEC-2026-4403) -- hash collisions
+#       in orjson.loads() can substitute one JSON object key for another.
+#   GHSA-gxwc-9pfr-x84p (CVE-2026-111186, PYSEC-2026-4404) -- heap buffer
+#       overflow in orjson.dumps() serialising strings followed by numbers.
+#   GHSA-xx49-6mph-j9xm (CVE-2026-111189, PYSEC-2026-4405) -- use-after-free
+#       in orjson.loads() decoding a released memoryview.
+#   GHSA-x24x-6cph-g679 (CVE-2026-120506, PYSEC-2026-4406) -- heap buffer
+#       overflow in orjson.dumps() closing nested arrays.
+#
+# Measured 2026-12-11. All four OSV records end in `last_affected: 3.13.0` with
+# NO `fixed` event, and 3.13.0 is the newest orjson PyPI publishes -- so this
+# pin is already at the latest release and there is no version to bump to. The
+# audit's instruction is to "fix the pin if a fix is installable on the
+# interpreter this file serves"; here a fix is installable on no interpreter,
+# because none has been published. Neither the OSV records nor the PYSEC
+# entries carry a CVSS severity, so none is claimed here.
+#
+# WHAT ENDS IT: the first orjson release above 3.13.0 that OSV marks as fixing
+# these ids. Then bump the pin here, re-hash it, and DELETE the orjson entry
+# from .github/requirements/audit-acceptance.json.
+# tests/test_python_pin_audit_coverage.py holds every acceptance to the version
+# actually pinned, so the bump goes red until the declaration moves with it --
+# that guard, not a reviewer's memory, is what stops this acceptance outliving
+# its reason.
+#
+# HOW NARROW THE EXPOSURE IS. orjson is transitive here, via langsmith, and
+# this set is installed only by ci.yml's otel-recipe-langgraph job, into its
+# own virtualenv on an ephemeral runner. It is in no published wheel, not in
+# the self-hosted image, and reaches no user machine -- the recipe's own
+# user-facing pin set is examples/otel/langgraph/requirements.txt, which
+# resolves its closure on the user's machine rather than from this lock. The
+# JSON this job serialises and parses is the recipe's own spans, emitted and
+# received inside the same job. All four advisories describe parsing or
+# serialising attacker-shaped input, which is not what is on that wire.
+#
 annotated-types==0.8.0 \
     --hash=sha256:13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7 \
     --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0

@@ -115,6 +115,44 @@
         ],
         "reason": "pip 26.0.1 is the last pip that supports Python 3.9; 26.1 moved Requires-Python to >=3.10 and every release since has kept it there, so no fix is installable here. A bump is refused by tests/test_pip_bootstrap_py39_pin.py, which exists because the only job that installs this file (release-canary.yml) does not run on pull requests. Every one of these advisories concerns what pip does while RESOLVING and fetching from an index, and the two installs this pip performs are this file itself (--require-hashes, one name, artifact already verified) and a clawmetry==<version> from PyPI in the canary job. CI-only, one call site."
       }
+    ],
+    ".github/requirements/ci-litellm-proxy.txt": [
+      {
+        "package": "orjson",
+        "version": "3.13.0",
+        "ids": [
+          "PYSEC-2026-4403",
+          "PYSEC-2026-4404",
+          "PYSEC-2026-4405",
+          "PYSEC-2026-4406"
+        ],
+        "ghsa_aliases": [
+          "GHSA-8w9h-qcf8-jg86",
+          "GHSA-gxwc-9pfr-x84p",
+          "GHSA-xx49-6mph-j9xm",
+          "GHSA-x24x-6cph-g679"
+        ],
+        "reason": "ci-litellm-proxy.txt pins orjson 3.13.0, which is the NEWEST release PyPI publishes for it (measured 2026-12-11), so there is no bump available from inside this file. All four OSV records (PYSEC-2026-4403/4404/4405/4406) end in `last_affected: 3.13.0` with no `fixed` event: upstream has published no patched release, on any interpreter. That makes this a different acceptance from the others in this file -- not \"the fix needs a newer Python\" but \"no fix exists yet\" -- and it ends at the first orjson release above 3.13.0 that OSV marks as fixing these ids, at which point the pin moves and this entry is deleted. orjson is transitive via litellm; the set is installed only by litellm-gateway.yml, into its own virtualenv on an ephemeral runner, and is in no published wheel and not in the self-hosted image, so nothing here reaches a user machine. All four advisories describe parsing or serialising attacker-shaped JSON; the JSON in this job is the traffic it generates against its own proxy in the same job. Neither OSV nor the PYSEC entries carry a CVSS severity, so none is claimed. Long form in the pin file's header."
+      }
+    ],
+    ".github/requirements/otel-recipe-langgraph.txt": [
+      {
+        "package": "orjson",
+        "version": "3.13.0",
+        "ids": [
+          "PYSEC-2026-4403",
+          "PYSEC-2026-4404",
+          "PYSEC-2026-4405",
+          "PYSEC-2026-4406"
+        ],
+        "ghsa_aliases": [
+          "GHSA-8w9h-qcf8-jg86",
+          "GHSA-gxwc-9pfr-x84p",
+          "GHSA-xx49-6mph-j9xm",
+          "GHSA-x24x-6cph-g679"
+        ],
+        "reason": "otel-recipe-langgraph.txt pins orjson 3.13.0, which is the NEWEST release PyPI publishes for it (measured 2026-12-11), so there is no bump available from inside this file. All four OSV records (PYSEC-2026-4403/4404/4405/4406) end in `last_affected: 3.13.0` with no `fixed` event: upstream has published no patched release, on any interpreter. That makes this a different acceptance from the others in this file -- not \"the fix needs a newer Python\" but \"no fix exists yet\" -- and it ends at the first orjson release above 3.13.0 that OSV marks as fixing these ids, at which point the pin moves and this entry is deleted. orjson is transitive via langsmith; the set is installed only by ci.yml's otel-recipe-langgraph job, into its own virtualenv on an ephemeral runner, and is in no published wheel and not in the self-hosted image, so nothing here reaches a user machine. All four advisories describe parsing or serialising attacker-shaped JSON; the JSON in this job is the recipe's own spans, emitted and received inside the same job. Neither OSV nor the PYSEC entries carry a CVSS severity, so none is claimed. Long form in the pin file's header."
+      }
     ]
   },
   "unauditable": {
