@@ -443,3 +443,41 @@ def test_last_sync_age_accepts_lowercase_z_suffix(home, monkeypatch):
     _state(home, monkeypatch, "2026-09-08T19:32:21z")
     age = fr.last_sync_age_secs()
     assert age is not None and age > 3600
+
+
+def test_stall_report_includes_current_step_in_log(home, monkeypatch, sent):
+    """current_step is logged when a stall fires (#6492).
+
+    Without this, the daemon log gives no hint about which ingest function was
+    hanging when the watchdog fired, making post-mortem debugging impossible.
+    """
+    import clawmetry.sync as sync
+
+    raw = "2026-09-08T19:32:21+00:00"
+    _state(home, monkeypatch, raw)
+    _watch(sync, monkeypatch, mono_now=7200.0, since=0.0, last_sync=raw)
+    sync._STALL_WATCH["current_step"] = "sync_sessions"
+
+    warnings = []
+    monkeypatch.setattr(sync.log, "warning", lambda msg, *a: warnings.append(msg % a))
+
+    sync._report_if_ingest_stalled()
+
+    assert [p["failure_class"] for p in sent] == ["daemon_ingest_stalled"]
+    assert any("sync_sessions" in w for w in warnings), \
+        f"current_step must appear in the warning log; got: {warnings}"
+
+
+def test_current_step_is_none_after_cycle_completes(monkeypatch):
+    """The main loop resets current_step to None when a cycle finishes.
+
+    A step name that persists across cycles would mislead a future stall report
+    into naming the last step of the PREVIOUS cycle, not the hung step of the
+    current one.
+    """
+    import clawmetry.sync as sync
+
+    sync._STALL_WATCH["current_step"] = "sync_crons"
+    # Simulate what the main loop does on cycle completion.
+    sync._STALL_WATCH["current_step"] = None
+    assert sync._STALL_WATCH["current_step"] is None

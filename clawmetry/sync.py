@@ -536,7 +536,7 @@ _STALLED_INGEST_SECS = float(os.environ.get("CLAWMETRY_STALLED_INGEST_SECS", "")
 # prev_beat_mono tracks consecutive heartbeat timestamps so the check can
 # detect suspend/resume on Windows (where time.monotonic() advances during
 # system sleep, unlike Darwin and Linux).
-_STALL_WATCH = {"last_sync": None, "since_mono": None, "prev_beat_mono": None}
+_STALL_WATCH = {"last_sync": None, "since_mono": None, "prev_beat_mono": None, "current_step": None}
 
 # A gap between consecutive heartbeat firings larger than this means the
 # machine was suspended. 10x the normal 30 s interval is an unambiguous signal.
@@ -594,6 +594,8 @@ def _report_if_ingest_stalled() -> None:
         if since is None or (now_mono - since) <= _STALLED_INGEST_SECS:
             return
 
+        step = _STALL_WATCH.get("current_step") or "unknown"
+        log.warning("daemon_ingest_stalled: last completed sync %.0fs ago (stuck in: %s)", age, step)
         _fr.report_daemon_failure("daemon_ingest_stalled",
                                   version=_get_version())
     except Exception as e:  # noqa: BLE001 - the watchdog must never die
@@ -27257,11 +27259,13 @@ def run_daemon() -> None:
             # source stalled ingest forever while the separate heartbeat
             # thread kept reporting the daemon as alive
             # (field-failure #5800/#5801, daemon_ingest_stalled).
+            _STALL_WATCH["current_step"] = "sync_memory"
             try:
                 mem = sync_memory(config, state, paths)
             except Exception as _mem_e:
                 log.warning("memory sync error (non-fatal): %s", _mem_e)
                 mem = 0
+            _STALL_WATCH["current_step"] = "sync_runtime_memory_files"
             try:
                 sync_runtime_memory_files(config, state, paths)
             except Exception as _rme:
@@ -27295,17 +27299,20 @@ def run_daemon() -> None:
             except Exception as _dlq_e:
                 log.debug("sync_dlq replay failed (continuing): %s", _dlq_e)
 
+            _STALL_WATCH["current_step"] = "sync_sessions"
             try:
                 ev = sync_sessions(config, state, paths)
             except Exception as _sess_e:
                 log.warning("session sync error (non-fatal): %s", _sess_e)
                 ev = 0
+            _STALL_WATCH["current_step"] = "sync_claude_cli_sessions"
             try:
                 ev += sync_claude_cli_sessions(config, state, paths)
             except Exception as _cli_e:
                 log.warning("claude-cli session sync error (non-fatal): %s", _cli_e)
             # NemoClaw sandbox-internal sessions (#3116) — openshell exec path.
             # No-op when openshell is absent or no sandbox has openclaw sessions.
+            _STALL_WATCH["current_step"] = "sync_sandbox_sessions_openshell"
             try:
                 ev += sync_sandbox_sessions_openshell(config, state)
             except Exception as _sb_e:
@@ -27316,6 +27323,7 @@ def run_daemon() -> None:
             # per-session file/SQLite reads when one IS present.
             now_fam = time.time()
             if now_fam - last_family > family_interval:
+                _STALL_WATCH["current_step"] = "sync_family_runtimes"
                 try:
                     ev += sync_family_runtimes(config, state, paths)
                     try:
@@ -27333,6 +27341,7 @@ def run_daemon() -> None:
             # Closes #1226 — the P0 follow-up to PR #1224. Failure is
             # non-fatal: the next cycle will retry from the saved offset.
             handled_claude_ids: set[str] = set()
+            _STALL_WATCH["current_step"] = "sync_openclaw_claude_sessions_via_index"
             try:
                 oc_cc_idx, handled_claude_ids = (
                     sync_openclaw_claude_sessions_via_index(
@@ -27352,6 +27361,7 @@ def run_daemon() -> None:
             # mid-spawn, or one whose binding was lost on a crash. Skip
             # sessions already handled by the index path above so we don't
             # double-process. Failure is non-fatal.
+            _STALL_WATCH["current_step"] = "sync_openclaw_claude_sessions"
             try:
                 oc_cc = sync_openclaw_claude_sessions(
                     config, state, paths,
@@ -27368,15 +27378,18 @@ def run_daemon() -> None:
             # entirely — the user observed "I message Diya on Telegram and
             # ClawMetry shows nothing in Brain." Failure is non-fatal: the
             # next cycle will retry from the saved offset.
+            _STALL_WATCH["current_step"] = "sync_channel_messages"
             try:
                 ev += sync_channel_messages(config, state, paths)
             except Exception as _ce:
                 log.warning(f"channel sync error (non-fatal): {_ce}")
+            _STALL_WATCH["current_step"] = "sync_session_metadata"
             try:
                 sm = sync_session_metadata(config, state)
             except Exception as _sm_e:
                 log.warning("session metadata sync error (non-fatal): %s", _sm_e)
                 sm = 0
+            _STALL_WATCH["current_step"] = "sync_crons"
             try:
                 crons = sync_crons(config, state, paths)
             except Exception as _crons_e:
@@ -27430,6 +27443,7 @@ def run_daemon() -> None:
             lg = 0
             now_log = time.time()
             if now_log - last_log_sync > log_sync_interval:
+                _STALL_WATCH["current_step"] = "sync_logs"
                 try:
                     lg = sync_logs(config, state, paths)
                 except Exception as _lg_e:
@@ -27497,6 +27511,7 @@ def run_daemon() -> None:
             # extra lock is needed for the cross-thread write.
             _STALL_WATCH["last_sync"] = state["last_sync"]
             _STALL_WATCH["since_mono"] = time.monotonic()
+            _STALL_WATCH["current_step"] = None
             # Audit fix (2026-05-17): force a synchronous local-store flush
             # BEFORE persisting the cursor state. Belt-and-suspenders to
             # ``_flush_session_batch``'s own per-batch flush — covers any
