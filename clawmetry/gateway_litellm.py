@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 from typing import Any
 
 from clawmetry import cost_basis as _cost_basis
@@ -75,7 +76,11 @@ _LITERAL_PARSE_CAP = 16_000
 
 
 def _nonempty(v: Any) -> bool:
-    return v is not None and v != ""
+    if v is None:
+        return False
+    if isinstance(v, str):
+        return bool(v.strip())
+    return True
 
 
 def _str_or_none(v: Any) -> str | None:
@@ -86,13 +91,13 @@ def _str_or_none(v: Any) -> str | None:
 
 
 def _float_or_none(v: Any) -> float | None:
-    if not _nonempty(v):
+    if isinstance(v, bool) or not _nonempty(v):
         return None
     try:
         f = float(v)
     except (TypeError, ValueError):
         return None
-    if f != f or f in (float("inf"), float("-inf")):
+    if not math.isfinite(f):
         return None
     return f
 
@@ -102,18 +107,43 @@ def _int_or_none(v: Any) -> int | None:
     return None if f is None else int(f)
 
 
+def _normalize_window_days(window_days: Any, default: int = 7) -> int:
+    if window_days is None or isinstance(window_days, bool) or window_days == 0:
+        return default
+    if isinstance(window_days, int):
+        return max(1, min(window_days, 365))
+    if isinstance(window_days, float):
+        if not math.isfinite(window_days):
+            return default
+        val = int(window_days)
+        return default if val == 0 else max(1, min(val, 365))
+    if isinstance(window_days, str):
+        raw = window_days.strip()
+        if not raw:
+            return default
+        try:
+            val = int(raw)
+        except ValueError:
+            return default
+        return default if val == 0 else max(1, min(val, 365))
+    return default
+
+
 def _parse_literal(v: Any) -> dict:
     """A dict from a JSON or Python-repr string LiteLLM put on a span.
     Anything else, or anything too large, is an empty dict."""
     if isinstance(v, dict):
         return v
-    if not isinstance(v, str) or not v or len(v) > _LITERAL_PARSE_CAP:
+    if not isinstance(v, str):
+        return {}
+    s = v.strip()
+    if not s or len(s) > _LITERAL_PARSE_CAP:
         return {}
     try:
-        out = json.loads(v)
+        out = json.loads(s)
     except (ValueError, TypeError):
         try:
-            out = ast.literal_eval(v)
+            out = ast.literal_eval(s)
         except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
             return {}
     return out if isinstance(out, dict) else {}
@@ -180,8 +210,16 @@ def ledger_record(
     export replaces its row (no total moves) while a separate request, which
     LiteLLM exports as a separate span, is a separate row.
     """
-    if not is_billable_request(attrs) or not trace_id or not span_id:
+    clean_trace = _str_or_none(trace_id)
+    clean_span = _str_or_none(span_id)
+    clean_start = _float_or_none(start_ts)
+    if not is_billable_request(attrs) or not clean_trace or not clean_span or clean_start is None:
         return None
+    clean_received = _float_or_none(received_at)
+    if clean_received is None:
+        clean_received = clean_start
+    clean_duration = _float_or_none(duration_ms)
+    res_attrs = resource_attrs if isinstance(resource_attrs, dict) else {}
 
     hidden = _parse_literal(attrs.get("hidden_params"))
     usage = _parse_literal(attrs.get("metadata.usage_object"))
@@ -192,10 +230,13 @@ def ledger_record(
 
     error_type = _str_or_none(attrs.get("error.type"))
     # OTel status code 2 is ERROR on both decoders (protobuf enum, JSON int).
-    try:
-        failed = int(status_code or 0) == 2
-    except (TypeError, ValueError):
-        failed = str(status_code or "").upper().endswith("ERROR")
+    if isinstance(status_code, bool):
+        failed = False
+    else:
+        try:
+            failed = int(status_code or 0) == 2
+        except (TypeError, ValueError, OverflowError):
+            failed = str(status_code or "").strip().upper().endswith("ERROR")
     success = not (failed or error_type)
 
     tokens_in = _int_or_none(attrs.get("gen_ai.usage.input_tokens"))
@@ -223,8 +264,8 @@ def ledger_record(
         "provider": _str_or_none(attrs.get("gen_ai.system")),
         "streaming": streaming,
         "request_type": _str_or_none(attrs.get("llm.request.type")),
-        "span_id": span_id,
-        "parent_span_id": parent_span_id or None,
+        "span_id": clean_span,
+        "parent_span_id": _str_or_none(parent_span_id),
         "request_id": _str_or_none(attrs.get("gen_ai.request.id")),
         # Nothing derived from the virtual key rides in this blob: no key hash
         # and no other ``metadata.user_api_key_*`` value. The key is already
@@ -237,13 +278,13 @@ def ledger_record(
         "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write,
         "error_type": error_type,
-        "service_name": _str_or_none(resource_attrs.get("service.name")),
+        "service_name": _str_or_none(res_attrs.get("service.name")),
     }
 
     return {
-        "record_id": "{}:{}:{}".format(GATEWAY_SOURCE, trace_id, span_id),
-        "ts": float(start_ts),
-        "received_at": float(received_at),
+        "record_id": "{}:{}:{}".format(GATEWAY_SOURCE, clean_trace, clean_span),
+        "ts": clean_start,
+        "received_at": clean_received,
         "event_name": "litellm.request",
         "session_id": None,
         "user_id": _str_or_none(attrs.get("metadata.user_api_key_user_id")),
@@ -251,16 +292,16 @@ def ledger_record(
         "org_id": _str_or_none(attrs.get("metadata.user_api_key_org_id")),
         "team": _str_or_none(attrs.get("metadata.user_api_key_team_id")),
         "repo": None,
-        "node_id": _str_or_none(resource_attrs.get("host.name")),
+        "node_id": _str_or_none(res_attrs.get("host.name")),
         "agent_type": GATEWAY_SOURCE,
-        "service_name": _str_or_none(resource_attrs.get("service.name")),
+        "service_name": _str_or_none(res_attrs.get("service.name")),
         "model": deployment_model,
         "provider": details["provider"],
         "cost_usd": cost,
         "tokens_input": tokens_in,
         "tokens_output": tokens_out,
         "token_count": tokens_total,
-        "duration_ms": duration_ms,
+        "duration_ms": clean_duration,
         "tool_name": None,
         "decision": None,
         "success": success,
@@ -268,7 +309,7 @@ def ledger_record(
         # Typed ledger columns the gateway read groups and joins on.
         "source": GATEWAY_SOURCE,
         "cost_source": details["cost_source"],
-        "trace_id": trace_id,
+        "trace_id": clean_trace,
         "response_id": _str_or_none(attrs.get("gen_ai.response.id")),
         "key_alias": _str_or_none(attrs.get("metadata.user_api_key_alias")),
         "team_alias": _str_or_none(attrs.get("metadata.user_api_key_team_alias")),
@@ -320,7 +361,7 @@ SELECT team, MAX(team_alias), user_id, MAX(user_email), key_alias,
        SUM(CASE WHEN NOT is_replay AND COALESCE(success, TRUE)
                  AND COALESCE(cost_source, '') <> ? THEN 1 ELSE 0 END),
        SUM(CASE WHEN NOT is_replay AND cost_source = ? THEN cost_usd END),
-       COUNT(CASE WHEN NOT is_replay AND cost_source = ? THEN 1 END),
+       COUNT(CASE WHEN NOT is_replay AND cost_source = ? THEN cost_usd END),
        SUM(CASE WHEN NOT is_replay THEN tokens_input END),
        SUM(CASE WHEN NOT is_replay THEN tokens_output END),
        SUM(CASE WHEN correlated THEN 1 ELSE 0 END),
@@ -366,8 +407,9 @@ def gateway_usage(fetch, *, window_days: int = 7, now: float | None = None) -> d
     """
     import time as _time
 
-    days = max(1, min(int(window_days or 7), 365))
-    since = (now if now is not None else _time.time()) - days * 86400
+    days = _normalize_window_days(window_days)
+    now_ts = _float_or_none(now)
+    since = (now_ts if now_ts is not None else _time.time()) - days * 86400
     params = [
         GATEWAY_SOURCE, since, GATEWAY_SOURCE, GATEWAY_SOURCE, GATEWAY_SOURCE,
         COST_SOURCE_REPORTED, COST_SOURCE_REPORTED, COST_SOURCE_REPORTED,
@@ -378,12 +420,13 @@ def gateway_usage(fetch, *, window_days: int = 7, now: float | None = None) -> d
         (team, team_alias, user_id, user_email, key_alias, requests, failed,
          replays, not_reported, cost, cost_rows, tin, tout, correlated,
          first_ts, last_ts) = row
+        cost_val = _float_or_none(cost)
         part = {
             "user_id": user_id, "user_email": user_email, "key_alias": key_alias,
             "requests": int(requests or 0), "failed": int(failed or 0),
             "cache_replays": int(replays or 0),
             "cost_not_reported": int(not_reported or 0),
-            "cost_usd": (round(float(cost), 10) if cost_rows else None),
+            "cost_usd": (round(cost_val, 10) if cost_rows and cost_val is not None else None),
             "tokens_input": int(tin or 0), "tokens_output": int(tout or 0),
             "correlated": int(correlated or 0),
             "first_ts": float(first_ts) if first_ts is not None else None,
@@ -404,7 +447,14 @@ def gateway_usage(fetch, *, window_days: int = 7, now: float | None = None) -> d
         key=lambda t: (-(t["cost_usd"] or 0.0), -t["requests"], str(t["team"] or "")),
     )
     for t in ordered:
-        t["users"].sort(key=lambda u: (-(u["cost_usd"] or 0.0), -u["requests"]))
+        t["users"].sort(
+            key=lambda u: (
+                -(u["cost_usd"] or 0.0),
+                -u["requests"],
+                str(u.get("user_id") or ""),
+                str(u.get("key_alias") or ""),
+            )
+        )
     totals["uncorrelated"] = totals["requests"] - totals["correlated"]
     return _prov.stamp({
         "available": True,

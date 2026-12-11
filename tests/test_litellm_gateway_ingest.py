@@ -526,3 +526,166 @@ def test_a_litellm_sdk_call_without_proxy_auth_is_not_a_gateway_request():
                             parent_span_id=None, start_ts=1.0, duration_ms=1.0,
                             status_code=0, received_at=1.0) is None
     assert gw.is_litellm_telemetry("litellm", {}) is False
+
+
+def test_gateway_usage_handles_reported_row_with_null_cost_without_crashing(store):
+    _post(_only(_payload(), {ALPHA_ORIGINAL_SPAN}))
+    with store._write_lock:
+        store._conn.execute(
+            "UPDATE otlp_records SET cost_usd = NULL WHERE source = ?",
+            [gw.GATEWAY_SOURCE],
+        )
+    out, teams = _usage(store)
+    assert out["totals"]["requests"] == 1
+    assert out["totals"]["cost_usd"] is None
+    assert teams["team-alpha"]["cost_usd"] is None
+
+
+def test_parse_literal_accepts_whitespace_padded_python_dict_repr():
+    padded_hidden = "  {'response_cost': 0.25, 'litellm_model_name': 'openai/gpt-4o'}  "
+    padded_usage = "\n  {'cache_read_input_tokens': 42, 'cache_creation_input_tokens': 7}  "
+    assert gw._parse_literal(padded_hidden) == {
+        "response_cost": 0.25,
+        "litellm_model_name": "openai/gpt-4o",
+    }
+    rec = gw.ledger_record(
+        attrs={
+            "llm.request.type": "completion",
+            "metadata.user_api_key_hash": "hash-1",
+            "hidden_params": padded_hidden,
+            "metadata.usage_object": padded_usage,
+        },
+        resource_attrs={"service.name": "litellm"},
+        trace_id="t1",
+        span_id="s1",
+        parent_span_id=None,
+        start_ts=100.0,
+        duration_ms=12.5,
+        status_code=0,
+        received_at=101.0,
+    )
+    assert rec is not None
+    assert rec["cost_usd"] == pytest.approx(0.25)
+    assert rec["model"] == "openai/gpt-4o"
+    assert rec["attributes"]["cache_read_tokens"] == 42
+    assert rec["attributes"]["cache_write_tokens"] == 7
+
+
+def test_ledger_record_rejects_bool_numerics_and_handles_missing_resource_and_status_edge_cases():
+    base_attrs = {
+        "llm.request.type": "completion",
+        "metadata.user_api_key_hash": "hash-1",
+        "gen_ai.cost.total_cost": True,
+        "gen_ai.usage.input_tokens": True,
+        "gen_ai.usage.output_tokens": False,
+    }
+    rec = gw.ledger_record(
+        attrs=base_attrs,
+        resource_attrs=None,  # type: ignore[arg-type]
+        trace_id="t1",
+        span_id="s1",
+        parent_span_id=None,
+        start_ts=100.0,
+        duration_ms=True,  # type: ignore[arg-type]
+        status_code=float("inf"),
+        received_at=101.0,
+    )
+    assert rec is not None
+    assert rec["cost_usd"] is None
+    assert rec["cost_source"] == gw.COST_SOURCE_NOT_REPORTED
+    assert rec["tokens_input"] is None
+    assert rec["tokens_output"] is None
+    assert rec["token_count"] is None
+    assert rec["duration_ms"] is None
+    assert rec["success"] is True
+
+    errored = gw.ledger_record(
+        attrs={"llm.request.type": "completion", "metadata.user_api_key_hash": "hash-1"},
+        resource_attrs={},
+        trace_id="t1",
+        span_id="s2",
+        parent_span_id=None,
+        start_ts=100.0,
+        duration_ms=1.0,
+        status_code="STATUS_CODE_ERROR  ",
+        received_at=101.0,
+    )
+    assert errored is not None and errored["success"] is False
+
+    for bad_ts in (float("nan"), float("inf"), True):
+        assert gw.ledger_record(
+            attrs={"llm.request.type": "completion", "metadata.user_api_key_hash": "hash-1"},
+            resource_attrs={},
+            trace_id="t1",
+            span_id="s3",
+            parent_span_id=None,
+            start_ts=bad_ts,  # type: ignore[arg-type]
+            duration_ms=1.0,
+            status_code=0,
+            received_at=101.0,
+        ) is None
+
+
+def test_whitespace_only_markers_and_ids_are_rejected():
+    assert gw.is_litellm_telemetry("litellm", {"model_id": "   "}) is False
+    assert gw.is_billable_request({
+        "llm.request.type": "   ",
+        "metadata.user_api_key_hash": "hash-1",
+    }) is False
+    assert gw.is_billable_request({
+        "llm.request.type": "completion",
+        "metadata.user_api_key_hash": "   ",
+    }) is False
+    assert gw.ledger_record(
+        attrs={"llm.request.type": "completion", "metadata.user_api_key_hash": "hash-1"},
+        resource_attrs={},
+        trace_id="   ",
+        span_id="s1",
+        parent_span_id=None,
+        start_ts=100.0,
+        duration_ms=1.0,
+        status_code=0,
+        received_at=101.0,
+    ) is None
+
+    rec = gw.ledger_record(
+        attrs={
+            "llm.request.type": "completion",
+            "metadata.user_api_key_hash": "hash-1",
+            "llm.is_streaming": "   ",
+        },
+        resource_attrs={},
+        trace_id="  t1  ",
+        span_id="  s1  ",
+        parent_span_id="   ",
+        start_ts=100.0,
+        duration_ms=1.0,
+        status_code=0,
+        received_at=101.0,
+    )
+    assert rec is not None
+    assert rec["record_id"] == f"{gw.GATEWAY_SOURCE}:t1:s1"
+    assert rec["trace_id"] == "t1"
+    assert rec["attributes"]["span_id"] == "s1"
+    assert rec["attributes"]["parent_span_id"] is None
+    assert rec["attributes"]["streaming"] is None
+
+
+def test_gateway_usage_normalizes_malformed_window_days_and_sorts_tied_users_deterministically():
+    captured_since = []
+
+    def empty_fetch(sql, params):
+        captured_since.append(params[1])
+        return []
+
+    for bad_window in (True, False, "bad", float("nan"), float("inf")):
+        out = gw.gateway_usage(empty_fetch, window_days=bad_window, now=float("nan"))  # type: ignore[arg-type]
+        assert out["window_days"] == 7
+        assert captured_since[-1] == captured_since[-1]  # finite (not NaN)
+
+    tied_rows = [
+        ("team-a", "Alpha", "zoe", "zoe@example.test", "k-z", 2, 0, 0, 0, 1.0, 2, 10, 5, 0, 100.0, 101.0),
+        ("team-a", "Alpha", "amy", "amy@example.test", "k-a", 2, 0, 0, 0, 1.0, 2, 10, 5, 0, 100.0, 101.0),
+    ]
+    out = gw.gateway_usage(lambda sql, params: tied_rows, window_days=7, now=200.0)
+    assert [u["user_id"] for u in out["teams"][0]["users"]] == ["amy", "zoe"]
