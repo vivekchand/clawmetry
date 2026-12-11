@@ -399,3 +399,86 @@ def test_hosted_route_fallback_is_200_unavailable_without_local_access(monkeypat
     assert response.status_code == 200
     assert response.get_json()['available'] is False
     assert 'message_count' not in response.get_json()
+
+
+def test_query_candidates_normalizes_malformed_window_days_and_whitespace_scope(store):
+    seed(store, 'one')
+    for bad_window in (None, 'bad', True, False, float('nan'), float('inf')):
+        body = store.query_improve_candidates(window_days=bad_window)
+        assert body['available'] is True
+        assert body['window_days'] == 30
+        assert body['message_count'] == 1
+
+    short = store.query_improve_candidates(window_days=' 7d ')
+    assert short['available'] is True
+    assert short['window_days'] == 7
+
+    trimmed = store.query_improve_candidates(runtime='  CODEX  ', node_id='  node-a  ')
+    assert trimmed['available'] is True
+    assert trimmed['scope'] == {'node_id': 'node-a', 'runtime': 'codex'}
+    assert trimmed['message_count'] == 1
+
+    blank = store.query_improve_candidates(runtime='   ', node_id='   ')
+    assert blank['available'] is True
+    assert blank['scope'] == {'node_id': None, 'runtime': 'all'}
+    assert blank['message_count'] == 1
+
+
+def test_cache_refresh_of_expired_entry_preserves_other_fresh_entry(store, monkeypatch):
+    seed(store, 'one')
+    now = [100.0]
+    monkeypatch.setattr(ic.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(ic, 'CACHE_ENTRIES', 3)
+    calls = []
+    fetch = store._fetch
+
+    def counted(sql, args):
+        calls.append(args)
+        return fetch(sql, args)
+
+    monkeypatch.setattr(store, '_fetch', counted)
+
+    store.query_improve_candidates(window_days=7)   # t=100, fetch #1
+    now[0] = 110.0
+    store.query_improve_candidates(window_days=14)  # t=110, fetch #2
+    now[0] = 150.0
+    store.query_improve_candidates(window_days=7)   # t=150, expired 7d refreshed (#3)
+    now[0] = 155.0
+    store.query_improve_candidates(window_days=30)  # t=155, fetch #4; cache now full (3 entries)
+    now[0] = 160.0
+    store.query_improve_candidates(window_days=14)  # t=160, expired 14d refreshed (#5); must NOT evict fresh 7d
+    assert len(calls) == 5
+    now[0] = 161.0
+    store.query_improve_candidates(window_days=7)   # t=161, 7d is only 11s old -> must be a cache hit
+    assert len(calls) == 5
+
+
+def test_route_window_and_whitespace_query_params(store, monkeypatch):
+    from flask import Flask
+    import routes.improve as route
+
+    seed(store, 'one')
+    app = Flask(__name__)
+    app.register_blueprint(route.bp_improve)
+    monkeypatch.setattr(route, '_store_call', lambda method, **kw: getattr(store, method)(**kw))
+    client = app.test_client()
+
+    r_days = client.get('/api/improve/candidates?window=%20%20&days=7')
+    assert r_days.status_code == 200
+    assert r_days.get_json()['window_days'] == 7
+
+    r_bad_suffix = client.get('/api/improve/candidates?window=7dd')
+    assert r_bad_suffix.status_code == 200
+    assert r_bad_suffix.get_json()['window_days'] == 30
+
+    r_padded = client.get('/api/improve/candidates?runtime=%20codex%20&node_id=%20node-a%20')
+    assert r_padded.status_code == 200
+    body_padded = r_padded.get_json()
+    assert body_padded['scope'] == {'node_id': 'node-a', 'runtime': 'codex'}
+    assert body_padded['message_count'] == 1
+
+    r_blank = client.get('/api/improve/candidates?runtime=%20%20&node_id=%20%20')
+    assert r_blank.status_code == 200
+    body_blank = r_blank.get_json()
+    assert body_blank['scope'] == {'node_id': None, 'runtime': 'all'}
+    assert body_blank['message_count'] == 1

@@ -4,7 +4,11 @@ from __future__ import annotations
 import logging
 from flask import Blueprint, jsonify, request
 
-from clawmetry.improve_candidates import _build_candidates, unavailable  # compatibility for callers/tests
+from clawmetry.improve_candidates import (  # compatibility for callers/tests
+    _build_candidates,
+    _normalize_window_days,
+    unavailable,
+)
 
 bp_improve = Blueprint("improve", __name__)
 _LOGGER = logging.getLogger(__name__)
@@ -17,18 +21,16 @@ def _store_call(method_name: str, **kwargs):
 
 
 def _window_days() -> int:
-    raw = (request.args.get("window") or request.args.get("days") or "30").strip().lower().rstrip("d")
-    try:
-        return min(90, max(1, int(raw)))
-    except (TypeError, ValueError):
-        return 30
+    window = (request.args.get("window") or "").strip()
+    days = (request.args.get("days") or "").strip()
+    return _normalize_window_days(window or days or "30")
 
 
 @bp_improve.route("/api/improve/candidates", methods=["GET"])
 def get_improve_candidates():
     days = _window_days()
-    runtime = request.args.get("runtime") or None
-    node_id = request.args.get("node_id") or None
+    runtime = (request.args.get("runtime") or "").strip() or None
+    node_id = (request.args.get("node_id") or "").strip() or None
     # Hosted fallback must never inspect this container's local store. The
     # browser interceptor serves the node's encrypted snapshot in normal use.
     from helpers.node_store import running_in_cloud

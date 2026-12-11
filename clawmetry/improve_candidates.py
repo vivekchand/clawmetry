@@ -9,6 +9,7 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import re
 import time
 from typing import Any
@@ -29,6 +30,7 @@ CACHE_ENTRIES = 2
 _MAX_SIGNAL_COUNT = 40
 _MAX_EVIDENCE = 3
 _MAX_KEY_TOKENS = 24
+_ISO_FRAC_RE = re.compile(r"\.(\d+)")
 
 _PREFERENCE_RE = re.compile(
     r"\b(?:from now on|going forward|for future|every time|always|never|"
@@ -114,11 +116,12 @@ def _message_text(data: dict[str, Any]) -> str:
 def _is_user_message(row: dict[str, Any], data: dict[str, Any], text: str) -> bool:
     message = data.get("message") if isinstance(data.get("message"), dict) else {}
     role = data.get("role") or message.get("role")
-    if not role and row.get("event_type") in {"prompt.submitted", "user"}:
+    event_type = str(row.get("event_type") or "").strip().lower()
+    if not role and event_type in {"prompt.submitted", "user", "user_prompt"}:
         role = "user"
     if str(role or "").lower() not in {"user", "human"}:
         return False
-    session_id = row.get("session_id") or ""
+    session_id = str(row.get("session_id") or "").strip()
     workspace_id = str(row.get("workspace_id") or "").replace("\\", "/").lower()
     lowered = text.lower()
     if is_clawmetry_internal_session(session_id):
@@ -185,9 +188,82 @@ def _normalise_key(text: str) -> str:
 
 
 def _excerpt(text: str, limit: int = 280) -> str:
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "…"
+
+
+def _parse_iso_epoch(raw: str) -> float | None:
+    norm = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        m = _ISO_FRAC_RE.search(norm)
+        if not m:
+            return None
+        frac = m.group(1)[:6].ljust(6, "0")
+        try:
+            dt = datetime.fromisoformat(norm[: m.start()] + "." + frac + norm[m.end() :])
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _ts_sort_key(ts: Any) -> tuple[int, float, str]:
+    """Chronological sort key where parsed timestamps outrank opaque or empty values."""
+    if ts is None or ts == "" or isinstance(ts, bool):
+        return (0, 0.0, "")
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        if not math.isfinite(val):
+            return (0, 0.0, "")
+        return (2, val / 1000.0 if val > 1e12 else val, "")
+    if isinstance(ts, datetime):
+        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+        try:
+            return (2, dt.timestamp(), "")
+        except (OverflowError, OSError, ValueError):
+            return (0, 0.0, "")
+    raw = str(ts).strip()
+    if not raw:
+        return (0, 0.0, "")
+    try:
+        val = float(raw)
+        if math.isfinite(val):
+            return (2, val / 1000.0 if val > 1e12 else val, "")
+    except ValueError:
+        pass
+    epoch = _parse_iso_epoch(raw)
+    if epoch is not None:
+        return (2, epoch, "")
+    return (1, 0.0, raw)
+
+
+def _normalize_window_days(window_days: Any, default: int = 30) -> int:
+    if isinstance(window_days, bool) or window_days is None:
+        return default
+    if isinstance(window_days, int):
+        return max(1, min(window_days, 90))
+    if isinstance(window_days, float):
+        if not math.isfinite(window_days):
+            return default
+        return max(1, min(int(window_days), 90))
+    if isinstance(window_days, str):
+        raw = window_days.strip().lower()
+        if raw.endswith("d"):
+            raw = raw[:-1].strip()
+        try:
+            return max(1, min(int(raw), 90))
+        except ValueError:
+            return default
+    return default
 
 
 def _workspace_label(workspace_id: Any) -> str | None:
@@ -224,6 +300,9 @@ def _pain_score(kind: str, message_count: int, conversation_count: int) -> int:
 
 
 def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[str, Any]:
+    from clawmetry.event_shape import classify, clean_prompt_text
+    from clawmetry.redaction import scrub_payload
+
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     message_count = 0
     all_sessions: set[str] = set()
@@ -231,7 +310,8 @@ def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[s
     seen_messages: set[tuple[str, str]] = set()
 
     for row in rows:
-        from clawmetry.event_shape import classify, clean_prompt_text
+        if not isinstance(row, dict):
+            continue
         data = _decode_event_data(row)
         shape = classify(row.get("event_type") or "message", data)
         if shape["role"] != "user" or shape["block_kind"] != "text":
@@ -243,7 +323,6 @@ def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[s
         # Re-scrub legacy rows before keys, excerpts or labels are derived.
         # redact_text deliberately fails open at ingest. The audited API reports
         # internal failures; withhold this entire slice before it can be cached.
-        from clawmetry.redaction import scrub_payload
         scrubbed, withheld = scrub_payload({
             "text": text, "workspace": str(row.get("workspace_id") or ""),
         })
@@ -251,12 +330,13 @@ def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[s
             raise ValueError("Improve evidence could not be redacted")
         text = scrubbed["text"]
         label = _workspace_label(scrubbed["workspace"])
-        message_key = (str(row.get("session_id") or ""), text)
+        session_id = str(row.get("session_id") or "").strip()
+        message_key = (session_id, text)
         if message_key in seen_messages:
             continue
         seen_messages.add(message_key)
-        if row.get("session_id"):
-            all_sessions.add(str(row["session_id"]))
+        if session_id:
+            all_sessions.add(session_id)
         if label:
             all_workspaces.add(label)
         message_count += 1
@@ -280,13 +360,12 @@ def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[s
         # Event replication can repeat the same message with a slightly
         # different ingest timestamp. A signal is recurrence across
         # conversations, so count one exact message once per session.
-        event_key = (str(row.get("session_id") or ""), text)
+        event_key = (session_id, text)
         if event_key in group.setdefault("event_keys", set()):
             continue
         group["event_keys"].add(event_key)
-        group["sessions"].add(str(row.get("session_id") or ""))
-        if row.get("session_id"):
-            all_sessions.add(str(row.get("session_id")))
+        if session_id:
+            group["sessions"].add(session_id)
         if label:
             group["workspaces"].add(label)
             all_workspaces.add(label)
@@ -304,7 +383,7 @@ def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[s
 
     candidates = []
     for group in groups.values():
-        examples = sorted(group["examples"], key=lambda item: str(item.get("ts") or ""), reverse=True)
+        examples = sorted(group["examples"], key=lambda item: _ts_sort_key(item.get("ts")), reverse=True)
         sessions = {sid for sid in group["sessions"] if sid}
         workspaces = sorted(group["workspaces"])
         conversation_count = len(sessions)
@@ -336,7 +415,9 @@ def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[s
                 "projects": workspaces[:5],
                 "runtimes": runtimes,
                 "harness_applicability": runtimes,
-                "observed_harness": runtimes[0] if len(runtimes) == 1 else "multiple",
+                "observed_harness": (
+                    runtimes[0] if len(runtimes) == 1 else ("multiple" if len(runtimes) > 1 else "unknown")
+                ),
                 "scope": scope,
                 "pain_score": pain_score,
                 "confidence_score": confidence_score,
@@ -347,7 +428,10 @@ def _build_candidates(rows: list[dict[str, Any]], *, window_days: int) -> dict[s
             }
         )
 
-    candidates.sort(key=lambda item: (item["_score"], str(item.get("last_seen") or "")), reverse=True)
+    candidates.sort(
+        key=lambda item: (item["_score"], _ts_sort_key(item.get("last_seen"))),
+        reverse=True,
+    )
     for item in candidates:
         item.pop("_score", None)
     return {
@@ -538,17 +622,29 @@ def query_candidates(store, *, window_days=30, runtime=None, node_id=None, inclu
     Returned values are copies so route/snapshot consumers cannot poison cache.
     """
     from clawmetry import entitlements, redaction
-    days = max(1, min(int(window_days), 90))
-    runtime = str(runtime or "all").lower()
-    if node_id is not None and (not isinstance(node_id, str) or len(node_id) > 256):
-        return unavailable(days=days, state="invalid_scope")
+    days = _normalize_window_days(window_days)
+    if runtime is None:
+        runtime_norm = "all"
+    elif isinstance(runtime, str):
+        runtime_norm = runtime.strip().lower() or "all"
+    else:
+        return unavailable(
+            days=days,
+            runtime=str(runtime),
+            node_id=node_id if isinstance(node_id, str) else None,
+            state="invalid_scope",
+        )
+    if node_id is not None:
+        if not isinstance(node_id, str) or len(node_id) > 256:
+            return unavailable(days=days, runtime=runtime_norm, state="invalid_scope")
+        node_id = node_id.strip() or None
     known = entitlements.FREE_RUNTIMES | entitlements.PAID_RUNTIMES
-    if runtime != "all" and runtime not in known:
-        return unavailable(days=days, runtime=runtime, node_id=node_id, state="invalid_scope")
+    if runtime_norm != "all" and runtime_norm not in known:
+        return unavailable(days=days, runtime=runtime_norm, node_id=node_id, state="invalid_scope")
     entitlement = entitlements.get_entitlement()
     allowed = tuple(sorted(rt for rt in known if entitlement.allows_runtime(rt)))
-    if runtime != "all" and runtime not in allowed:
-        return unavailable(days=days, runtime=runtime, node_id=node_id, state="locked")
+    if runtime_norm != "all" and runtime_norm not in allowed:
+        return unavailable(days=days, runtime=runtime_norm, node_id=node_id, state="locked")
     policy = json.dumps(redaction.pii_status(), sort_keys=True)
     key = (days, node_id, allowed, redaction._disabled(), policy)
     with store._improve_cache_lock:
@@ -559,11 +655,13 @@ def query_candidates(store, *, window_days=30, runtime=None, node_id=None, inclu
         else:
             bundle = _build_bundle(store, days=days, node_id=node_id, allowed=allowed)
             # No success cache entry is installed on a query/redaction failure.
-            if len(store._improve_cache) >= CACHE_ENTRIES:
+            store._improve_cache.pop(key, None)
+            while len(store._improve_cache) >= CACHE_ENTRIES and store._improve_cache:
                 store._improve_cache.pop(next(iter(store._improve_cache)))
-            store._improve_cache[key] = (time.monotonic(), bundle)
+            if CACHE_ENTRIES > 0:
+                store._improve_cache[key] = (time.monotonic(), bundle)
         result = bundle if include_by_runtime else (
-            bundle["improve"] if runtime == "all" else bundle["improveByRuntime"][runtime])
+            bundle["improve"] if runtime_norm == "all" else bundle["improveByRuntime"][runtime_norm])
         return deepcopy(result)
 
 
