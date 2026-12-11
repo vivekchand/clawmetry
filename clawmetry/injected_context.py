@@ -77,7 +77,7 @@ _INJECTED_TEXT_PREFIXES = (
 _NOT_A_PROMPT_PREFIXES = ("<", "Caveat:", "# Files mentioned by the user:",
                           "# Context from my IDE setup:") + _INJECTED_TEXT_PREFIXES
 
-_OPEN_TAG_RE = re.compile(r"<([A-Za-z_][\w\-]*(?: [\w\-]+)?)(?:\s[^>]*)?>")
+_OPEN_TAG_RE = re.compile(r"<([A-Za-z_][\w\-]*(?: [\w\-]+)?)(?:\s[^>]*)?/?>")
 _ATTACHMENT_PATTERN = r"(?:<image\b[^>]*>|</image>|\[Image: source: [^\]\n]*\])"
 _ATTACHMENT_RE = re.compile(r"^\s*" + _ATTACHMENT_PATTERN)
 _ATTACHMENT_ANY_RE = re.compile(_ATTACHMENT_PATTERN)
@@ -116,6 +116,9 @@ def _strip_injected_head(text: str) -> str:
             continue
         m = _OPEN_TAG_RE.match(t)
         if m and (m.group(1) in _INJECTED_TAGS or m.group(1) in _ATTACHMENT_TAGS):
+            if m.group(0).endswith("/>"):
+                t = t[m.end():]
+                continue
             close = t.find("</" + m.group(1) + ">", m.end())
             # An unclosed injected block (truncated capture) is context to
             # the end: nothing after it can be told apart from it.
@@ -132,14 +135,16 @@ def human_prompt(value: Any) -> str:
         text = _text(value).strip()
         if not text:
             return ""
+        rest = _strip_injected_head(text).strip()
+        if not rest:
+            return ""
         for rx in _WRAPPED_PROMPT_RES:
-            m = rx.search(text)
+            m = rx.search(rest)
             if m:
                 inner = m.group(1).strip()
                 # A wrapper can hold another frame (an image tag, a reminder).
-                return human_prompt(inner) if inner != text else ""
-        rest = _strip_injected_head(text).strip()
-        if not rest or rest.startswith(_NOT_A_PROMPT_PREFIXES):
+                return human_prompt(inner) if inner != rest else ""
+        if rest.startswith(_NOT_A_PROMPT_PREFIXES):
             return ""
         # Attachment markers trailing the prompt are never the person.
         return _ATTACHMENT_ANY_RE.sub("", rest).strip()

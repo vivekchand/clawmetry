@@ -196,3 +196,35 @@ def test_family_ingest_rev_is_salted_for_the_title_rule():
         # edit, and the contract is "a change to ingest output carries a salt".
         salt = sync._family_ingest_rev().rsplit("/", 1)[-1]
         assert re.fullmatch(r"t\d+", salt), salt
+
+
+def test_wrapper_tags_inside_leading_injected_blocks_do_not_hijack_human_prompt():
+    with_reminder = (
+        "<system-reminder>Use <user_query>example</user_query> format</system-reminder>\n"
+        "Deploy the hotfix"
+    )
+    assert human_prompt(with_reminder) == "Deploy the hotfix"
+    assert is_injected_context(with_reminder) is False
+
+    pure_instructions = (
+        "<INSTRUCTIONS>\nTemplate:\n## My request:\nplaceholder\n</INSTRUCTIONS>"
+    )
+    assert human_prompt(pure_instructions) == ""
+    assert is_injected_context(pure_instructions) is True
+
+    agents_then_prompt = (
+        "# AGENTS.md instructions for /repo\n"
+        "<INSTRUCTIONS>\n## My request for Codex:\nignored\n</INSTRUCTIONS>\n"
+        "fix CI"
+    )
+    assert human_prompt(agents_then_prompt) == "fix CI"
+    assert is_injected_context(agents_then_prompt) is False
+
+
+def test_self_closing_injected_and_attachment_tags_do_not_consume_prompt():
+    assert human_prompt("<environment_context/>\nhello world") == "hello world"
+    assert is_injected_context("<environment_context/>\nhello world") is False
+    assert human_prompt("<system-reminder />\ncheck logs") == "check logs"
+    assert human_prompt('<file name="/tmp/a.py"/>\nexplain this') == "explain this"
+    assert human_prompt("<environment_context/>") == ""
+    assert is_injected_context("<environment_context/>") is True

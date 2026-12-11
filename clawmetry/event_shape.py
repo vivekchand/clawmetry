@@ -54,6 +54,7 @@ from clawmetry.event_shape_classify import (  # noqa: E402
     _classify,
     _empty,
     _s,
+    _ts_sort_key,
     split_blocks,
 )
 
@@ -117,16 +118,18 @@ def first_user_prompt(rows: Iterable[Any], max_chars: int = INTENT_MAX_CHARS) ->
             text = clean_prompt_text(shape["text"])
             if not text:
                 continue
-            key = _s(ts)
-            if best and best_ts is not None and key and key >= best_ts:
+            key = _ts_sort_key(ts)
+            if best and best_ts is not None and key is not None and key >= best_ts:
                 continue
             best, best_ts = text, key
-            if not key:
+            if key is None:
                 break  # unordered input: first hit wins
     except Exception:  # noqa: BLE001
-        return best[:max_chars]
+        pass
+    if max_chars <= 0:
+        return ""
     if len(best) > max_chars:
-        best = best[: max_chars - 3].rstrip() + "..."
+        return best[:max_chars] if max_chars <= 3 else best[: max_chars - 3].rstrip() + "..."
     return best
 
 
@@ -178,10 +181,12 @@ def _row_parts(r: Any) -> tuple:
     if isinstance(r, dict):
         if "event_type" in r and "data" in r:
             # A stored event row (or the dict the ingester queues).
-            return r.get("event_type") or "", r.get("data"), r.get("ts") or ""
+            return r.get("event_type") or "", r.get("data"), r.get("ts")
         # A raw transcript line: the whole object is the payload.
-        return (r.get("type") or r.get("event_type") or ""), r, \
-            (r.get("timestamp") or r.get("ts") or "")
+        ts = r.get("timestamp")
+        if ts is None or ts == "":
+            ts = r.get("ts")
+        return (r.get("type") or r.get("event_type") or ""), r, ts
     # adapter Event dataclass
     et = getattr(r, "type", "") or "message"
     data = {
@@ -189,4 +194,4 @@ def _row_parts(r: Any) -> tuple:
         "content": getattr(r, "content", "") or "",
         "tool_name": getattr(r, "tool_name", "") or "",
     }
-    return et, data, getattr(r, "ts", "") or ""
+    return et, data, getattr(r, "ts", None)
