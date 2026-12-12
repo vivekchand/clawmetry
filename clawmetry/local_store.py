@@ -1057,6 +1057,7 @@ _DDL = [
         PRIMARY KEY (agent_type, cron_id)
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_crons_identity ON crons(cron_id)",
     # Phase 3 of #1032 — alert rules. Authored in the cloud UI, relayed to the
     # local DuckDB via heartbeat-piggyback, then read by the in-process alert
     # evaluator. owner_hash binds each rule to the cm_ token that owns it
@@ -15906,6 +15907,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
     def query_crons(
         self,
         *,
+        cron_id: str | None = None,
         agent_type: str | None = None,
         agent_id: str | None = None,
         enabled_only: bool = False,
@@ -15914,6 +15916,9 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         """Cron jobs registered with the agent gateway."""
         clauses: list[str] = []
         params: list[Any] = []
+        if cron_id is not None:
+            clauses.append("cron_id = ?")
+            params.append(cron_id)
         if agent_type:
             clauses.append("agent_type = ?"); params.append(agent_type)
         if agent_id:

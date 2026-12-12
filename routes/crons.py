@@ -36,6 +36,54 @@ from clawmetry.config import is_local_store_read_enabled
 bp_crons = Blueprint('crons', __name__)
 
 
+@bp_crons.before_request
+def _check_schedule_owner():
+    """Resolve native schedule ownership before any mutating handler runs."""
+    if request.method != "POST" or request.endpoint not in {
+        "crons.api_cron_run", "crons.api_cron_toggle", "crons.api_cron_delete",
+        "crons.api_cron_update", "crons.api_cron_create", "crons.api_cron_kill",
+        "crons.api_cron_kill_all", "crons.api_cron_fix",
+    }:
+        return None
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Send a JSON object for this schedule operation."}), 400
+    runtime = body.get("runtime") or request.args.get("runtime")
+    if runtime is not None and not isinstance(runtime, str):
+        return jsonify({"error": "The schedule runtime must be a name."}), 400
+    runtime = (runtime or "").strip().lower()
+    if runtime and runtime != "openclaw":
+        return jsonify({"ok": False, "runtime": runtime,
+                        "error": "This endpoint cannot manage schedules for this runtime. No schedule was changed."}), 501
+    job_id = body.get("jobId") or (request.view_args or {}).get("job_id")
+    if not job_id:  # creation and the explicitly OpenClaw bulk operation
+        return None
+    if not isinstance(job_id, str):
+        return jsonify({"error": "The schedule identifier must be text."}), 400
+    rows = _ls_call("query_crons", cron_id=job_id, limit=100)
+    if rows is None and not runtime:
+        return jsonify({"error": "The schedule owner is unavailable. Select the runtime or retry when the local store is ready."}), 503
+    owners = {str(r.get("agent_type") or "") for r in (rows or [])
+              if isinstance(r, dict) and str(r.get("cron_id") or "") == job_id}
+    if not runtime and len(owners) > 1:
+        return jsonify({"error": "This identifier belongs to more than one runtime. Select the schedule runtime."}), 409
+    if owners and "openclaw" not in owners:
+        return jsonify({"error": "This schedule belongs to another runtime. No schedule was changed."}), 409
+    if owners:
+        return None
+    # A fresh node may not have ingested its schedule yet. Ask the native
+    # scheduler for authority, never infer ownership from a user-supplied ID.
+    from clawmetry.sync import run_openclaw_cron
+    listed = run_openclaw_cron("list", ["--all"], timeout=20)
+    if not listed.get("ok"):
+        return jsonify({"error": "The schedule owner could not be checked. Try again when the native scheduler is available."}), 503
+    native = listed.get("result") or {}
+    jobs = native if isinstance(native, list) else native.get("jobs", native.get("crons", [])) if isinstance(native, dict) else []
+    if not any(isinstance(j, dict) and str(j.get("id") or "") == job_id for j in jobs):
+        return jsonify({"error": "The native scheduler does not have this schedule."}), 404
+    return None
+
+
 # ── v3 cron writes via the openclaw CLI ─────────────────────────────────────
 # OpenClaw v3 removed the ``cron`` tool from the gateway's ``/tools/invoke``
 # surface ("Tool not available: cron"), and ClawMetry's gateway token is
@@ -179,6 +227,7 @@ def _row_to_cron_job(row):
 
     job = {
         "id": row.get("cron_id", ""),
+        "runtime": row.get("agent_type") or "openclaw",
         "name": row.get("name") or row.get("cron_id", ""),
         "schedule": schedule or {},
         "enabled": bool(row.get("enabled", True)),

@@ -50,9 +50,9 @@ AGENT_DB_NAME = "openclaw-agent.sqlite"
 MAX_ROWS_PER_PASS = 20000
 MAX_SECONDS_PER_PASS = 8.0
 
-_STATE_KEY = "openclaw_sqlite_mirror"
+_STATE_KEY = "openclaw_sqlite_source_mirror"
 
-# (db mtime_ns, db size, wal mtime_ns, wal size) per db path at the end of
+# (inode, mtime_ns, size) for the DB and WAL, per source path at the end of
 # the last COMPLETE pass. Unchanged fingerprint == nothing to do.
 _fingerprints: dict[str, tuple] = {}
 _zstd_warned = False
@@ -66,8 +66,15 @@ def mirror_root() -> Path:
     return Path(os.path.expanduser("~/.clawmetry/openclaw-mirror"))
 
 
-def mirror_sessions_dir(agent_id: str = "main") -> Path:
-    return mirror_root() / "agents" / agent_id / "sessions"
+def mirror_sessions_dir(agent_id: str = "main", openclaw_dir=None) -> Path:
+    root = Path(openclaw_dir or os.environ.get("CLAWMETRY_OPENCLAW_DIR") or "~/.openclaw").expanduser().resolve()
+    base = mirror_root()
+    # Preserve the standard install's cache location. Isolated/native profiles
+    # must not share mirror files or progress with another source root.
+    if root != Path("~/.openclaw").expanduser().resolve():
+        identity = nonsecret_hash.sha1(str(root).encode()).hexdigest()[:20]
+        base = base / "sources" / identity
+    return base / "agents" / agent_id / "sessions"
 
 
 def has_transcript_store(openclaw_dir, agent_id: str = "main") -> bool:
@@ -147,9 +154,9 @@ def _fingerprint(db: Path) -> tuple:
     for p in (db, Path(str(db) + "-wal")):
         try:
             st = p.stat()
-            out += [st.st_mtime_ns, st.st_size]
+            out += [st.st_ino, st.st_mtime_ns, st.st_size]
         except OSError:
-            out += [0, 0]
+            out += [0, 0, 0]
     return tuple(out)
 
 
@@ -350,26 +357,27 @@ def _write_index(conn, out_dir: Path) -> None:
     os.replace(tmp, target)
 
 
-def sync_mirror(openclaw_dir, state: dict, agent_id: str = "main") -> str | None:
+def sync_mirror(openclaw_dir, state: dict, agent_id: str = "main", *, budget=None) -> str | None:
     """Bring the JSONL mirror for ``agent_id`` up to date.
 
     Returns the mirror sessions directory, or None when this install has no
     SQLite transcript store (or it cannot be read). Never raises. Cursors
-    live in ``state["openclaw_sqlite_mirror"]``; the caller persists state.
+    live in ``state["openclaw_sqlite_source_mirror"]``; the caller persists state.
     """
     db = agent_db_path(openclaw_dir, agent_id)
     try:
         if not db.is_file():
             return None
-        out_dir = mirror_sessions_dir(agent_id)
+        out_dir = mirror_sessions_dir(agent_id, openclaw_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         fp = _fingerprint(db)
         if _fingerprints.get(str(db)) == fp and (out_dir / "sessions.json").is_file():
             return str(out_dir)
-        cursors: dict = state.setdefault(_STATE_KEY, {}).setdefault(agent_id, {})
-        budget = {"rows": MAX_ROWS_PER_PASS,
-                  "deadline": time.monotonic() + MAX_SECONDS_PER_PASS,
-                  "complete": True}
+        cursors: dict = state.setdefault(_STATE_KEY, {}).setdefault(str(db.resolve()), {})
+        if budget is None:
+            budget = {"rows": MAX_ROWS_PER_PASS,
+                      "deadline": time.monotonic() + MAX_SECONDS_PER_PASS,
+                      "complete": True}
         conn = _connect(db)
         try:
             if not _table_exists(conn, "transcript_events"):

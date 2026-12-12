@@ -1273,6 +1273,8 @@ jobs:
             tests/test_bench_route.py \
             tests/test_openclaw_quality_at_ingest.py \
             tests/test_openclaw_sqlite_mirror.py \
+            tests/test_openclaw_sources_and_progress.py \
+            tests/test_cron_runtime_identity.py \
             tests/test_openclaw_replay_events.py \
             tests/test_capability_gaps.py \
             tests/test_quality_sessions_per_runtime_limit.py \

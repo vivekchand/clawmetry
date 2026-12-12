@@ -96,17 +96,18 @@ def test_flush_session_batch_writes_to_local_store(sync_with_isolated_store):
     assert by_id["ev-2"]["event_type"] == "message"
 
 
-def test_local_store_failure_does_not_block_cloud_post(sync_with_isolated_store):
+def test_local_store_failure_prevents_source_acknowledgement(sync_with_isolated_store):
     sync, ls = sync_with_isolated_store
     batch = [{"id": "ev-x", "type": "tool_call", "timestamp": "2026-05-11T10:00:00Z"}]
-    # Force the local-ingest path to blow up — cloud POST must still happen.
+    # A durable local write is required before a caller may advance its cursor.
     with patch.object(sync, "_local_ingest_session_batch", side_effect=RuntimeError("disk full")):
         with patch.object(sync, "_post") as mock_post:
-            sync._flush_session_batch(
+            with pytest.raises(RuntimeError, match="disk full"):
+                sync._flush_session_batch(
                 batch, "s.jsonl", api_key="cm_x",
                 enc_key=sync.generate_encryption_key(), node_id="agent+test",
             )
-    mock_post.assert_called_once()
+    mock_post.assert_not_called()
 
 
 def test_no_key_skips_the_cloud_post_but_still_writes_locally(sync_with_isolated_store):
