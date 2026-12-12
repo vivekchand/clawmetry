@@ -17103,7 +17103,12 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                         "data": data,
                         "cost_usd": None,
                         "token_count": int(e.tokens or 0),
-                        "model": s.model or None,
+                        # Explicit per-event unknown must stay unknown. A
+                        # Cursor session model can name today's picker, and
+                        # is not evidence of an earlier response's model.
+                        "model": (e.extra.get("model")
+                                  if isinstance(e.extra, dict) and "model" in e.extra
+                                  else s.model or None),
                     })
                 if rows:
                     try:

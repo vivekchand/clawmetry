@@ -2331,7 +2331,7 @@ def _cursor_cli_session_exists(session_id: str) -> bool:
     process happened to share the directory — killing an unrelated terminal
     agent and reporting success (found in review). Never raises."""
     sid = str(session_id or "").strip()
-    if not sid or os.sep in sid or sid in (".", ".."):
+    if not sid or any(part in sid for part in ("/", "\\", "\x00", ":")) or sid in (".", ".."):
         return False
     root = os.path.expanduser(
         os.environ.get("CLAWMETRY_CURSOR_CHATS_ROOT")
@@ -2354,7 +2354,14 @@ def resolve_cursor(session_id: str, cwd: str) -> Dict[str, Any]:
     CLI half must be PROVEN, not assumed: we require the session to exist in
     Cursor's CLI chat store before we will resolve any pid for it. Anything
     else — an IDE conversation, an unknown id — gets the honest refusal."""
-    if not _cursor_cli_session_exists(session_id):
+    # The adapter distinguishes CLI transcripts from IDE composers with
+    # ``agent:<native-id>``. The store adds its own ``cursor:`` namespace.
+    # Strip only these declared wrappers; arbitrary colon prefixes are not
+    # evidence of CLI ownership and must not reach cwd process resolution.
+    cli_id = native_session_id("cursor", session_id)
+    if cli_id.startswith("agent:"):
+        cli_id = cli_id[len("agent:"):]
+    if not _cursor_cli_session_exists(cli_id):
         return {"ok": False, "runtime": "cursor", "unsupported": True,
                 "reason": "cursor_single_ide_process_no_per_session_signal",
                 "session_id": session_id}
