@@ -37,6 +37,7 @@ import copy
 import json
 import os
 import re
+import tempfile
 from datetime import datetime, timezone
 
 from clawmetry import price_book as pb
@@ -66,8 +67,15 @@ def ledger_path() -> str:
 
 
 def _parse_at(text):
+    if text is None or isinstance(text, bool):
+        return None
+    raw = str(text).strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(raw)
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
@@ -118,12 +126,17 @@ def timeline() -> list:
 def version_in_effect(at, entries):
     """The ledger entry in effect at ``at`` (an aware datetime), or None when
     ``at`` is unknown or earlier than the first recorded version."""
-    if at is None:
+    if not isinstance(at, datetime) or at.tzinfo is None:
         return None
+    at_utc = at.astimezone(timezone.utc)
     found = None
-    for row in entries:
+    for row in entries or ():
+        if not isinstance(row, dict):
+            continue
         when = _parse_at(row.get("activated_at"))
-        if when is None or when > at:
+        if when is None:
+            continue
+        if when > at_utc:
             break
         found = row
     return found
@@ -137,7 +150,11 @@ def activate(book, *, now=None, source="file"):
     in effect from it, so no figure can claim its rates). Never raises.
     """
     try:
-        if not book or not book.get("present") or book.get("errors") or not book.get("version"):
+        if not isinstance(book, dict):
+            return None
+        if now is not None and not isinstance(now, datetime):
+            return None
+        if not book.get("present") or book.get("errors") or not book.get("version"):
             return None
         if not pb.record_version(book):
             return None
@@ -163,7 +180,7 @@ def activate(book, *, now=None, source="file"):
         with open(ledger_path(), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
         return row
-    except (OSError, TypeError, ValueError):
+    except (AttributeError, OSError, TypeError, ValueError):
         return None
 
 
@@ -224,6 +241,9 @@ def check_entry(raw, *, replace_id=None, book=None) -> dict:
     """
     book = book if book is not None else pb.load_price_book()
     out = {"ok": False, "problems": [], "doc": None, "version": None, "entry": None}
+    if not isinstance(book, dict):
+        out["problems"] = [{"field": "book", "message": "The price book could not be read."}]
+        return out
     if book.get("present") and book.get("errors"):
         out["problems"] = [{"field": "book", "message": _sentence(
             "the price book file cannot be read as it is (" + "; ".join(book["errors"])
@@ -236,19 +256,26 @@ def check_entry(raw, *, replace_id=None, book=None) -> dict:
     entries = doc.get("entries") if isinstance(doc.get("entries"), list) else []
     doc["entries"] = entries
     ids = [e.get("id") if isinstance(e, dict) else None for e in entries]
+    new_id = raw.get("id")
+    has_str_id = isinstance(new_id, str) and bool(new_id)
+    entry_copy = copy.deepcopy(raw)
     if replace_id is not None:
-        if replace_id not in ids:
+        if not isinstance(replace_id, str) or not replace_id or replace_id not in ids:
             out["problems"] = [{"field": "entry", "message": _sentence(
                 f"there is no entry {replace_id!r} to edit; it may have been removed from the file")}]
             return out
         index = ids.index(replace_id)
-        entries[index] = raw
-    else:
-        if raw.get("id") in ids:
+        if has_str_id and any(i != index and existing_id == new_id for i, existing_id in enumerate(ids)):
             out["problems"] = [{"field": "id", "message": _sentence(
-                f"id {raw.get('id')!r} is already used by another entry; choose a different id")}]
+                f"id {new_id!r} is already used by another entry; choose a different id")}]
             return out
-        entries.append(raw)
+        entries[index] = entry_copy
+    else:
+        if has_str_id and new_id in ids:
+            out["problems"] = [{"field": "id", "message": _sentence(
+                f"id {new_id!r} is already used by another entry; choose a different id")}]
+            return out
+        entries.append(entry_copy)
         index = len(entries) - 1
     parsed = pb.parse_price_book(doc)
     problems = list(parsed.get("errors", []))
@@ -297,14 +324,25 @@ def save_entry(raw, *, replace_id=None, base_version=None, confirm=False, now=No
         return 422, {"error": "invalid_entry", "problems": checked["problems"],
                      "message": "Nothing was saved. Fix the problems shown next to each field."}
     path = pb.default_path()
+    tmp = None
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        folder = os.path.dirname(path) or "."
+        os.makedirs(folder, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", dir=folder, prefix=".pricing.", suffix=".tmp",
+            encoding="utf-8", delete=False,
+        ) as fh:
+            tmp = fh.name
             json.dump(checked["doc"], fh, indent=2, sort_keys=False, ensure_ascii=False)
             fh.write("\n")
         os.replace(tmp, path)
+        tmp = None
     except (OSError, TypeError, ValueError):
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return 500, {"error": "write_failed",
                      "message": "Nothing was saved. The price book file could not be written; check its folder's permissions."}
     saved = pb.load_price_book()

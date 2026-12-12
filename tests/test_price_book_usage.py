@@ -543,3 +543,84 @@ def test_usage_block_cache_key_separates_calendar_days(engine):
     assert b1["windows"]["today"]["events"] == 1
     assert b2["days"][-1]["date"] == "2026-09-13"
     assert b2["windows"]["today"]["events"] == 0
+
+
+def test_check_entry_rename_collision_and_missing_id_in_existing_book():
+    s1, b1 = pe.save_entry(_entry(1.0, id="e1"), confirm=True, base_version=None, now=V1_AT)
+    assert s1 == 200
+    s2, _b2 = pe.save_entry(_entry(2.0, id="e2", model="gpt-4o"), confirm=True,
+                            base_version=b1["version"], now=V2_AT)
+    assert s2 == 200
+
+    # Renaming e1 to existing e2 must report an id collision, not an overlap.
+    rename_dup = pe.check_entry(_entry(3.0, id="e2"), replace_id="e1")
+    assert rename_dup["ok"] is False
+    assert rename_dup["problems"][0]["field"] == "id"
+    assert "already used" in rename_dup["problems"][0]["message"]
+
+    # An existing entry lacking an id must not make missing-id submissions look like duplicates of None.
+    book = {
+        "present": True, "errors": [], "rejected": [],
+        "_doc": {"schema": pb.SCHEMA, "entries": [{"model": "gpt-4o"}], "aliases": []},
+    }
+    missing = pe.check_entry(
+        {"model": SONNET, "effective_from": "2026-01-01",
+         "rates": {"input_per_1m": 1.0, "output_per_1m": 2.0}},
+        book=book,
+    )
+    assert missing["ok"] is False
+    id_msgs = [p["message"] for p in missing["problems"] if p["field"] == "id"]
+    assert id_msgs and all("already used" not in m for m in id_msgs)
+
+    # Non-dict book never raises.
+    bad_book = pe.check_entry(_entry(1.0), book="not-a-dict")
+    assert bad_book["ok"] is False
+
+
+def test_save_entry_cleans_up_temp_file_on_write_failure(monkeypatch):
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pe.os, "replace", boom)
+    status, body = pe.save_entry(_entry(1.0), confirm=True, base_version=None, now=V1_AT)
+    assert status == 500 and body["error"] == "write_failed"
+    folder = os.path.dirname(pb.default_path())
+    leftovers = [f for f in os.listdir(folder) if f.endswith(".tmp")] if os.path.isdir(folder) else []
+    assert leftovers == []
+
+
+def test_activate_and_version_in_effect_guard_malformed_inputs():
+    assert pe.activate("not-a-dict") is None
+    status, _ = pe.save_entry(_entry(1.0), confirm=True, base_version=None, now=V1_AT)
+    assert status == 200
+    assert pe.activate(pb.load_price_book(), now="not-a-datetime") is None
+
+    assert pe._parse_at(" 2026-09-10T08:00:00z ") == V1_AT
+    assert pe.version_in_effect(datetime(2026, 9, 10, 10, 0), pe.timeline()) is None
+    valid_row = {"version": "pb1-" + "a" * 20, "activated_at": "2026-09-10T08:00:00Z"}
+    assert pe.version_in_effect(V2_AT, [None, {"activated_at": "bad"}, valid_row]) == valid_row
+
+
+def test_build_block_excludes_future_facts_handles_generators_and_blank_restate(engine):
+    _, v2 = _save_v1_then_v2()
+    today_fact = _fact("2026-09-12T12:00:00Z", rid="today")
+    future_fact = _fact("2026-09-13T12:00:00Z", rid="future")
+
+    block = pbu.build_block((f for f in (today_fact, future_fact)), now=NOW_LOCAL, restate="   ")
+    assert block["usable"] is True
+    assert block["facts_read"] == 2
+    assert block["restatement"] is None
+    assert block["windows"]["today"]["events"] == 1
+    assert block["windows"]["week"]["events"] == 1
+    assert block["windows"]["month"]["events"] == 1
+
+    padded = pbu.build_block([today_fact], now=NOW_LOCAL, restate="  current  ")
+    assert padded["restatement"]["available"] is True
+    assert padded["restatement"]["against"] == v2
+
+    cached = pbu.usage_block(
+        runtime=["bad"], restate=["bad"],
+        facts_loader=lambda s, lim: (f for f in (today_fact,)),
+        now=NOW_LOCAL,
+    )
+    assert cached is not None and cached["usable"] is True and cached["facts_read"] == 1

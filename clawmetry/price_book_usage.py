@@ -193,9 +193,18 @@ def build_block(facts, *, now=None, restate=None, book=None, truncated=False):
                 "errors": ["the price book figures could not be built for this request"]}
 
 
+def _materialize_facts(facts) -> list:
+    if facts is None or isinstance(facts, (str, bytes, dict)):
+        return []
+    try:
+        return list(facts)
+    except TypeError:
+        return []
+
+
 def _build_block(facts, *, now, restate, book, truncated):
     book = book if book is not None else pb.load_price_book()
-    if not book.get("present"):
+    if not isinstance(book, dict) or not book.get("present"):
         return {"present": False}
     if book.get("errors"):
         return {"present": True, "usable": False, "errors": list(book["errors"])}
@@ -209,7 +218,8 @@ def _build_block(facts, *, now, restate, book, truncated):
             loaded[version] = pb.load_version(version)
         return loaded[version]
 
-    groups = _group_facts(facts or [], ledger, load)
+    fact_list = _materialize_facts(facts)
+    groups = _group_facts(fact_list, ledger, load)
     engine_seen = False
     windows_by, chart_days, _today = _day_windows(now)
     windows = {w: _empty_window() for w in _WINDOWS}
@@ -217,17 +227,18 @@ def _build_block(facts, *, now, restate, book, truncated):
             for d in chart_days}
     unknown, unknown_today, withheld = {}, {}, 0
 
+    restate_req = restate.strip() if isinstance(restate, str) else ""
     restate_book = None
     restate_version = None
-    if restate:
-        if restate == "current":
+    if restate_req:
+        if restate_req == "current":
             restate_book = book if pb.record_version(book) else None
         else:
-            restate_book = load(restate)
+            restate_book = load(restate_req)
         restate_version = restate_book.get("version") if restate_book else None
     restatement = None
-    if restate:
-        restatement = {"requested": restate, "against": restate_version,
+    if restate_req:
+        restatement = {"requested": restate_req, "against": restate_version,
                        "available": bool(restate_book),
                        "windows": {w: {"restated_usd": None, "original_usd": None, "delta_usd": None,
                                        "events": 0} for w in _WINDOWS}}
@@ -271,7 +282,7 @@ def _build_block(facts, *, now, restate, book, truncated):
             rec = originals.get(idx)
             day, n = g["day"], g["events"]
             # By name: two windows with equal figures compare equal as dicts.
-            names = [w for w in _WINDOWS if day and day >= windows_by[w]]
+            names = [w for w in _WINDOWS if day and windows_by[w] <= day <= _today]
             targets = [windows[w] for w in names]
             day_row = days.get(day)
             for t in targets:
@@ -333,7 +344,7 @@ def _build_block(facts, *, now, restate, book, truncated):
                     and pb._rate_number(r.get("original_amount"))
                 )
                 for w in _WINDOWS:
-                    if day and day >= windows_by[w]:
+                    if day and windows_by[w] <= day <= _today:
                         rw = restatement["windows"][w]
                         rw["events"] += n
                         # One basis per figure: only usage the restated book
@@ -372,7 +383,7 @@ def _build_block(facts, *, now, restate, book, truncated):
         "withheld": withheld,
         "restatement": restatement,
         "truncated": bool(truncated),
-        "facts_read": len(facts or []),
+        "facts_read": len(fact_list),
     }
     block["provenance"] = _provenance(block)
     return block
@@ -442,7 +453,9 @@ def usage_block(*, runtime=None, restate=None, facts_loader=None, now=None):
 
         book_path = pb.default_path()
         today = _day_windows(now)[2]
-        key = (runtime or "", restate or "", today, book_path, _stat(book_path),
+        runtime_key = runtime.strip() if isinstance(runtime, str) else ""
+        restate_key = restate.strip() if isinstance(restate, str) else ""
+        key = (runtime_key, restate_key, today, book_path, _stat(book_path),
                _stat(pe.ledger_path()), _engine_registered())
         with _cache_lock:
             hit = _cache.get(key)
@@ -454,8 +467,8 @@ def usage_block(*, runtime=None, restate=None, facts_loader=None, now=None):
         else:
             facts = []
             if not book.get("errors") and facts_loader is not None:
-                facts = facts_loader(facts_since(now), MAX_FACTS) or []
-            block = build_block(facts, now=now, restate=restate, book=book,
+                facts = _materialize_facts(facts_loader(facts_since(now), MAX_FACTS))
+            block = build_block(facts, now=now, restate=restate_key or None, book=book,
                                 truncated=len(facts) >= MAX_FACTS)
         with _cache_lock:
             if len(_cache) > 32:
