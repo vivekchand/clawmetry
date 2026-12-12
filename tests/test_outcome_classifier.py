@@ -800,3 +800,110 @@ def test_reclassify_retires_a_dead_session_that_reads_as_ongoing(
                                                       agent_type="claude_code")
     assert outcome != "ongoing", (
         "a session with no live process must not read as still running")
+
+
+def test_iso_to_epoch_utc_naive_bool_nonfinite_and_numeric_strings():
+    from datetime import datetime, timezone
+    from clawmetry.outcome_classifier import _iso_to_epoch
+
+    assert _iso_to_epoch(True) == 0.0
+    assert _iso_to_epoch(False) == 0.0
+    assert _iso_to_epoch(float("nan")) == 0.0
+    assert _iso_to_epoch(float("inf")) == 0.0
+    expected = datetime(2026, 5, 17, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+    assert _iso_to_epoch("2026-05-17T10:00:00") == expected
+    assert _iso_to_epoch("2026-05-17T10:00:00.5z") == expected + 0.5
+    assert _iso_to_epoch("1700000000") == 1700000000.0
+    assert _iso_to_epoch("1700000000000") == 1700000000.0
+
+
+def test_classify_session_sorts_mixed_and_offset_timestamps_chronologically():
+    from clawmetry.outcome_classifier import OUTCOME_FAILED, OUTCOME_SUCCESS, classify_session
+
+    # Reversed mixed-type timestamps: numeric epoch newer than ISO string, with
+    # a tool error on the OLDEST event and 5 clean events after it. Without
+    # epoch sorting, sort() silently fails and evs[-5:] sees the oldest error.
+    events = [
+        {"event_type": "session.ended", "ts": 1779012060.0},
+        {"event_type": "model.completed", "ts": "2026-05-17T06:00:50-04:00",
+         "data": {"text": "Finished cleanly."}},
+        {"event_type": "tool.result", "ts": "2026-05-17T10:00:40Z",
+         "data": {"status": "ok"}},
+        {"event_type": "tool.result", "ts": "2026-05-17T10:00:30Z",
+         "data": {"status": "ok"}},
+        {"event_type": "tool.result", "ts": "2026-05-17T10:00:20Z",
+         "data": {"status": "ok"}},
+        {"event_type": "tool.result", "ts": "2026-05-17T10:00:10Z",
+         "data": {"status": "ok"}},
+        {"event_type": "tool.result", "ts": "2026-05-17T10:00:00Z",
+         "data": {"error": True, "error_message": "transient early error"}},
+    ]
+    outcome, _ = classify_session(events, {})
+    assert outcome == OUTCOME_SUCCESS
+
+    # Offset-aware failure timestamp 06:00:55-04:00 (10:00:55Z) is LATER than
+    # 10:00:05Z even though lexicographically "06:00:55" < "10:00:05".
+    offset_events = [
+        {"event_type": "message", "ts": "2026-05-17T10:00:05Z",
+         "data": {"role": "assistant", "content": "All good."}},
+        {"event_type": "message", "ts": "2026-05-17T06:00:55-04:00",
+         "data": {"role": "assistant", "content": "I couldn't complete this job."}},
+        {"event_type": "session.ended", "ts": "2026-05-17T10:01:00Z"},
+    ]
+    outcome_off, _ = classify_session(offset_events, {})
+    assert outcome_off == OUTCOME_FAILED
+
+
+def test_find_stuck_tool_calls_recovers_timestamp_after_missing_ts_and_tool_call_id():
+    from clawmetry.outcome_classifier import find_stuck_tool_calls
+
+    now = 1779012600.0
+    events = [
+        {"event_type": "tool.call", "ts": None,
+         "data": {"tool_call_id": "call_late_ts", "name": "bash"}},
+        {"event_type": "tool.call", "ts": now - 300,
+         "data": {"tool_call_id": "call_late_ts", "name": "bash"}},
+        {"event_type": "tool.call", "ts": now - 300,
+         "data": {"id": "   ", "name": "bash"}},
+    ]
+    stuck = find_stuck_tool_calls(events, now=now, threshold_seconds=120)
+    assert [cid for cid, _ in stuck] == ["call_late_ts"]
+
+
+def test_find_cognitive_loops_ignores_user_messages_and_numeric_only_turns():
+    from clawmetry.outcome_classifier import find_cognitive_loops
+
+    base = 1779012000.0
+    user_events = [
+        {
+            "session_id": "user-only",
+            "event_type": "message",
+            "ts": base + i * 10,
+            "data": {"message": {"role": "user", "content": "please rerun the unit tests now"}},
+        }
+        for i in range(4)
+    ]
+    numeric_events = [
+        {
+            "session_id": "numeric-only",
+            "event_type": "model.completed",
+            "ts": base + i * 10,
+            "data": {"text": f"{100 + i}"},
+        }
+        for i in range(4)
+    ]
+    assert find_cognitive_loops(user_events + numeric_events) == []
+
+
+def test_aggregate_outcomes_normalizes_case_whitespace_and_guards_malformed_rows():
+    from clawmetry.outcome_classifier import aggregate_outcomes
+
+    agg = aggregate_outcomes([
+        {"outcome": " FAILED "},
+        {"outcome": "Success"},
+        {"outcome": ["unhashable"]},
+        "not-a-dict",
+    ])
+    assert agg["failed"] == 1
+    assert agg["success"] == 2
+    assert agg["total"] == 3

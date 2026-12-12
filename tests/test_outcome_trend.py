@@ -162,3 +162,18 @@ def test_empty_input_never_raises():
     assert t["direction"] == "unknown"
     assert t["current"]["total"] == 0
     assert t["delta"]["finished"] == 0
+
+
+def test_aggregate_cost_rejects_bool_nonfinite_negative_and_non_dict_rows():
+    agg = aggregate_cost([
+        "not-a-dict",
+        {"outcome": "success", "cost_usd": True, "total_tokens": True},
+        {"outcome": "success", "cost_usd": float("nan"), "total_tokens": float("inf")},
+        {"outcome": "success", "cost_usd": float("inf"), "total_tokens": -500},
+        {"outcome": "failed", "cost_usd": -2.0, "total_tokens": 100},
+        {"outcome": "success", "cost_usd": 1.5, "total_tokens": 250},
+    ])
+    assert agg["cost_usd"] == 1.5
+    assert agg["total_tokens"] == 350
+    assert agg["priced_sessions"] == 1
+    assert agg["cost_per_finished"] == 0.3
