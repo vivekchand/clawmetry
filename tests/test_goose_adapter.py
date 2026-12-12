@@ -309,7 +309,11 @@ def test_read_only_does_not_modify_db(db_path):
 
 def test_open_ro_supports_uri_special_chars_in_db_path(tmp_path):
     gen = _load_generator()
-    db = gen.make_fixture(str(tmp_path / "dir#1?v=2%20" / "sessions.db"))
+    # Use characters that are (a) legal in Windows filenames and (b) must be
+    # percent-encoded in a URI: '#' (fragment), '%' (encoder), '&' (query sep),
+    # space. '?' is a URI query sentinel but is FORBIDDEN in Windows filenames,
+    # so it must not appear in this path.
+    db = gen.make_fixture(str(tmp_path / "dir#1&v=2%20" / "sessions.db"))
     adapter = GooseAdapter(db_path=db)
     assert adapter.detect().detected is True
     assert len(adapter.list_sessions()) == 4
