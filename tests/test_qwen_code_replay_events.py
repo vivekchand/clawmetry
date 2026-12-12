@@ -350,3 +350,51 @@ def test_replay_tree_endpoint_serves_the_written_rows(store, adapter, monkeypatc
     assert len(turn["approvals"]) == 1
     assert turn["delegations"] == []
     assert body["workflows"] == []
+
+
+def test_replay_limit_non_finite_bool_and_session_path_guards(subagent_projects):
+    a = QwenCodeAdapter(projects_dir=subagent_projects)
+
+    full = list(a.iter_replay_events("parent-1"))
+    assert len(full) > 1
+    assert len(list(a.iter_replay_events("parent-1", limit=float("inf")))) == len(full)
+    assert len(list(a.iter_replay_events("parent-1", limit=True))) == len(full)
+    assert list(a.iter_replay_events("parent-1", limit=-5)) == []
+
+    assert a._find_session_path(123) is None  # type: ignore[arg-type]
+    assert a._find_session_path("parent-1::..") is None
+    assert a._find_session_path("parent-1::..\\agent-abc") is None
+    assert list(a.iter_replay_events(123)) == []  # type: ignore[arg-type]
+
+
+def test_replay_strips_whitespace_uuid_and_tool_name(tmp_path):
+    chats = tmp_path / "projects" / "-tmp-ws" / "chats"
+    chats.mkdir(parents=True)
+    (chats / "ws-1.jsonl").write_text(
+        "\n".join([
+            json.dumps({
+                "uuid": "   ",
+                "timestamp": "2026-05-25T10:00:00.000Z",
+                "type": "assistant",
+                "model": "  qwen3:8b ",
+                "message": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Calling tool"},
+                        {"functionCall": {"id": "  c1 ", "name": "   ", "args": {}}},
+                    ],
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    a = QwenCodeAdapter(projects_dir=str(tmp_path / "projects"))
+    events = list(a.iter_replay_events("ws-1"))
+    assert [validate(e) for e in events] == [[]] * len(events)
+    resp = next(e for e in events if e["kind"] == "llm.response")
+    assert resp["span_id"] == "qwen_code:ws-1:rec1"
+    assert resp["payload"]["model"] == "qwen3:8b"
+    call = next(e for e in events if e["kind"] == "tool.call")
+    assert call["payload"]["tool"] == "unknown"
+    assert call["payload"]["call_id"] == "c1"
+    assert call["span_id"] == "qwen_code:ws-1:call:c1"

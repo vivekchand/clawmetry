@@ -323,3 +323,269 @@ def test_real_capture_tool_call_and_roles():
 
     # Every event timestamp must parse (>0).
     assert all(e.ts > 0 for e in events)
+
+
+# Regression tests for cost_status, numeric/ts guards, limits, subagent reply, and single-glob listing
+
+
+def _write_chat(projects_dir, project_name, session_id, records):
+    chats = projects_dir / project_name / "chats"
+    chats.mkdir(parents=True, exist_ok=True)
+    path = chats / f"{session_id}.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    return path
+
+
+def test_cost_status_is_tokens_only_when_derived_cost_is_none(tmp_path, monkeypatch):
+    import clawmetry.adapters.qwen_code as qwen_mod
+
+    projects = tmp_path / "projects"
+    _write_chat(projects, "-tmp-p", "unpriced", [
+        {
+            "type": "user",
+            "timestamp": "2026-05-25T10:00:00Z",
+            "message": {"role": "user", "parts": [{"text": "hello"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-05-25T10:00:05Z",
+            "model": "custom/unpriced-model",
+            "message": {"role": "model", "parts": [{"text": "hi"}]},
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "totalTokenCount": 120,
+            },
+        },
+    ])
+    _write_chat(projects, "-tmp-p", "blank-model", [
+        {
+            "type": "assistant",
+            "timestamp": "2026-05-25T10:01:00Z",
+            "model": "   ",
+            "message": {"role": "model", "parts": [{"text": "ok"}]},
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "candidatesTokenCount": 10,
+                "totalTokenCount": 60,
+            },
+        },
+    ])
+
+    monkeypatch.setattr(qwen_mod, "derive_cost_usd", lambda *a, **kw: None)
+    a = QwenCodeAdapter(projects_dir=str(projects))
+    by_id = {s.id: s for s in a.list_sessions()}
+
+    assert by_id["unpriced"].cost_usd is None
+    assert by_id["unpriced"].cost_status == "tokens_only"
+    assert by_id["blank-model"].model == ""
+    assert by_id["blank-model"].cost_usd is None
+    assert by_id["blank-model"].cost_status == "tokens_only"
+
+
+def test_parse_ts_int_and_out_of_order_timestamps(tmp_path):
+    from clawmetry.adapters.qwen_code import _int, _parse_ts
+
+    assert _parse_ts(True) == 0.0
+    assert _parse_ts(False) == 0.0
+    assert _parse_ts(float("nan")) == 0.0
+    assert _parse_ts(float("inf")) == 0.0
+    assert _parse_ts(float("-inf")) == 0.0
+    assert _parse_ts("2026-05-25T10:00:00.5z") > 0.0
+
+    assert _int(float("nan")) == 0
+    assert _int(float("inf")) == 0
+    assert _int(float("-inf")) == 0
+    assert _int(-50) == 0
+    assert _int(True) == 0
+    assert _int(42) == 42
+
+    projects = tmp_path / "projects"
+    chats = projects / "-tmp-p" / "chats"
+    chats.mkdir(parents=True)
+    # Write raw JSON lines including out-of-order timestamps, negative tokens,
+    # and a non-finite token value that Python json.loads accepts.
+    (chats / "unordered.jsonl").write_text(
+        "\n".join([
+            '{"type":"user","timestamp":"2026-05-25T10:05:00.000Z","message":{"role":"user","parts":[{"text":"later"}]}}',
+            '{"type":"assistant","timestamp":"2026-05-25T10:01:00.000Z","model":"qwen3:8b",'
+            '"message":{"role":"model","parts":[{"text":"earlier"}]},'
+            '"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":Infinity,"totalTokenCount":-50}}',
+            '{"type":"assistant","timestamp":NaN,"model":"qwen3:8b",'
+            '"message":{"role":"model","parts":[{"text":"bad ts"}]},'
+            '"usageMetadata":{"promptTokenCount":-20,"candidatesTokenCount":15,"totalTokenCount":115}}',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    a = QwenCodeAdapter(projects_dir=str(projects))
+    (sess,) = a.list_sessions()
+    assert sess.started_at == _parse_ts("2026-05-25T10:01:00.000Z")
+    assert sess.ended_at == _parse_ts("2026-05-25T10:05:00.000Z")
+    assert sess.started_at <= sess.ended_at
+    assert sess.input_tokens == 100
+    assert sess.output_tokens == 15
+    assert sess.total_tokens == 115
+
+    events = a.list_events("unordered")
+    ctx = events[0]
+    assert ctx.type == "context.compiled"
+    assert ctx.ts == _parse_ts("2026-05-25T10:01:00.000Z")
+
+
+def test_list_sessions_single_glob_and_limit_guards(tmp_path, monkeypatch):
+    projects = tmp_path / "projects"
+    for i in range(3):
+        _write_chat(projects, "-tmp-p", f"sess-{i}", [
+            {
+                "type": "user",
+                "timestamp": f"2026-05-25T10:0{i}:00Z",
+                "message": {"role": "user", "parts": [{"text": f"prompt {i}"}]},
+            },
+        ])
+
+    a = QwenCodeAdapter(projects_dir=str(projects))
+    calls = []
+    orig = a._session_files
+
+    def spy_session_files():
+        calls.append(1)
+        return orig()
+
+    monkeypatch.setattr(a, "_session_files", spy_session_files)
+
+    # Zero and negative limits must short-circuit without globbing.
+    assert a.list_sessions(limit=0) == []
+    assert a.list_sessions(limit=-2) == []
+    assert calls == []
+
+    # Normal listing must glob exactly once, not once per parent session.
+    sessions = a.list_sessions(limit=3)
+    assert [s.id for s in sessions] == ["sess-2", "sess-1", "sess-0"]
+    assert len(calls) == 1
+
+    # Bool, non-numeric, and non-finite limits fall back to the default cap.
+    assert len(a.list_sessions(limit=True)) == 3
+    assert len(a.list_sessions(limit="bad")) == 3
+    assert len(a.list_sessions(limit=float("inf"))) == 3
+
+
+def test_list_events_respects_limit_on_multipart_records_and_sanitizes_tool_name(tmp_path):
+    projects = tmp_path / "projects"
+    _write_chat(projects, "-tmp-p", "multi", [
+        {
+            "type": "assistant",
+            "timestamp": "2026-05-25T10:00:00Z",
+            "model": "qwen3:8b",
+            "message": {
+                "role": "model",
+                "parts": [
+                    {"text": "hidden chain of thought", "thought": True},
+                    {"text": "visible answer"},
+                    {"functionCall": {"id": "c1", "name": "   ", "args": {"a": 1}}},
+                ],
+            },
+        },
+    ])
+
+    a = QwenCodeAdapter(projects_dir=str(projects))
+    assert a.list_events("multi", limit=0) == []
+    assert a.list_events("multi", limit=-3) == []
+
+    one = _transcript(a.list_events("multi", limit=1))
+    assert len(one) == 1
+    assert one[0].type == "thinking"
+
+    two = _transcript(a.list_events("multi", limit=2))
+    assert [e.type for e in two] == ["thinking", "message"]
+
+    all_events = _transcript(a.list_events("multi", limit=True))
+    assert [e.type for e in all_events] == ["thinking", "message", "tool_call"]
+    assert all_events[2].tool_name == "unknown"
+    assert all_events[2].tool_calls[0]["name"] == "unknown"
+    assert len(_transcript(a.list_events("multi", limit=float("inf")))) == 3
+    assert len(_transcript(a.list_events("multi", limit="bad"))) == 3
+
+
+def test_subagent_reply_excludes_thought_parts_and_joins_visible_parts(tmp_path):
+    projects = tmp_path / "projects"
+    proj = projects / "-tmp-p"
+    _write_chat(projects, "-tmp-p", "parent-1", [
+        {
+            "type": "user",
+            "timestamp": "2026-05-25T10:00:00Z",
+            "message": {"role": "user", "parts": [{"text": "Start"}]},
+        },
+    ])
+    sub = proj / "subagents" / "parent-1"
+    sub.mkdir(parents=True)
+    (sub / "agent-xyz.jsonl").write_text(
+        "\n".join([
+            json.dumps({
+                "type": "user",
+                "timestamp": "2026-05-25T10:00:05Z",
+                "message": {"role": "user", "parts": [{"text": "Audit files"}]},
+            }),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-05-25T10:00:10Z",
+                "model": "qwen3:8b",
+                "message": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "First visible line."},
+                        {"text": "Second visible line."},
+                        {"text": "Private thinking should not leak", "thought": True},
+                    ],
+                },
+            }),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-05-25T10:00:15Z",
+                "model": "qwen3:8b",
+                "message": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Thought-only follow-up", "thought": True},
+                    ],
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (sub / "agent-xyz.meta.json").write_text(json.dumps({
+        "agentId": "xyz",
+        "agentType": "explore",
+        "description": "Audit files",
+        "status": "completed",
+    }), encoding="utf-8")
+
+    a = QwenCodeAdapter(projects_dir=str(projects))
+    sessions = {s.id: s for s in a.list_sessions()}
+    child = sessions["parent-1::agent-xyz"]
+    assert child.extra["prompt"] == "Audit files"
+    assert child.extra["reply"] == "First visible line.\nSecond visible line."
+    assert "Private thinking" not in child.extra["reply"]
+    assert "Thought-only" not in child.extra["reply"]
+
+
+def test_settings_extra_ignores_whitespace_only_values(tmp_path, monkeypatch):
+    from clawmetry.adapters.qwen_code import _settings_extra, _settings_mcp_servers
+
+    home = tmp_path / "qwen-home"
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({
+        "telemetry": {"target": "   ", "otlpEndpoint": "\t ", "enabled": True},
+        "security": {"auth": {"selectedType": "  "}},
+        "modelProviders": {"openai": [{"id": "  "}, {"id": " qwen3:8b "}]},
+        "mcpServers": {"  ": {}, " github ": {}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("QWEN_HOME", str(home))
+
+    extra = _settings_extra()
+    assert "telemetryTarget" not in extra
+    assert "telemetryOtlpEndpoint" not in extra
+    assert "activeAuthType" not in extra
+    assert extra["telemetryEnabled"] is True
+    assert extra["enabledModels"] == ["qwen3:8b"]
+    assert _settings_mcp_servers() == [{"name": "github"}]
