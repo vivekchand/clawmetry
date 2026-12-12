@@ -5216,14 +5216,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         try:
             t_rows = self._fetch(f"""
                 SELECT agent_type, side, model, runtime_version,
-                       CAST(turn_ms / 86400000 AS BIGINT) AS day, COUNT(*)
+                       CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) AS day, COUNT(*)
                 FROM signal_turns
                 WHERE turn_ms >= ?{rt_clause}
                 GROUP BY 1, 2, 3, 4, 5
             """, params)  # nosec B608 - the only interpolation is {rt_clause}, one of two string literals chosen by a bool in this method; the runtime label binds as a ? placeholder
             m_rows = self._fetch(f"""
                 SELECT agent_type, signal, model, runtime_version,
-                       CAST(turn_ms / 86400000 AS BIGINT) AS day, COUNT(*)
+                       CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) AS day, COUNT(*)
                 FROM signal_matches
                 WHERE turn_ms >= ?{rt_clause}
                 GROUP BY 1, 2, 3, 4, 5
@@ -5436,7 +5436,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         try:
             t_rows = self._fetch("""
                 SELECT agent_type, side,
-                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(turn_ms / 86400000 AS BIGINT) END AS bucket,
+                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) END AS bucket,
                        COUNT(*), ANY_VALUE(node_id)
                 FROM signal_turns
                 WHERE turn_ms >= ? AND turn_ms <= ?
@@ -5444,7 +5444,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             """, [short_start, hist_start, now])
             m_rows = self._fetch("""
                 SELECT agent_type, signal,
-                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(turn_ms / 86400000 AS BIGINT) END AS bucket,
+                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) END AS bucket,
                        COUNT(*)
                 FROM signal_matches
                 WHERE turn_ms >= ? AND turn_ms <= ?
