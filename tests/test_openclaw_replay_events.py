@@ -494,6 +494,8 @@ def test_sync_hook_writes_rows_under_the_bare_session_id(store, monkeypatch, ses
 
     monkeypatch.setattr(sync, "_openclaw_sessions_dir", lambda *a, **kw: sessions_dir)
     monkeypatch.setattr(ocr, "default_state_db", lambda: state_db)
+    monkeypatch.setattr(sync, "_openclaw_session_sources", lambda *a, **k: [
+        {"agent": "main", "directory": sessions_dir, "key": sessions_dir}])
     assert sync._ingest_openclaw_replay_events(store, SID) == 14
     rows = store.query_replay_events(session_id=SID)
     assert len(rows) == 14
@@ -567,3 +569,19 @@ def test_replay_tree_endpoint_serves_the_written_rows(store, adapter, monkeypatc
     assert len(turn["delegations"]) == 1
     assert turn["delegations"][0]["span_id"] == "openclaw:%s:spawn:run-1" % SID
     assert body["workflows"] == []
+
+
+def test_approval_uuid_collision_does_not_cross_native_agent(state_db, sessions_dir):
+    con = sqlite3.connect(state_db)
+    con.execute("INSERT INTO operator_approvals(approval_id, kind, status, source_agent_id, source_session_id, created_at_ms) VALUES(?,?,?,?,?,?)",
+                ("named-only", "exec", "pending", "research", SID, T0))
+    con.commit()
+    con.close()
+    sources = ocr._Sources(sessions_dir, state_db)
+    try:
+        main = sources.approvals(SID, KEY)
+        named = sources.approvals(SID, "agent:research:main")
+        assert {row["approval_id"] for row in main} == {"apr-1", "apr-2", "apr-3"}
+        assert {row["approval_id"] for row in named} == {"named-only"}
+    finally:
+        sources.close()

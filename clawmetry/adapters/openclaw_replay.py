@@ -317,7 +317,7 @@ class _Sources:
         wanted = [
             "approval_id", "kind", "status", "decision", "terminal_reason",
             "resolver_kind", "source_tool_name", "source_tool_call_id",
-            "source_session_id", "source_session_key", "created_at_ms",
+            "source_session_id", "source_session_key", "source_agent_id", "created_at_ms",
             "resolved_at_ms", "updated_at_ms",
         ]
         have = [c for c in wanted if c in cols]
@@ -325,12 +325,24 @@ class _Sources:
             return []
         clauses: list[str] = []
         params: list[Any] = []
-        if "source_session_id" in have:
-            clauses.append("source_session_id = ?")
-            params.append(session_id)
+        agent = session_key.split(":", 2)[1] if session_key and session_key.startswith("agent:") else None
         if session_key and "source_session_key" in have:
             clauses.append("source_session_key = ?")
             params.append(session_key)
+        if "source_session_id" in have:
+            fallback = "source_session_id = ?"
+            values = [session_id]
+            if "source_session_key" in have:
+                fallback += " AND COALESCE(source_session_key, '') = ''"
+            if agent and "source_agent_id" in have:
+                fallback += " AND COALESCE(source_agent_id, 'main') = ?"
+                values.append(agent)
+            elif agent and agent != "main":
+                # A bare reused UUID cannot establish a named agent's authority.
+                fallback = ""
+            if fallback:
+                clauses.append("(" + fallback + ")")
+                params.extend(values)
         if not clauses:
             return []
         try:
