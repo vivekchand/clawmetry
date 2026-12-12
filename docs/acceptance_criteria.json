@@ -3359,6 +3359,12 @@
       "doc": "Session content privacy",
       "doc_id": "promise-repair-20261212",
       "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Apply the declared content policy to every session text/metadata path before persistence, query, sync and export. Preserve safe IDs, diagnostic fields and opt-out semantics; add boundary tests with inert synthetic secrets and migration/redaction provenance."
+    },
+    {
+      "id": "AC-PROM-004.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Use durable incremental continuation or fair complete pagination. Cross both limits, append more activity, rotate/restart and show newest events locally and in cloud without losing or double-counting history. Increasing a fixed cap is insufficient."
     }
   ]
 }
