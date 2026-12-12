@@ -58,6 +58,7 @@ from clawmetry.security_ingest_store import SecurityIngestStoreMixin, SECURITY_I
 from clawmetry.application_archive_store import ApplicationArchiveStoreMixin, ARCHIVE_DDL
 from clawmetry.investigations import InvestigationStoreMixin
 from clawmetry.investigation_catalog import InvestigationCatalogMixin
+from clawmetry.session_content import SessionContentMixin
 # REQ-OBS-OIA-001: a value the store cannot hold is refused on its own, not a
 # store failure (span batch retry, OTLP record refusal, event token count).
 from clawmetry.store_errors import (  # noqa: F401  (re-exported for tests)
@@ -786,6 +787,7 @@ _DDL = [
         cost_usd        DOUBLE DEFAULT 0,
         message_count   INTEGER DEFAULT 0,
         metadata        BLOB,
+        redaction_version INTEGER DEFAULT 0,
         updated_at      BIGINT NOT NULL,
         -- Issue #1614 — outcome label set by clawmetry.outcome_classifier.
         -- Nullable: legacy rows + rows written before the classifier ran stay
@@ -3098,6 +3100,7 @@ def _session_phase_row(row) -> dict:
 # Idempotent: safe to call on a v2 store.
 
 _MIGRATIONS_V2 = [
+    ("sessions", "redaction_version", "INTEGER DEFAULT 0"),
     # Existing 0.12.164 stores have `events` without agent_type — backfill it
     # to 'openclaw' (the only agent that wrote anything in v1).
     ("events", "agent_type", "VARCHAR DEFAULT 'openclaw'"),
@@ -4428,7 +4431,7 @@ def _runtime_of_session_id(session_id: str, fallback: str = "openclaw") -> str:
     return fallback or "openclaw"
 
 
-class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
+class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
     """Thread-safe local event store with a background batched flusher.
 
     `read_only=True` opens the DuckDB in RO mode — read paths work the same,
@@ -4570,11 +4573,18 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         self._phase_hashes: dict[str, tuple[str, int]] | None = None
         self._history_maintenance_at = 0.0
         self._history_maintenance_done = False
+        self._session_redaction_pending = True
+        self._session_redaction_at = 0.0
         self._last_oom_reopen_ts: float | None = None
         self._conn = _open_connection(read_only=read_only)
         if not read_only:
             try:
                 self._migrate()
+                try:
+                    result = self.rescrub_sessions(limit=200)
+                    self._session_redaction_pending = result["remaining"] != 0
+                except Exception:
+                    log.exception("local store: session content repair failed (will retry)")
                 try:
                     self.initialize_application_history()
                     self._history_maintenance_done = self.backfill_span_conversations(limit=500) == 0
@@ -5949,7 +5959,10 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 "local_store: ingest_session() called on read-only store"
             )
         prepared: list[tuple[str, str, dict[str, Any]]] = []
+        from clawmetry import redaction as _redaction
+        redaction_version = 0 if _redaction._disabled() else _redaction.SESSION_REDACTION_VERSION
         for session in sessions:
+            session = _redaction.redact_session(session)
             sid = session.get("session_id")
             if not sid:
                 raise ValueError("session must include 'session_id'")
@@ -5959,6 +5972,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             return 0
         now_ms = int(time.time() * 1000)
         with self._write_lock:
+            self._rescrub_session_conflicts_locked(sorted({p[1] for p in prepared}))
             # #5496 — skip rows whose content matches the last write. The
             # hash covers every column we send except ``updated_at``; the
             # ON CONFLICT COALESCEs below are deterministic given the same
@@ -5967,7 +5981,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             if cache is not None:
                 kept: list[tuple[str, str, dict[str, Any]]] = []
                 for atype, sid, session in prepared:
-                    h = _content_hash(_session_content_parts(session))
+                    h = _session_content_hash(session, redaction_version)
                     if cache.get((atype, sid)) == h:
                         continue
                     kept.append((atype, sid, session))
@@ -6004,7 +6018,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 upsert_params.append(
                     [atype, sid] + parts[2:14] + [now_ms] + parts[14:16]
                     + [_intent, _intent_src]
-                    + [_content_hash(parts)]
+                    + [_session_content_hash(session, redaction_version), redaction_version]
                 )
             with _txn(self._conn):
                 # Upsert: replace if (agent_type, session_id) exists.
@@ -6013,8 +6027,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                         agent_type, session_id, node_id, agent_id, workspace_id,
                         title, started_at, last_active_at, ended_at, status,
                         total_tokens, cost_usd, message_count, metadata, updated_at,
-                        cwd, git_branch, intent, intent_source, content_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cwd, git_branch, intent, intent_source, content_hash, redaction_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (agent_type, session_id) DO UPDATE SET
                         node_id        = excluded.node_id,
                         agent_id       = excluded.agent_id,
@@ -6040,7 +6054,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                         intent_source  = CASE WHEN sessions.intent IS NULL
                                               THEN excluded.intent_source
                                               ELSE sessions.intent_source END,
-                        content_hash   = excluded.content_hash
+                        content_hash   = excluded.content_hash,
+                        redaction_version = excluded.redaction_version
                 """, upsert_params)
                 try:
                     self._mirror_session_rollups_locked(prepared, prev_map)
@@ -6050,7 +6065,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                     )
             if cache is not None:
                 for row in upsert_params:
-                    cache[(row[0], row[1])] = row[-1]
+                    cache[(row[0], row[1])] = row[-2]
         return len(prepared)
 
     # Trail: session intent, typed-event back-fill and per-session git
@@ -13311,6 +13326,10 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             self._flusher_stop.wait(FLUSH_INTERVAL_SECS)
             try:
                 self._flush_now()
+                if self._session_redaction_pending and time.monotonic() - self._session_redaction_at >= 5:
+                    self._session_redaction_at = time.monotonic()
+                    result = self.rescrub_sessions(limit=200)
+                    self._session_redaction_pending = result["remaining"] != 0
                 if not self._history_maintenance_done and time.monotonic() - self._history_maintenance_at >= 5:
                     self._history_maintenance_at = time.monotonic()
                     self.initialize_application_history()
@@ -18846,7 +18865,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 except (ValueError, TypeError, UnicodeDecodeError):
                     meta = {}
             d["metadata"] = meta
-            out.append(d)
+            from clawmetry.redaction import redact_session
+            out.append(redact_session(d))
         return out
 
     def query_compactions(
@@ -22223,6 +22243,12 @@ def _event_to_row(e: dict[str, Any], usage: dict[str, Any] | None = None) -> tup
         # v15 Trail typed columns, stamped on every new row (clawmetry.event_shape).
         role, block_kind, tool_name, is_error,
     )
+
+
+def _session_content_hash(session: dict[str, Any], redaction_version: int) -> str:
+    intent = _clean_intent(session.get("intent"))
+    source = (_clean_str(session.get("intent_source")) or "adapter") if intent else None
+    return _content_hash(_session_content_parts(session) + [intent, source, redaction_version])
 
 
 def _session_content_parts(session: dict[str, Any]) -> list[Any]:

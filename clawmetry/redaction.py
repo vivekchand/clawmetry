@@ -638,6 +638,38 @@ def scrub_payload(value: Any, key: str = "", pii: bool = True) -> "tuple[Any, li
         return WITHHELD_ERROR, ["error"]
 
 
+SESSION_REDACTION_VERSION = 1
+_SESSION_CONTENT_FIELDS = frozenset({
+    "title", "intent", "intent_source", "metadata", "cwd", "git_branch",
+})
+
+
+def redact_session(session: dict[str, Any]) -> dict[str, Any]:
+    """Scrub session content without changing identity, times or accounting.
+
+    Use the received-payload policy: a value that cannot be scanned is
+    withheld, rather than stored with a false redaction claim. This also
+    handles JSON text and byte metadata from older adapter versions.
+    """
+    if _disabled():
+        return session
+    result = dict(session)
+    for key in _SESSION_CONTENT_FIELDS:
+        if key in session:
+            value = session[key]
+            if key == "metadata" and isinstance(value, (str, bytes, bytearray)):
+                if len(value) > _MAX_SCAN:
+                    result[key] = WITHHELD_TOO_LARGE
+                    continue
+                try:
+                    value = json.loads(value)
+                except Exception:
+                    # Malformed/deep JSON still takes the bounded text path.
+                    pass
+            result[key], _ = scrub_payload(value, key)
+    return result
+
+
 def scrub_export_payload(value: Any) -> "tuple[Any, list[str]]":
     """Fail closed before evidence leaves the node, even with ingest disabled.
 

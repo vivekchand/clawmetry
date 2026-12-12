@@ -1,0 +1,148 @@
+"""Session content is scrubbed before storage and returned reads.
+
+AC-PROM-017.1: session content redaction, opt-out and bounded legacy repair.
+
+Canaries in this file are fabricated. No credential or network service is used.
+"""
+import json
+from pathlib import Path
+
+import pytest
+
+from clawmetry import local_store as ls, redaction
+
+SECRET = 'ghp_' + 'A' * 40
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, 'DB_PATH', Path(tmp_path/'sessions.duckdb'))
+    monkeypatch.delenv('CLAWMETRY_REDACT', raising=False)
+    monkeypatch.setenv('CLAWMETRY_REDACT_PII', '0')
+    st = ls.LocalStore()
+    yield st
+    st.stop()
+
+
+def row(st, sid='safe'):
+    return st._conn.execute(
+        'SELECT title, metadata, intent, cwd, git_branch FROM sessions WHERE session_id=?', [sid]
+    ).fetchone()
+
+
+@pytest.mark.parametrize('metadata', [
+    {'note': SECRET, 'nested': [{'api_key': 'synthetic-credential'}], 'input_tokens': 123},
+    json.dumps({'note': SECRET, 'api_key': 'synthetic-credential'}),
+    json.dumps({'note': SECRET}).encode(),
+], ids=['mapping', 'json', 'bytes'])
+def test_single_and_batch_scrub_persisted_content(store, metadata):
+    original = {'session_id': 'safe', 'agent_type': 'codex',
+                'title': 'Task '+SECRET, 'intent': SECRET, 'metadata': metadata,
+                'cwd': '/tmp/'+SECRET, 'git_branch': 'task/'+SECRET,
+                'total_tokens': 123, 'cost_usd': 0.125}
+    store.ingest_session(original)
+    assert SECRET not in str(row(store))
+    assert SECRET in str(original), 'the caller record must not be changed'
+    clone = dict(original, session_id='batch')
+    store.ingest_sessions_batch([clone])
+    assert SECRET not in str(row(store, 'batch'))
+    assert store._conn.execute('SELECT total_tokens,cost_usd FROM sessions WHERE session_id=?', ['safe']).fetchone() == (123, 0.125)
+    encoded = json.dumps(store.query_sessions_table(), default=str)
+    assert SECRET not in encoded
+    if isinstance(metadata, dict):
+        persisted = ls._from_blob(row(store)[1])
+        assert persisted['input_tokens'] == 123
+        assert persisted['nested'][0]['api_key'] != 'synthetic-credential'
+
+
+def test_failure_and_oversize_withhold_instead_of_storing_raw(store, monkeypatch):
+    monkeypatch.setattr(redaction, '_MAX_SCAN', 64)
+    store.ingest_session({'session_id':'safe', 'title':'x'*65+SECRET,
+                          'metadata': {'note': 'x'*65+SECRET}})
+    assert SECRET not in str(row(store))
+    assert redaction.WITHHELD_TOO_LARGE in str(row(store))
+    def fail(*args, **kwargs):
+        raise ValueError('inert scanner failure')
+    monkeypatch.setattr(redaction, '_scrub_text', fail)
+    store.ingest_session({'session_id':'failure', 'title':SECRET, 'metadata':{'note':SECRET}})
+    assert SECRET not in str(row(store, 'failure'))
+    assert redaction.WITHHELD_ERROR in str(row(store, 'failure'))
+
+
+def test_opt_out_and_reenable_cannot_reuse_an_unsafe_cache(store, monkeypatch):
+    payload = {'session_id':'safe', 'title':SECRET, 'intent':SECRET, 'metadata':{'note':SECRET}}
+    monkeypatch.setenv('CLAWMETRY_REDACT','0')
+    store.ingest_session(payload)
+    assert SECRET in str(row(store))
+    monkeypatch.setenv('CLAWMETRY_REDACT','1')
+    store.ingest_session(payload)
+    assert SECRET not in str(row(store))
+    assert store.ingest_sessions_batch([payload]) == 0
+
+
+def test_repair_is_bounded_and_keeps_identity_and_metrics(store):
+    for i in range(3):
+        store._conn.execute(
+            'INSERT INTO sessions(agent_type,session_id,title,metadata,intent,total_tokens,cost_usd,updated_at) VALUES (?,?,?,?,?,?,?,?)',
+            ['codex',str(i),SECRET,json.dumps({'note':SECRET}).encode(),SECRET,123,0.125,7])
+    first = store.rescrub_sessions(limit=2)
+    assert first['processed'] == 2
+    assert first['remaining'] == 1
+    assert store.rescrub_sessions(limit=2)['remaining'] == 0
+    assert SECRET not in str(store._conn.execute('SELECT title,metadata,intent FROM sessions').fetchall())
+    assert store._conn.execute('SELECT session_id,total_tokens,cost_usd,updated_at FROM sessions ORDER BY session_id').fetchall() == [(str(i),123,0.125,7) for i in range(3)]
+    assert store.rescrub_sessions(limit=2)['processed'] == 0
+
+
+def test_restart_repairs_existing_rows_before_first_reads(store):
+    store._conn.execute(
+        'INSERT INTO sessions(agent_type,session_id,title,metadata,intent,updated_at) VALUES (?,?,?,?,?,?)',
+        ['codex','legacy',SECRET,json.dumps({'note':SECRET}).encode(),SECRET,7])
+    store.stop()
+    reopened = ls.LocalStore()
+    try:
+        assert SECRET not in str(row(reopened,'legacy'))
+        assert SECRET not in json.dumps(reopened.query_sessions_table(),default=str)
+    finally:
+        reopened.stop()
+
+
+def test_disabled_repair_preserves_explicit_raw_capture(store, monkeypatch):
+    monkeypatch.setenv('CLAWMETRY_REDACT','0')
+    store.ingest_session({'session_id':'safe','title':SECRET})
+    result=store.rescrub_sessions(limit=2)
+    assert result['skipped'] is True
+    assert SECRET in str(row(store))
+
+
+def test_migration_transaction_failure_does_not_mark_raw_rows_done(store, monkeypatch):
+    store._conn.execute(
+        'INSERT INTO sessions(agent_type,session_id,title,updated_at) VALUES (?,?,?,?)',
+        ['codex','legacy',SECRET,7])
+    original = redaction.redact_session
+    def fail(*args, **kwargs):
+        raise RuntimeError('inert failure before write')
+    monkeypatch.setattr(redaction, 'redact_session', fail)
+    with pytest.raises(RuntimeError):
+        store.rescrub_sessions(limit=2)
+    monkeypatch.setattr(redaction,'redact_session',original)
+    assert store.rescrub_sessions(limit=2)['processed'] == 1
+    assert SECRET not in str(row(store,'legacy'))
+
+
+def test_large_and_deep_json_metadata_never_escapes_the_content_policy(store, monkeypatch):
+    monkeypatch.setattr(redaction, '_MAX_SCAN', 64)
+    store.ingest_session({'session_id':'safe', 'metadata':json.dumps({'note':'x'*65+SECRET})})
+    assert SECRET not in str(row(store))
+    assert redaction.WITHHELD_TOO_LARGE in str(row(store))
+    monkeypatch.setattr(redaction, '_MAX_SCAN', 1_000_000)
+    deep = '['*2000 + json.dumps(SECRET) + ']'*2000
+    store.ingest_session({'session_id':'deep', 'metadata':deep})
+    assert SECRET not in str(row(store,'deep'))
+
+
+def test_legacy_read_guard_covers_rows_waiting_for_bounded_repair(store):
+    store._conn.execute(
+        'INSERT INTO sessions(agent_type,session_id,title,metadata,updated_at) VALUES (?,?,?,?,?)',
+        ['codex','waiting',SECRET,json.dumps({'note':SECRET}).encode(),7])
+    assert SECRET not in json.dumps(store.query_sessions_table(), default=str)
