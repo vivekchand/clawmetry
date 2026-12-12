@@ -101,10 +101,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from clawmetry.adapters.base import AgentAdapter, Capability, DetectResult, Event, Session
@@ -224,6 +226,25 @@ def _default_db_path() -> str:
 # -- helpers -----------------------------------------------------------------
 
 
+def _parse_limit(limit: Any, default: int) -> int:
+    if isinstance(limit, bool) or limit is None:
+        return default
+    if isinstance(limit, float) and not math.isfinite(limit):
+        return default
+    try:
+        return int(limit)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _as_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(val)
+
+
 def _parse_ts(ts: Any) -> float:
     """Parse a Goose timestamp to float epoch seconds. Never raises.
 
@@ -234,28 +255,28 @@ def _parse_ts(ts: Any) -> float:
         space-separated, no timezone).
     Returns 0.0 for anything unparseable so callers never have to guard.
     """
-    if ts is None:
+    if ts is None or isinstance(ts, bool):
         return 0.0
     if isinstance(ts, (int, float)):
-        return float(ts)
+        val = float(ts)
+        return val if math.isfinite(val) else 0.0
     try:
         s = str(ts).strip()
         if not s:
             return 0.0
-        # Numeric-looking string -> epoch seconds.
         try:
-            return float(s)
+            val = float(s)
+            return val if math.isfinite(val) else 0.0
         except ValueError:
             pass
-        # SQLite "YYYY-MM-DD HH:MM:SS" -> ISO; treat naive as UTC.
         iso = s.replace(" ", "T", 1)
-        if iso.endswith("Z"):
+        if iso.endswith(("Z", "z")):
             iso = iso[:-1] + "+00:00"
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
-    except (ValueError, AttributeError, TypeError):
+    except (ValueError, AttributeError, TypeError, OverflowError):
         return 0.0
 
 
@@ -269,10 +290,11 @@ def _open_ro(db_path: str) -> sqlite3.Connection | None:
     if not os.path.isfile(db_path):
         return None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        uri = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
         return conn
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, ValueError, OSError) as exc:
         logger.debug("Goose: cannot open %s read-only: %s", db_path, exc)
         return None
 
@@ -287,12 +309,13 @@ def _model_from_config(model_config_json: Any, provider_name: Any) -> str:
         try:
             cfg = json.loads(model_config_json)
             if isinstance(cfg, dict):
-                mn = cfg.get("model_name") or cfg.get("model")
-                if isinstance(mn, str) and mn:
-                    return mn
+                for key in ("model_name", "model"):
+                    mn = cfg.get(key)
+                    if isinstance(mn, str) and mn.strip():
+                        return mn.strip()
         except (json.JSONDecodeError, TypeError, ValueError):
             pass
-    return provider_name if isinstance(provider_name, str) else ""
+    return provider_name.strip() if isinstance(provider_name, str) else ""
 
 
 def _model_meta_from_config(model_config_json: Any) -> dict[str, Any]:
@@ -400,13 +423,27 @@ def _schedule_jobs(db_path: str) -> dict[str, dict[str, Any]]:
 def _int_or_zero(val: Any) -> int:
     """Coerce a possibly-NULL numeric column to a non-negative int."""
     if isinstance(val, bool):
-        return int(val)
-    if isinstance(val, (int, float)):
+        return 0
+    if isinstance(val, (int, float)) and math.isfinite(val):
         try:
             return max(0, int(val))
         except (ValueError, OverflowError):
             return 0
     return 0
+
+
+def _batch_message_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    try:
+        rows = conn.execute(
+            "SELECT session_id, count(*) FROM messages GROUP BY session_id"
+        ).fetchall()
+        for sid, cnt in rows:
+            if sid is not None and cnt is not None:
+                counts[str(sid)] = int(cnt)
+    except sqlite3.Error:
+        return {}
+    return counts
 
 
 def _decode_blocks(content_json: Any) -> list[dict[str, Any]]:
@@ -546,21 +583,13 @@ class GooseAdapter(AgentAdapter):
 
     def list_sessions(self, limit: int = 100) -> list[Session]:
         """Return recent sessions, newest first. Never raises on a bad row."""
+        cap = _parse_limit(limit, 100)
+        if cap <= 0:
+            return []
         conn = _open_ro(self._db_path)
         if conn is None:
             return []
         sessions: list[Session] = []
-        # Always-present essentials + a wishlist of newer-schema columns that
-        # vary across Goose versions. We SELECT only those that ACTUALLY exist
-        # (probed via PRAGMA), so a DB missing one optional column never drops
-        # the others — the previous all-or-nothing fallback meant a DB missing
-        # accumulated_input_tokens (#2621) also lost schedule_id (#2622), which
-        # silently broke the cron link. The row parser guards every column with
-        # ``"col" in keys``, so a subset SELECT is safe.
-        #   schedule_id   — links a scheduled session to its cron job (#2622)
-        #   recipe_json   — names the reusable recipe/workflow it ran (#2625)
-        #   accumulated_input_tokens / accumulated_output_tokens — per-direction
-        #     running totals spanning model switches (#2621)
         _essential = (
             "id, name, description, session_type, working_dir, "
             "created_at, updated_at, total_tokens, input_tokens, "
@@ -582,14 +611,17 @@ class GooseAdapter(AgentAdapter):
         try:
             cur = conn.execute(
                 "SELECT " + _cols + " FROM sessions ORDER BY updated_at DESC LIMIT ?",  # nosec B608 - column list is _essential plus names filtered against the hardcoded _optional list; LIMIT is bound
-                (max(1, int(limit)),),
+                (cap,),
             )
-            # Read the cron scheduler definitions once (sibling schedule.json),
-            # so a scheduled session can name its recurring job (#2594).
+            rows = cur.fetchall()
+            msg_counts = _batch_message_counts(conn) if rows else {}
             schedule_jobs = _schedule_jobs(self._db_path)
-            for row in cur.fetchall():
+            for row in rows:
                 try:
-                    sess = self._session_from_row(row, schedule_jobs)
+                    sid_key = str(row["id"]) if row["id"] is not None else ""
+                    sess = self._session_from_row(
+                        row, schedule_jobs, message_count=msg_counts.get(sid_key, 0),
+                    )
                 except Exception as exc:
                     logger.warning("Goose: skipping bad session row: %s", exc)
                     continue
@@ -601,16 +633,14 @@ class GooseAdapter(AgentAdapter):
         finally:
             conn.close()
 
-        # Sort by logical activity time, newest first. We re-sort on the
-        # parsed timestamp (not the raw SQL order) so a session whose
-        # updated_at parsed oddly still orders sensibly.
         sessions.sort(key=lambda s: s.ended_at or s.started_at or 0.0, reverse=True)
-        return sessions[:limit]
+        return sessions[:cap]
 
     def _session_from_row(
         self,
         row: sqlite3.Row,
         schedule_jobs: dict[str, dict[str, Any]] | None = None,
+        message_count: int | None = None,
     ) -> Session | None:
         keys = row.keys()
         sid = row["id"]
@@ -620,7 +650,10 @@ class GooseAdapter(AgentAdapter):
 
         name = row["name"] if "name" in keys else ""
         description = row["description"] if "description" in keys else ""
-        title = (name or description or "").strip()
+        raw_title = name if name not in (None, "") else (
+            description if description not in (None, "") else ""
+        )
+        title = str(raw_title).strip()
 
         provider = row["provider_name"] if "provider_name" in keys else ""
         model = _model_from_config(
@@ -663,16 +696,15 @@ class GooseAdapter(AgentAdapter):
         cost_raw = row["accumulated_cost"] if "accumulated_cost" in keys else None
         cost_usd: float | None
         cost_status: str
-        if isinstance(cost_raw, (int, float)):
+        if (
+            isinstance(cost_raw, (int, float))
+            and not isinstance(cost_raw, bool)
+            and math.isfinite(cost_raw)
+            and cost_raw >= 0
+        ):
             cost_usd = float(cost_raw)
             cost_status = "exact"
         else:
-            # Local providers (e.g. Ollama) record no USD. Derive it from the
-            # token split + model via the shared cache-aware pricing path
-            # (goose tracks no cache tokens, so 0 there). Real 0.0 for local
-            # models; stays None only when model or tokens are absent. Use the
-            # accumulated-aware per-direction totals so mid-run model switches
-            # don't under-charge.
             cost_usd = (
                 derive_cost_usd(model, in_tokens, out_tokens, 0, 0)
                 if (model and (in_tokens or out_tokens))
@@ -680,7 +712,7 @@ class GooseAdapter(AgentAdapter):
             )
             cost_status = "derived" if cost_usd is not None else "unavailable"
 
-        message_count = self._message_count(sid)
+        msg_count = self._message_count(sid) if message_count is None else message_count
 
         return Session(
             agent=_AGENT,
@@ -691,7 +723,7 @@ class GooseAdapter(AgentAdapter):
             source=provider if isinstance(provider, str) else "",
             started_at=started_at,
             ended_at=ended_at,
-            message_count=message_count,
+            message_count=msg_count,
             total_tokens=total_tokens,
             input_tokens=in_tokens,
             output_tokens=out_tokens,
@@ -760,6 +792,9 @@ class GooseAdapter(AgentAdapter):
 
     def list_events(self, session_id: str, limit: int = 500) -> list[Event]:
         """Parse one session's messages into unified events, chronological."""
+        cap = _parse_limit(limit, 500)
+        if cap <= 0:
+            return []
         conn = _open_ro(self._db_path)
         if conn is None:
             return []
@@ -780,7 +815,7 @@ class GooseAdapter(AgentAdapter):
             conn.close()
 
         for row in rows:
-            if len(events) >= limit:
+            if len(events) >= cap:
                 break
             role = (row["role"] or "") if "role" in row.keys() else ""
             ts = _parse_ts(
@@ -793,7 +828,7 @@ class GooseAdapter(AgentAdapter):
 
             text_emitted = False
             for block in blocks:
-                if len(events) >= limit:
+                if len(events) >= cap:
                     break
                 btype = block.get("type")
 
@@ -829,15 +864,13 @@ class GooseAdapter(AgentAdapter):
                     result = block.get("toolResult") or {}
                     result = result if isinstance(result, dict) else {}
                     value = result.get("value") if isinstance(result.get("value"), dict) else {}
-                    is_error = bool(value.get("isError")) if isinstance(value, dict) else False
+                    is_error = _as_bool(value.get("isError")) if isinstance(value, dict) else False
                     events.append(Event(
                         agent=_AGENT,
                         session_id=session_id,
                         id=f"{session_id}:{seq}",
                         type="tool_result",
                         ts=ts,
-                        # Tool results are stored on a role=user row; surface
-                        # them as tool output, not a user message.
                         role="tool",
                         content=_tool_result_text(result),
                         extra={
@@ -848,11 +881,6 @@ class GooseAdapter(AgentAdapter):
                     ))
 
                 elif btype == "thinking":
-                    # Goose ``MessageContent::Thinking`` serialises as
-                    # ``{"type": "thinking", "thinking": "...", "signature"}``
-                    # when the provider streams extended thinking;
-                    # ``redactedThinking`` carries ciphertext only and is
-                    # deliberately not surfaced as text.
                     think = block.get("thinking")
                     if isinstance(think, str) and think.strip():
                         seq += 1
@@ -883,9 +911,7 @@ class GooseAdapter(AgentAdapter):
                         ))
                         text_emitted = True
 
-            # If the row had blocks we did not recognise but does carry text,
-            # fall back to a single message so nothing is silently dropped.
-            if not text_emitted and not any(
+            if len(events) < cap and not text_emitted and not any(
                 b.get("type") in ("toolRequest", "toolResponse", "thinking",
                                   "redactedThinking")
                 for b in blocks
