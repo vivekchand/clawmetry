@@ -533,3 +533,62 @@ def test_the_focus_explanation_is_styled():
     assert "addEventListener('focusin'" in js and "':focus-visible'" in js
     assert "document.body.appendChild" in js, (
         "the tip must live on <body> or a card will clip it")
+
+
+def test_blank_boolean_or_non_finite_evidence_cannot_claim_contract_or_actual():
+    from clawmetry import price_book
+
+    base = provenance.derived("tokens times rate", "duckdb:events")
+    bad_values = ("   ", "\t\n", True, False, float("nan"), float("inf"))
+    for b, need in cost_basis.REQUIRED_EVIDENCE.items():
+        for bad in bad_values:
+            got = cost_basis.label(base, b, evidence={need: bad})
+            assert got["cost_basis"] == cost_basis.UNKNOWN, (b, bad, got)
+            assert got["basis"] == provenance.UNKNOWN, (b, bad, got)
+            assert need in got["reason"], (b, bad, got)
+            assert "evidence" not in got, (b, bad, got)
+
+    trimmed = cost_basis.label(
+        base, cost_basis.CONTRACT, evidence={"rate_version": "  pb1-abc  "})
+    assert trimmed["cost_basis"] == cost_basis.CONTRACT
+    assert trimmed["evidence"] == {"rate_version": "pb1-abc"}
+
+    fb = price_book.financial_basis("contract", 12.5, rate_version="   ")
+    assert fb["cost_basis"] == cost_basis.UNKNOWN
+
+
+def test_label_and_coverage_entries_degrade_safely_on_malformed_inputs():
+    from types import MappingProxyType
+
+    base = provenance.derived("tokens times rate", "duckdb:events")
+
+    bad_entry = cost_basis.label("not-a-mapping", cost_basis.PUBLISHED_RATE)
+    assert bad_entry["cost_basis"] == cost_basis.UNKNOWN
+    assert bad_entry["basis"] == provenance.UNKNOWN
+
+    bad_ev = cost_basis.label(base, cost_basis.CONTRACT, evidence=["bad"])
+    assert bad_ev["cost_basis"] == cost_basis.UNKNOWN
+    assert bad_ev["basis"] == provenance.UNKNOWN
+
+    blank_rs = cost_basis.label(base, cost_basis.PUBLISHED_RATE, rate_source="   ")
+    assert "rate_source" not in blank_rs
+
+    contract_entry = cost_basis.label(
+        base, cost_basis.CONTRACT, evidence={"rate_version": "pb1-abc"})
+    relabelled = cost_basis.label(contract_entry, cost_basis.PUBLISHED_RATE)
+    assert relabelled["cost_basis"] == cost_basis.PUBLISHED_RATE
+    assert "evidence" not in relabelled
+
+    assert cost_basis.entry_cost_basis(MappingProxyType(contract_entry)) == (
+        cost_basis.CONTRACT
+    )
+
+    cov_entries = cost_basis.coverage_entries(["not-a-mapping"])
+    assert cov_entries["out_of_pocket_usd"]["billing_route"] == (
+        cost_basis.ROUTE_UNKNOWN
+    )
+
+    payload = {"billingCoverage": {"plan_fee_usd": 0.0, "covered_usd": 5.0}}
+    provenance.stamp(payload, cov_entries)
+    assert payload["billingCoverage"]["plan_fee_usd"] is None
+    assert payload["billingCoverage"]["covered_usd"] == 5.0

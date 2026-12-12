@@ -398,3 +398,82 @@ def test_the_badge_has_styling_for_every_basis():
     # The unknown state must be styled differently from a real figure, or the
     # whole exercise is decorative.
     assert ".cm-fig-unknown" in css
+
+
+def test_stamp_nulls_nested_and_collection_unknown_figures():
+    """Nested dotted and collection paths labelled unknown must also be nulled."""
+    payload = {
+        "literal.cost": 1.5,
+        "billingCoverage": {"plan_fee_usd": 0.0, "covered_usd": 12.0},
+        "sessions": [
+            {"cost_usd": 0.0, "tokens": 10},
+            {"cost_usd": 4.2},
+            "not-a-dict",
+            {"tokens": 5},
+        ],
+        "teams": [
+            {"users": [{"cost_usd": 2.5, "name": "alice"}, {"name": "bob"}]},
+        ],
+        "actions": [
+            {"data": {"wasted_window_usd": 1.25, "keep": True}},
+        ],
+    }
+    unk = provenance.unknown("no rate recorded")
+    provenance.stamp(payload, {
+        "literal.cost": unk,
+        "billingCoverage.plan_fee_usd": unk,
+        "sessions[].cost_usd": unk,
+        "teams[].users[].cost_usd": unk,
+        "actions[].data.wasted_window_usd": unk,
+        "missing.nested.cost_usd": unk,
+    })
+    assert payload["literal.cost"] is None
+    assert payload["billingCoverage"]["plan_fee_usd"] is None
+    assert payload["billingCoverage"]["covered_usd"] == 12.0
+    assert payload["sessions"][0] == {"cost_usd": None, "tokens": 10}
+    assert payload["sessions"][1] == {"cost_usd": None}
+    assert payload["sessions"][2] == "not-a-dict"
+    assert payload["sessions"][3] == {"tokens": 5}
+    assert payload["teams"][0]["users"][0] == {"cost_usd": None, "name": "alice"}
+    assert payload["teams"][0]["users"][1] == {"name": "bob"}
+    assert payload["actions"][0]["data"] == {"wasted_window_usd": None, "keep": True}
+    assert "missing" not in payload
+
+
+def test_stamp_and_entry_for_handle_non_mapping_and_mapping_proxy():
+    from types import MappingProxyType
+
+    payload = {"monthCost": 12.0}
+    provenance.stamp(payload, ["not", "a", "mapping"])
+    assert payload["monthCost"] == 12.0
+    assert payload["provenance"] == {}
+
+    ro_entries = MappingProxyType({
+        "monthCost": MappingProxyType(provenance.unknown("store offline")),
+    })
+    provenance.stamp(payload, ro_entries)
+    assert payload["monthCost"] is None
+    got = provenance.entry_for(MappingProxyType(payload), "monthCost")
+    assert got is not None and got["basis"] == provenance.UNKNOWN
+
+
+def test_figure_omits_whitespace_optional_fields_and_ignores_non_mapping_inputs():
+    entry = provenance.figure(
+        provenance.MEASURED, "sum", "duckdb",
+        window="   ", reason="\t\n", note="  ", inputs=["ab"],
+    )
+    assert "window" not in entry
+    assert "reason" not in entry
+    assert "note" not in entry
+    assert "inputs" not in entry
+
+
+def test_audit_payload_flags_malformed_provenance_entries():
+    assert provenance.audit_payload({
+        "todayCost": 3.5,
+        "provenance": {"todayCost": None},
+    })
+    assert provenance.audit_payload({
+        "todayCost": 3.5,
+        "provenance": {"todayCost": {"basis": "not-a-basis"}},
+    })

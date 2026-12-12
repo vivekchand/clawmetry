@@ -88,6 +88,7 @@ of "figures we remembered to label" is exactly the thing that drifts.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping as _MappingABC
 from typing import Any, Dict, List, Mapping, Optional
 
 # ── The vocabulary ───────────────────────────────────────────────────────────
@@ -159,17 +160,17 @@ def figure(basis: str, formula: str, source: str, *,
         "formula": _clean(formula),
         "source": _clean(source),
     }
-    if window:
-        entry["window"] = _clean(window)
-    if inputs:
-        try:
-            entry["inputs"] = {str(k): v for k, v in dict(inputs).items()}
-        except (TypeError, ValueError):
-            pass
-    if reason:
-        entry["reason"] = _clean(reason)
-    if extra_note:
-        entry["note"] = _clean(extra_note)
+    w = _clean(window)
+    if w:
+        entry["window"] = w
+    if isinstance(inputs, _MappingABC) and inputs:
+        entry["inputs"] = {str(k): v for k, v in inputs.items()}
+    r = _clean(reason)
+    if r:
+        entry["reason"] = r
+    n = _clean(extra_note)
+    if n:
+        entry["note"] = n
     return entry
 
 
@@ -201,6 +202,48 @@ def unknown(reason: str, *, formula: str = "", source: str = "",
 
 # ── Attaching it to a payload ────────────────────────────────────────────────
 
+def _null_segments(node: Any, parts: List[str], idx: int) -> None:
+    if not isinstance(node, dict) or idx >= len(parts):
+        return
+    seg = parts[idx]
+    list_dims = 0
+    while seg.endswith("[]"):
+        seg = seg[:-2]
+        list_dims += 1
+    if not seg or seg == PROVENANCE_KEY or seg not in node:
+        return
+    is_last = idx == len(parts) - 1
+    if list_dims == 0:
+        if is_last:
+            node[seg] = None
+        else:
+            _null_segments(node[seg], parts, idx + 1)
+        return
+    if is_last:
+        return
+    frontier: List[Any] = [node[seg]]
+    for _ in range(list_dims):
+        nxt: List[Any] = []
+        for cur in frontier:
+            if isinstance(cur, list):
+                nxt.extend(cur)
+        frontier = nxt
+        if not frontier:
+            return
+    for item in frontier:
+        _null_segments(item, parts, idx + 1)
+
+
+def _null_path(payload: Dict[str, Any], key: str) -> None:
+    if key == PROVENANCE_KEY:
+        return
+    if key in payload:
+        payload[key] = None
+        return
+    if "." in key:
+        _null_segments(payload, key.split("."), 0)
+
+
 def stamp(payload: Dict[str, Any],
           entries: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
     """Attach ``entries`` to ``payload`` under ``provenance``, and null every
@@ -217,13 +260,15 @@ def stamp(payload: Dict[str, Any],
     if not isinstance(payload, dict):
         return payload
     existing = payload.get(PROVENANCE_KEY)
-    prov: Dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-    for key, entry in (entries or {}).items():
-        if not isinstance(entry, dict):
-            continue
-        prov[str(key)] = dict(entry)
-        if entry.get("basis") == UNKNOWN and str(key) in payload:
-            payload[str(key)] = None
+    prov: Dict[str, Any] = dict(existing) if isinstance(existing, _MappingABC) else {}
+    if isinstance(entries, _MappingABC):
+        for key, entry in entries.items():
+            if not isinstance(entry, _MappingABC):
+                continue
+            key_str = str(key)
+            prov[key_str] = dict(entry)
+            if entry.get("basis") == UNKNOWN:
+                _null_path(payload, key_str)
     payload[PROVENANCE_KEY] = prov
     payload.setdefault("provenance_version", PROVENANCE_VERSION)
     return payload
@@ -231,13 +276,15 @@ def stamp(payload: Dict[str, Any],
 
 def entry_for(payload: Any, key: str) -> Optional[Dict[str, Any]]:
     """The provenance entry for ``key``, or ``None``. Never raises."""
-    if not isinstance(payload, dict):
+    if not isinstance(payload, _MappingABC):
         return None
     prov = payload.get(PROVENANCE_KEY)
-    if not isinstance(prov, dict):
+    if not isinstance(prov, _MappingABC):
         return None
     got = prov.get(key)
-    return got if isinstance(got, dict) else None
+    if isinstance(got, dict):
+        return got
+    return dict(got) if isinstance(got, _MappingABC) else None
 
 
 # ── Translating the vocabularies that came first ─────────────────────────────
@@ -395,11 +442,16 @@ def audit_payload(payload: Any, *, path: str = "") -> List[Dict[str, Any]]:
     return found
 
 
+def _has_valid_entry(prov: Mapping[str, Any], key: str) -> bool:
+    entry = prov.get(key)
+    return isinstance(entry, _MappingABC) and entry.get("basis") in BASES
+
+
 def _labelled(maps, key: str, trails) -> bool:
     for prov, trail in zip(maps, trails):
-        if key in prov:
+        if _has_valid_entry(prov, key):
             return True
-        if trail and trail in prov:
+        if trail and _has_valid_entry(prov, trail):
             return True
     return False
 
