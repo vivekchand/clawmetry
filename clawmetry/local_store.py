@@ -912,6 +912,7 @@ _DDL = [
         session_id     VARCHAR PRIMARY KEY,
         runtime        VARCHAR,
         title          VARCHAR,
+        redaction_version INTEGER DEFAULT 0,
         status         VARCHAR,
         started_at     VARCHAR,
         last_activity  VARCHAR,
@@ -3101,6 +3102,7 @@ def _session_phase_row(row) -> dict:
 
 _MIGRATIONS_V2 = [
     ("sessions", "redaction_version", "INTEGER DEFAULT 0"),
+    ("rollup_session", "redaction_version", "INTEGER DEFAULT 0"),
     # Existing 0.12.164 stores have `events` without agent_type — backfill it
     # to 'openclaw' (the only agent that wrote anything in v1).
     ("events", "agent_type", "VARCHAR DEFAULT 'openclaw'"),
@@ -4575,14 +4577,16 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         self._history_maintenance_done = False
         self._session_redaction_pending = True
         self._session_redaction_at = 0.0
+        self._session_redaction_cursor = None
         self._last_oom_reopen_ts: float | None = None
         self._conn = _open_connection(read_only=read_only)
         if not read_only:
             try:
                 self._migrate()
                 try:
-                    result = self.rescrub_sessions(limit=200)
-                    self._session_redaction_pending = result["remaining"] != 0
+                    result = self.sweep_session_content(limit=200)
+                    self._session_redaction_cursor = result["cursor"]
+                    self._session_redaction_pending = result["pending"]
                 except Exception:
                     log.exception("local store: session content repair failed (will retry)")
                 try:
@@ -13328,8 +13332,9 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                 self._flush_now()
                 if self._session_redaction_pending and time.monotonic() - self._session_redaction_at >= 5:
                     self._session_redaction_at = time.monotonic()
-                    result = self.rescrub_sessions(limit=200)
-                    self._session_redaction_pending = result["remaining"] != 0
+                    result = self.sweep_session_content(cursor=self._session_redaction_cursor, limit=200)
+                    self._session_redaction_cursor = result["cursor"]
+                    self._session_redaction_pending = result["pending"]
                 if not self._history_maintenance_done and time.monotonic() - self._history_maintenance_at >= 5:
                     self._history_maintenance_at = time.monotonic()
                     self.initialize_application_history()
@@ -17912,6 +17917,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         in Phase 2; keeping the latest-only shape here matches what the
         overview tile + sessions list want to render today.)
         """
+        from clawmetry.redaction import redact_session
+        safe = redact_session({"eval_reason": reason, "eval_rubric": rubric})
         with self._write_lock:
             try:
                 self._conn.execute(
@@ -17924,8 +17931,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                            eval_rubric       = ?
                      WHERE session_id        = ?
                     """,
-                    [float(score), reason or "", judge_model or "",
-                     int(scored_at), rubric or "default", session_id],
+                    [float(score), safe["eval_reason"] or "", judge_model or "",
+                     int(scored_at), safe["eval_rubric"] or "default", session_id],
                 )
             except Exception:
                 log.exception("local store: persist_eval_score failed for %s",
@@ -17948,6 +17955,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         and the catalogue can surface it. ``detail`` is a small JSON string with
         the unsupported-claim list; ``score`` is 0-1.
         """
+        from clawmetry.redaction import redact_session
+        safe = redact_session({"faithfulness_detail": detail})
         with self._write_lock:
             try:
                 self._conn.execute(
@@ -17958,7 +17967,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                            faithfulness_scored_at = ?
                      WHERE session_id             = ?
                     """,
-                    [float(score), detail or "", int(scored_at), session_id],
+                    [float(score), safe["faithfulness_detail"] or "", int(scored_at), session_id],
                 )
             except Exception:
                 log.exception(

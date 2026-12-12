@@ -639,9 +639,10 @@ def scrub_payload(value: Any, key: str = "", pii: bool = True) -> "tuple[Any, li
         return WITHHELD_ERROR, ["error"]
 
 
-SESSION_REDACTION_VERSION = 1
+SESSION_REDACTION_VERSION = 2
 _SESSION_CONTENT_FIELDS = frozenset({
     "title", "intent", "intent_source", "metadata", "cwd", "git_branch",
+    "eval_reason", "eval_rubric", "faithfulness_detail",
 })
 
 

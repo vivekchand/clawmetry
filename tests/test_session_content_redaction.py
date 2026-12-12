@@ -172,3 +172,77 @@ def test_secret_bearing_metadata_keys_are_also_scrubbed(store):
     store.ingest_session({'session_id':'safe', 'metadata':{SECRET: {'safe':SECRET}}})
     assert SECRET not in str(row(store))
     assert SECRET not in str(store._fetch('SELECT metadata FROM sessions', []))
+
+
+def test_repair_scrubs_materialized_titles_and_preserves_rollup_metrics(store, monkeypatch):
+    monkeypatch.setenv('CLAWMETRY_REDACT','0')
+    store.ingest_session({'session_id':'safe', 'agent_type':'codex', 'title':SECRET,
+        'started_at':'2026-12-12T12:00:00Z','last_active_at':'2026-12-12T12:01:00Z',
+        'total_tokens':123,'cost_usd':0.125})
+    assert SECRET in str(store._conn.execute('SELECT title FROM rollup_session').fetchall())
+    monkeypatch.setenv('CLAWMETRY_REDACT','1')
+    result = store.rescrub_sessions(limit=1)
+    assert result['remaining'] == 0
+    assert SECRET not in str(store._conn.execute('SELECT title FROM rollup_session').fetchall())
+    assert store._conn.execute('SELECT tokens,cost_usd FROM rollup_session').fetchall() == [(123,0.125)]
+
+
+def test_bounded_repair_covers_orphaned_legacy_rollups(store):
+    for i in range(3):
+        store._conn.execute('INSERT INTO rollup_session(session_id,runtime,title,tokens) VALUES (?,?,?,?)',
+                            [str(i),'codex',SECRET,123])
+    result = store.rescrub_sessions(limit=2)
+    assert result['processed'] == 2 and result['remaining'] == 1
+    assert store.rescrub_sessions(limit=2)['remaining'] == 0
+    assert SECRET not in str(store._conn.execute('SELECT title FROM rollup_session').fetchall())
+    assert store._conn.execute('SELECT SUM(tokens) FROM rollup_session').fetchone()[0] == 369
+
+
+def test_eval_content_is_scrubbed_at_write_repair_and_aliased_reads(store, monkeypatch):
+    store.ingest_session({'session_id':'safe'})
+    store.persist_eval_score(session_id='safe',score=0.5,reason=SECRET,
+                             judge_model='test-model',scored_at=7,rubric=SECRET)
+    store.persist_faithfulness_score(session_id='safe',score=0.5,detail=SECRET,scored_at=7)
+    sql='SELECT eval_reason,eval_rubric,faithfulness_detail FROM sessions'
+    assert SECRET not in str(store._conn.execute(sql).fetchall())
+    store._conn.execute('UPDATE sessions SET eval_reason=?,eval_rubric=?,faithfulness_detail=?,redaction_version=0',
+                        [SECRET,SECRET,SECRET])
+    assert SECRET not in str(store._fetch('SELECT eval_reason AS why,eval_rubric AS explanation FROM sessions',[]))
+    store.rescrub_sessions(limit=2)
+    assert SECRET not in str(store._conn.execute(sql).fetchall())
+    assert store._conn.execute('SELECT eval_score,faithfulness_score,eval_scored_at FROM sessions').fetchone() == (0.5,0.5,7)
+
+
+def test_reupgrade_checks_content_even_when_an_old_writer_keeps_new_markers(store):
+    store.ingest_session({'session_id':'safe', 'title':'safe'})
+    # Older released writers do not know redaction_version, so an UPDATE
+    # leaves it intact. Reproduced separately using the exact 0.12.960 wheel.
+    store._conn.execute('UPDATE sessions SET title=?,eval_reason=?',[SECRET,SECRET])
+    store._conn.execute('UPDATE rollup_session SET title=?,redaction_version=?',
+                        [SECRET,redaction.SESSION_REDACTION_VERSION])
+    store.stop()
+    reopened = ls.LocalStore()
+    try:
+        assert SECRET not in str(row(reopened))
+        result = reopened.sweep_session_content(cursor=reopened._session_redaction_cursor)
+        assert result['pending'] is False
+        assert SECRET not in str(reopened._conn.execute('SELECT title FROM rollup_session').fetchall())
+    finally:
+        reopened.stop()
+
+
+def test_upgrade_sweep_is_bounded_and_preserves_safe_row_deduplication(store):
+    for i in range(5):
+        store.ingest_session({'session_id':str(i),'title':'safe','metadata':{'count':i}})
+    before=store._conn.execute('SELECT session_id,content_hash,updated_at FROM sessions ORDER BY session_id').fetchall()
+    cursor=None
+    for _ in range(10):
+        result=store.sweep_session_content(cursor=cursor,limit=2)
+        cursor=result['cursor']
+        if not result['pending']:
+            break
+    else:
+        pytest.fail('bounded sweep did not complete')
+    after=store._conn.execute('SELECT session_id,content_hash,updated_at FROM sessions ORDER BY session_id').fetchall()
+    assert after == before
+    assert store.ingest_sessions_batch([{'session_id':str(i),'title':'safe','metadata':{'count':i}} for i in range(5)]) == 0
