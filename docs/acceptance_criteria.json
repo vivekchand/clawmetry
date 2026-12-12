@@ -38,7 +38,8 @@
     "AC-ASIMOV-",
     "AC-RPC-CP-",
     "AC-CHATGPT-",
-    "AC-BRAND-"
+    "AC-BRAND-",
+    "AC-PROM-"
   ],
   "external_prefixes": {
     "AC-CLOUD-": "clawmetry-cloud",
@@ -2589,7 +2590,7 @@
       "id": "AC-ASSIST-010.1",
       "doc": "Investigate an Improve signal instead of browsing to Setup",
       "doc_id": "75d07ea2-7c43-429f-b70e-e91840841006",
-      "text": "When the operator chooses to investigate a candidate, the system shall open the Assistant with a question carrying that candidate's own evidence — what was said, how often and across how many conversations and projects it was observed, when it was last seen, its scope, the runtimes it came from, and the supporting excerpts — so the answer is grounded in the signal rather than in its one-line summary."
+      "text": "When the operator chooses to investigate a candidate, the system shall open the Assistant with a question carrying that candidate's own evidence \u2014 what was said, how often and across how many conversations and projects it was observed, when it was last seen, its scope, the runtimes it came from, and the supporting excerpts \u2014 so the answer is grounded in the signal rather than in its one-line summary."
     },
     {
       "id": "AC-ASSIST-010.2",
@@ -2607,7 +2608,7 @@
       "id": "AC-ASSIST-010.4",
       "doc": "Investigate an Improve signal instead of browsing to Setup",
       "doc_id": "75d07ea2-7c43-429f-b70e-e91840841006",
-      "text": "When the Assistant cannot accept the question yet — the computer is unreachable, no engine is connected, or its status has not settled — the question shall remain visible and sendable with the reason stated, and shall not be discarded. A question the operator has edited or already sent shall not be re-sent."
+      "text": "When the Assistant cannot accept the question yet \u2014 the computer is unreachable, no engine is connected, or its status has not settled \u2014 the question shall remain visible and sendable with the reason stated, and shall not be discarded. A question the operator has edited or already sent shall not be re-sent."
     },
     {
       "id": "AC-ASSIST-010.5",
@@ -3340,6 +3341,18 @@
       "doc": "First custom application Costs view",
       "doc_id": "docs/product-records/application-costs-first-view.md",
       "text": "Real newly instrumented work shall be verified through receiver, writer, local and encrypted hosted Costs and trace drill-down. The published wheel and production browser must pass before this increment is done."
+    },
+    {
+      "id": "AC-PROM-010.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Resolve actual adapter and persisted CLI IDs to the intended disposable process. Keep shared-editor, ambiguous, exited, foreign-owned and recycled-PID cases refused. Verify actual safe pause/resume/stop outcomes in supported environments."
+    },
+    {
+      "id": "AC-PROM-011.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Retain native per-turn models when present through storage and both UIs; absent model information remains unknown. Test mixed-model native bubbles and do not infer a full switch history from one configured model."
     }
   ]
 }
