@@ -234,7 +234,7 @@ def test_same_second_rows_keep_transcript_order_in_the_store(cron_adapter):
 
 
 def test_cron_session_tree_has_one_workflow_and_one_turn(cron_adapter):
-    from routes.sessions import _build_replay_tree
+    from clawmetry.replay_tree import _build_replay_tree
 
     tree = _build_replay_tree(
         "cron-1", list(cron_adapter.iter_replay_events("cron-1")))
@@ -246,7 +246,7 @@ def test_cron_session_tree_has_one_workflow_and_one_turn(cron_adapter):
 
 
 def test_interactive_session_tree_has_no_workflow(adapter):
-    from routes.sessions import _build_replay_tree
+    from clawmetry.replay_tree import _build_replay_tree
 
     tree = _build_replay_tree(
         "20260525_3", list(adapter.iter_replay_events("20260525_3")))
