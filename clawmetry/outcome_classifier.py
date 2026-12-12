@@ -53,8 +53,10 @@ them from the drill-down list.
 
 from __future__ import annotations
 
+import math
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 # Outcome enum (frozen strings — these land in DuckDB and the wire API).
@@ -135,23 +137,57 @@ def _failure_patterns() -> tuple[str, ...]:
 
 
 _ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+_FRAC_RE = re.compile(r"\.(\d+)")
 
 
 def _iso_to_epoch(ts: Any) -> float:
-    """Best-effort ISO-8601 → epoch seconds. Returns 0.0 on parse failure."""
-    if not ts:
+    """Best-effort ISO-8601 or numeric epoch to UTC seconds; 0.0 on failure."""
+    if ts is None or isinstance(ts, bool):
         return 0.0
     if isinstance(ts, (int, float)):
+        val = float(ts)
+        if not math.isfinite(val):
+            return 0.0
         # Already epoch. Heuristic: ms vs s by magnitude (>1e12 == ms).
-        return float(ts) / 1000.0 if ts > 1e12 else float(ts)
+        return val / 1000.0 if val > 1e12 else val
     if not isinstance(ts, str):
         return 0.0
-    try:
-        # Python 3.9 doesn't accept the trailing 'Z' shortcut.
-        from datetime import datetime
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
-    except Exception:
+    s = ts.strip()
+    if not s:
         return 0.0
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        iso = _FRAC_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], iso, count=1)
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        try:
+            val = float(s)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(val):
+            return 0.0
+        return val / 1000.0 if val > 1e12 else val
+
+
+def _sort_events(events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Filter to dict events and sort chronologically by parsed UTC epoch."""
+    evs = [ev for ev in (events or []) if isinstance(ev, dict)]
+    evs.sort(key=lambda e: _iso_to_epoch(e.get("ts")))
+    return evs
+
+
+def _message_role(data: Any) -> str | None:
+    """Extract normalized role from a message event's data dict, or None."""
+    if not isinstance(data, dict):
+        return None
+    msg = data.get("message")
+    raw = msg.get("role") if isinstance(msg, dict) else data.get("role")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    return None
 
 
 def _extract_text(data: Any) -> str:
@@ -218,16 +254,22 @@ def _iter_invocation_tool_call_ids(event: dict[str, Any]) -> list[str]:
         return out
     # Shape A: top-level tool-invocation event (data IS the block).
     if et in _TOOL_INVOCATION_EVENT_TYPES:
-        cid = str(data.get("id") or "")
-        if cid:
-            out.append(cid)
+        for key in ("id", "tool_call_id", "toolCallId", "tool_use_id"):
+            raw_cid = data.get(key)
+            if isinstance(raw_cid, (str, int)) and not isinstance(raw_cid, bool):
+                cid = str(raw_cid).strip()
+                if cid:
+                    out.append(cid)
+                    break
         # Some emitters wrap the block under "tool" / "block".
         for k in ("tool", "block"):
             blk = data.get(k)
             if isinstance(blk, dict):
-                cid = str(blk.get("id") or "")
-                if cid:
-                    out.append(cid)
+                raw_cid = blk.get("id")
+                if isinstance(raw_cid, (str, int)) and not isinstance(raw_cid, bool):
+                    cid = str(raw_cid).strip()
+                    if cid:
+                        out.append(cid)
     # Shape B: assistant message event with content blocks.
     blocks: list = []
     msg = data.get("message")
@@ -239,9 +281,11 @@ def _iter_invocation_tool_call_ids(event: dict[str, Any]) -> list[str]:
         blocks = data["content"]
     for blk in blocks:
         if isinstance(blk, dict) and blk.get("type") in _TOOL_BLOCK_TYPES:
-            cid = str(blk.get("id") or "")
-            if cid:
-                out.append(cid)
+            raw_cid = blk.get("id")
+            if isinstance(raw_cid, (str, int)) and not isinstance(raw_cid, bool):
+                cid = str(raw_cid).strip()
+                if cid:
+                    out.append(cid)
     return out
 
 
@@ -267,11 +311,11 @@ def _iter_result_tool_call_ids(event: dict[str, Any]) -> list[str]:
     if et in _TOOL_RESULT_EVENT_TYPES:
         for key in ("tool_call_id", "toolCallId", "tool_use_id", "id"):
             v = data.get(key)
-            if isinstance(v, str) and v:
-                out.append(v)
+            if isinstance(v, str) and v.strip():
+                out.append(v.strip())
                 break
     # message-envelope shape: assistant or user message carrying tool_result
-    # blocks (Anthropic Messages — tool_result blocks land in user turn).
+    # blocks (Anthropic Messages: tool_result blocks land in user turn).
     blocks: list = []
     msg = data.get("message")
     if isinstance(msg, dict):
@@ -284,8 +328,8 @@ def _iter_result_tool_call_ids(event: dict[str, Any]) -> list[str]:
         if isinstance(blk, dict) and blk.get("type") in ("tool_result", "toolResult"):
             for key in ("tool_use_id", "tool_call_id", "toolCallId", "id"):
                 v = blk.get(key)
-                if isinstance(v, str) and v:
-                    out.append(v)
+                if isinstance(v, str) and v.strip():
+                    out.append(v.strip())
                     break
     return out
 
@@ -296,24 +340,27 @@ def find_stuck_tool_calls(
     now: float | None = None,
     threshold_seconds: float = TOOL_CALL_STUCK_SECONDS,
 ) -> list[tuple[str, float]]:
-    """Return ``[(tool_call_id, age_seconds), …]`` for invocations with no
+    """Return ``[(tool_call_id, age_seconds), ...]`` for invocations with no
     matching terminal result older than ``threshold_seconds``.
 
     Pure function; safe to call from any context. Tool calls without a
     parseable id are skipped (we cannot tell whether they got a result).
-    Sorted by ``age_seconds`` descending — the stalest call first.
+    Sorted by ``age_seconds`` descending (stalest call first).
     """
-    if now is None:
+    if now is None or isinstance(now, bool) or not math.isfinite(float(now)):
         now = time.time()
     invoked_ts: dict[str, float] = {}
     closed: set[str] = set()
     for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
         ev_ts = _iso_to_epoch(ev.get("ts"))
         for cid in _iter_invocation_tool_call_ids(ev):
-            # Keep the EARLIEST invocation ts (a call only counts as stuck
-            # from when it was first seen; duplicate emits don't reset it).
+            # Keep the EARLIEST positive invocation ts (a call only counts as
+            # stuck from when it was first seen; a missing-ts duplicate must
+            # not lock out a later valid timestamp).
             prev = invoked_ts.get(cid)
-            if prev is None or (ev_ts > 0 and ev_ts < prev):
+            if prev is None or (ev_ts > 0 and (prev <= 0 or ev_ts < prev)):
                 invoked_ts[cid] = ev_ts if ev_ts > 0 else (prev or 0.0)
         for cid in _iter_result_tool_call_ids(ev):
             closed.add(cid)
@@ -372,8 +419,7 @@ def _last_assistant_text(events: list[dict[str, Any]]) -> str:
                 return txt
         if et == "message":
             data = ev.get("data") or {}
-            msg = data.get("message") if isinstance(data, dict) else None
-            if isinstance(msg, dict) and (msg.get("role") == "assistant"):
+            if _message_role(data) == "assistant":
                 txt = _extract_text(data)
                 if txt:
                     return txt
@@ -483,21 +529,27 @@ def _session_has_cognitive_loop(
     tool name or new file path appears (that's forward progress, not a
     loop). Fire if the anchor accumulates >= min_repeats matches.
     """
-    try:
-        sess_events = sorted(sess_events, key=lambda e: e.get("ts") or "")
-    except Exception:
-        pass
+    if min_repeats < 2:
+        return False
+    sess_events = _sort_events(sess_events)
     items: list[dict[str, Any]] = []
     for ev in sess_events:
         et = (ev.get("event_type") or "").lower()
         if et not in ("assistant", "message", "model.completed"):
             continue
+        if et == "message":
+            role = _message_role(ev.get("data"))
+            if role not in (None, "assistant"):
+                continue
         txt = _extract_text(ev.get("data"))
         if not txt:
             continue
+        norm = _normalize_for_similarity(txt)
+        if not norm:
+            continue
         items.append({
             "ts": _iso_to_epoch(ev.get("ts")),
-            "norm": _normalize_for_similarity(txt),
+            "norm": norm,
             "tools": _tool_uses_in_event(ev),
         })
     if len(items) < min_repeats:
@@ -576,8 +628,10 @@ def find_cognitive_loops(
     del now  # reserved for future windowing
     by_session: dict[str, list[dict[str, Any]]] = {}
     for ev in events or []:
-        sid = ev.get("session_id") or ""
-        if not sid:
+        if not isinstance(ev, dict):
+            continue
+        sid = ev.get("session_id")
+        if not isinstance(sid, str) or not sid:
             continue
         if sid not in by_session and len(by_session) >= 200:
             continue  # cap fan-out
@@ -631,18 +685,14 @@ def classify_session(
       * 0.6   — ongoing (recent activity, no terminal event, no probe)
       * 0.5   — fell through to "success" default (conservative)
     """
-    if now is None:
+    if now is None or isinstance(now, bool) or not math.isfinite(float(now)):
         now = time.time()
-    evs = list(events or [])
     # Some callers (query_events with default ORDER BY ts DESC) hand us
-    # newest-first; sort defensively so terminal-event detection + tail
-    # scans work either way.
-    try:
-        evs.sort(key=lambda e: e.get("ts") or "")
-    except Exception:
-        pass
+    # newest-first; sort defensively by UTC epoch so mixed/offset timestamps
+    # and tail scans work reliably.
+    evs = _sort_events(events)
 
-    meta = session_meta or {}
+    meta = session_meta if isinstance(session_meta, dict) else {}
 
     # ── 1. Explicit terminal status on the session row ───────────────
     # Some adapters write a typed status into the sessions table directly
@@ -797,10 +847,12 @@ def aggregate_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
         OUTCOME_TOOL_CALL_STUCK: 0,
     }
     for r in rows or []:
-        o = (r or {}).get("outcome") or OUTCOME_SUCCESS
+        if not isinstance(r, dict):
+            continue
+        raw_outcome = r.get("outcome")
+        o = raw_outcome.strip().lower() if isinstance(raw_outcome, str) else ""
         # An unrecognised label lands in ``success`` (below), so every label
-        # this module can emit MUST have a bucket here — a missing one does
-        # not read as zero, it reads as a success and inflates the rate.
+        # this module can emit MUST have a bucket here.
         if o in counts:
             counts[o] += 1
         else:
@@ -893,11 +945,7 @@ def classify_session_impact(
     carry multiple tags. Conservative: prefers false negatives over false
     positives (same philosophy as ``classify_session``).
     """
-    evs = list(events or [])
-    try:
-        evs.sort(key=lambda e: e.get("ts") or "")
-    except Exception:
-        pass
+    evs = _sort_events(events)
 
     found: set[str] = set()
 
@@ -1066,18 +1114,24 @@ def aggregate_cost(rows: list[dict[str, Any]]) -> dict[str, Any]:
     total_tokens = 0
     priced = 0
     for r in rows or []:
-        c = (r or {}).get("cost_usd")
-        if c is not None:
+        if not isinstance(r, dict):
+            continue
+        c = r.get("cost_usd")
+        if c is not None and not isinstance(c, bool):
             try:
-                total_cost += float(c)
-                priced += 1
+                fc = float(c)
+                if math.isfinite(fc) and fc >= 0.0:
+                    total_cost += fc
+                    priced += 1
             except (TypeError, ValueError):
                 pass
-        t = (r or {}).get("total_tokens")
-        if t is not None:
+        t = r.get("total_tokens")
+        if t is not None and not isinstance(t, bool):
             try:
-                total_tokens += int(t)
-            except (TypeError, ValueError):
+                ft = float(t)
+                if math.isfinite(ft) and ft >= 0.0:
+                    total_tokens += int(ft)
+            except (TypeError, ValueError, OverflowError):
                 pass
     finished = _finished_count(aggregate_outcomes(rows))
     # None on BOTH "nothing finished" and "nothing priced". The second case
