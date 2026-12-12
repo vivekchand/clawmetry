@@ -47,11 +47,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable
+
+_FRAC_RE = re.compile(r"\.(\d+)")
 
 log = logging.getLogger("clawmetry.behaviour_signals")
 
@@ -394,17 +397,50 @@ def resolve_runtime(session_id: str, data: dict | None = None,
     return (str(agent_type or "").strip().lower()) or "openclaw"
 
 
+def _nonneg_int(v: Any) -> int:
+    if v is None or isinstance(v, bool):
+        return 0
+    if isinstance(v, float) and not math.isfinite(v):
+        return 0
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _finite_float(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _runtime_version(data: dict) -> str | None:
+    def _clean(v: Any) -> str | None:
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, (str, int, float)):
+            s = str(v).strip()
+            if s:
+                return s[:32]
+        return None
+
     for k in ("runtime_version", "runtimeVersion", "cli_version", "cliVersion", "version"):
-        v = data.get(k)
-        if isinstance(v, (str, int, float)) and str(v).strip():
-            return str(v).strip()[:32]
+        cleaned = _clean(data.get(k))
+        if cleaned:
+            return cleaned
     extra = data.get("extra")
     if isinstance(extra, dict):
         for k in ("runtime_version", "runtimeVersion", "cli_version", "cliVersion", "version"):
-            v = extra.get(k)
-            if isinstance(v, (str, int, float)) and str(v).strip():
-                return str(v).strip()[:32]
+            cleaned = _clean(extra.get(k))
+            if cleaned:
+                return cleaned
     return None
 
 
@@ -416,7 +452,11 @@ def classify_turn(row: dict) -> tuple[str, str, str, str | None] | None:
     if et not in TURN_EVENT_TYPES:
         return None
     data = _decode_data(row.get("data"))
-    role = str(data.get("role") or "").strip().lower()
+    msg = data.get("message")
+    raw_role = data.get("role")
+    if not (isinstance(raw_role, str) and raw_role.strip()) and isinstance(msg, dict):
+        raw_role = msg.get("role")
+    role = str(raw_role or "").strip().lower()
     if et in ("prompt.submitted", "user"):
         side = "user"
     elif et in ("model.completed", "assistant"):
@@ -430,11 +470,18 @@ def classify_turn(row: dict) -> tuple[str, str, str, str | None] | None:
     text = _text_of(data)
     if not isinstance(text, str) or not text.strip():
         return None
-    model = str(row.get("model") or data.get("model") or data.get("modelId") or "").strip()
-    if not model:
-        extra = data.get("extra")
-        if isinstance(extra, dict) and isinstance(extra.get("model"), str):
-            model = extra["model"].strip()
+    model = ""
+    extra = data.get("extra")
+    candidates = (
+        row.get("model"),
+        data.get("model"),
+        data.get("modelId"),
+        extra.get("model") if isinstance(extra, dict) else None,
+    )
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            model = cand.strip()
+            break
     return side, text, model or "unknown", _runtime_version(data)
 
 
@@ -557,16 +604,20 @@ def retry_match(prev_tokens: frozenset[str] | None, cur_tokens: frozenset[str]
 
 
 def _epoch_ms(ts: Any) -> int | None:
-    if ts is None:
+    if ts is None or isinstance(ts, bool):
         return None
     if isinstance(ts, (int, float)):
         v = float(ts)
+        if not math.isfinite(v):
+            return None
         return int(v if v > 1e11 else v * 1000)
     s = str(ts).strip()
     if not s:
         return None
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        iso = _FRAC_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], iso, count=1)
+        dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp() * 1000)
@@ -574,6 +625,8 @@ def _epoch_ms(ts: Any) -> int | None:
         pass
     try:
         v = float(s)
+        if not math.isfinite(v):
+            return None
         return int(v if v > 1e11 else v * 1000)
     except Exception:
         return None
@@ -612,7 +665,7 @@ def evaluate_rows(rows: Iterable[dict], prev_user: dict[str, frozenset[str]] | N
             continue
         data = _decode_data(r.get("data"))
         runtime = resolve_runtime(sid, data, str(r.get("agent_type") or ""))
-        turn_ms = _epoch_ms(r.get("ts")) or int(r.get("created_at") or 0) or int(time.time() * 1000)
+        turn_ms = _epoch_ms(r.get("ts")) or _epoch_ms(r.get("created_at")) or int(time.time() * 1000)
         base = {
             "session_id": sid, "agent_type": runtime,
             "node_id": str(r.get("node_id") or ""), "model": model,
@@ -627,6 +680,7 @@ def evaluate_rows(rows: Iterable[dict], prev_user: dict[str, frozenset[str]] | N
             hit = retry_match(prev_user.get(sid), cur)
             if hit:
                 matches.append(dict(base, signal="user_retry", matcher=hit[0], category=hit[1]))
+            prev_user.pop(sid, None)
             prev_user[sid] = cur
     return turns, matches
 
@@ -644,7 +698,7 @@ def run_tick(store, state: dict) -> int:
             state[_STATE_KEY] = st
         wm = st.get("created_at")
         after_id = st.get("after_id")
-        if not isinstance(wm, int):
+        if isinstance(wm, bool) or not isinstance(wm, int):
             wm = int((time.time() - BACKFILL_DAYS * 86400) * 1000)
             after_id = None
         rows = store.query_events_by_ingest(
@@ -734,12 +788,16 @@ def shape_coverage(inferred: dict[str, dict] | None,
     """
     out: dict[str, dict] = {}
     for rt, row in (inferred or {}).items():
-        ut = int(row.get("user_turns") or 0)
-        at = int(row.get("assistant_turns") or 0)
+        if not isinstance(row, dict):
+            continue
+        ut = _nonneg_int(row.get("user_turns"))
+        at = _nonneg_int(row.get("assistant_turns"))
         out[rt] = {"user_text": ut > 0, "assistant_text": at > 0,
                    "user_turns": ut, "assistant_turns": at,
                    "source": "inferred"}
     for rt, decl in (overrides or {}).items():
+        if not isinstance(decl, dict):
+            continue
         cur = out.setdefault(rt, {"user_turns": 0, "assistant_turns": 0})
         cur["user_text"] = bool(decl.get("user_text"))
         cur["assistant_text"] = bool(decl.get("assistant_text"))
@@ -772,13 +830,14 @@ def shape_rates(turn_rows: list[dict], match_rows: list[dict], *,
     Both cover the current window AND the one before it (2 x window_days),
     so the trend is computed here. ``day`` is ``turn_ms // 86400000``.
     """
-    now_ms = now_ms or int(time.time() * 1000)
+    window_days = max(1, _nonneg_int(window_days) or 1)
+    now_ms = _nonneg_int(now_ms) or int(time.time() * 1000)
     today = now_ms // _DAY_MS
     cur_start = today - window_days + 1
     prev_start = cur_start - window_days
 
     def _in_cur(d: int) -> bool:
-        return d >= cur_start
+        return cur_start <= d <= today
 
     def _in_prev(d: int) -> bool:
         return prev_start <= d < cur_start
@@ -788,12 +847,16 @@ def shape_rates(turn_rows: list[dict], match_rows: list[dict], *,
     for side in elig:
         elig[side] = {"cur": 0, "prev": 0, "day": {}, "model": {}, "ver": {},
                       "rt": {}}
-    for t in turn_rows:
+    for t in turn_rows or []:
+        if not isinstance(t, dict):
+            continue
         side = str(t.get("side") or "")
         if side not in elig:
             continue
-        d = int(t.get("day") or 0)
-        n = int(t.get("n") or 0)
+        d = _nonneg_int(t.get("day"))
+        n = _nonneg_int(t.get("n"))
+        if n <= 0:
+            continue
         e = elig[side]
         if _in_cur(d):
             e["cur"] += n
@@ -818,12 +881,16 @@ def shape_rates(turn_rows: list[dict], match_rows: list[dict], *,
             "by_runtime": {},
             "_day": {}, "_model": {}, "_ver": {}, "_rt": {},
         }
-    for m in match_rows:
+    for m in match_rows or []:
+        if not isinstance(m, dict):
+            continue
         sig = str(m.get("signal") or "")
         if sig not in signals:
             continue
-        d = int(m.get("day") or 0)
-        n = int(m.get("n") or 0)
+        d = _nonneg_int(m.get("day"))
+        n = _nonneg_int(m.get("n"))
+        if n <= 0:
+            continue
         s = signals[sig]
         if _in_cur(d):
             s["count"] += n
@@ -899,16 +966,16 @@ def headline(rates: dict, by_runtime: dict[str, dict] | None = None) -> dict:
     signals = (rates or {}).get("signals") or {}
     best = None
     for sig, s in signals.items():
-        d = (s.get("trend") or {}).get("delta")
+        d = _finite_float(((s or {}).get("trend") or {}).get("delta"))
         if d is None:
             continue
         if best is None or abs(d) > abs(best[1]):
             best = (sig, d)
-    measured = any((s.get("eligible") or 0) > 0 for s in signals.values())
+    measured = any(_nonneg_int((s or {}).get("eligible")) > 0 for s in signals.values())
     if not measured:
         return {"text": "Nothing measured yet. Signals appear once a session with readable turns lands.",
                 "signal": None, "direction": None, "runtime": None}
-    if best is None or abs(best[1]) < 0.005:
+    if best is None or abs(best[1]) <= 0.005:
         win = (rates or {}).get("window") or "window"
         return {"text": f"No signal moved much in the last {win}.",
                 "signal": None, "direction": "flat", "runtime": None}
@@ -919,14 +986,16 @@ def headline(rates: dict, by_runtime: dict[str, dict] | None = None) -> dict:
     if rt_name == "all" and by_runtime:
         best_rt = None
         for rt, r in by_runtime.items():
-            d = (((r or {}).get("signals") or {}).get(sig) or {}).get("trend", {}).get("delta")
+            d = _finite_float((((r or {}).get("signals") or {}).get(sig) or {}).get("trend", {}).get("delta"))
             if d is None:
                 continue
             if best_rt is None or abs(d) > abs(best_rt[1]):
                 best_rt = (rt, d)
         if best_rt and (best_rt[1] > 0) == (delta > 0):
             rt_name = best_rt[0]
-    since = _since_words(signals.get(sig) or {}, direction)
+    gen = (rates or {}).get("generated_at")
+    anchor_day = gen[:10] if isinstance(gen, str) and len(gen) >= 10 else None
+    since = _since_words(signals.get(sig) or {}, direction, today_iso=anchor_day)
     where = f" on {runtime_label(rt_name)}" if rt_name != "all" else ""
     pct = abs(round(delta * 100, 1))
     text = f"{label} is {direction}{where} {since} ({pct} points vs the window before)."
@@ -934,22 +1003,23 @@ def headline(rates: dict, by_runtime: dict[str, dict] | None = None) -> dict:
             "runtime": None if rt_name == "all" else rt_name, "delta": delta}
 
 
-def _since_words(sig_rates: dict, direction: str) -> str:
+def _since_words(sig_rates: dict, direction: str, *, today_iso: str | None = None) -> str:
     """'since Tuesday' style phrase: the first day of the window whose daily
     rate crossed the previous window's rate in the trend's direction."""
-    prev = (sig_rates.get("trend") or {}).get("previous_rate")
+    prev = _finite_float((sig_rates.get("trend") or {}).get("previous_rate"))
     days = sig_rates.get("per_day") or []
     if prev is None or not days:
         return "this window"
+    today = today_iso or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     for d in days:
-        r = d.get("rate")
+        r = _finite_float((d or {}).get("rate"))
         if r is None:
             continue
         if (direction == "up" and r > prev) or (direction == "down" and r < prev):
             try:
-                dt = datetime.strptime(d["day"], "%Y-%m-%d")
-                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                if d["day"] == today:
+                day_str = str(d["day"])
+                dt = datetime.strptime(day_str, "%Y-%m-%d")
+                if day_str == today:
                     return "since today"
                 return f"since {dt.strftime('%A')}"
             except Exception:
@@ -1036,8 +1106,10 @@ SNAPSHOT_SESSION_LIMIT = 25
 
 def _json_safe(v):
     """Store timestamps come back as datetimes; the snapshot wants strings."""
-    if v is None or isinstance(v, (str, int, float, bool)):
+    if v is None or isinstance(v, (str, int, bool)):
         return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
     iso = getattr(v, "isoformat", None)
     return iso() if callable(iso) else str(v)
 

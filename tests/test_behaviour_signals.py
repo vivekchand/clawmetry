@@ -498,3 +498,236 @@ def test_daemon_allowlist_names_every_store_method():
     for m in ("record_signal_turns", "query_signal_grouped", "query_signal_coverage",
               "query_signal_sessions", "query_signal_rate_window"):
         assert m in _DAEMON_METHODS, m
+
+
+def test_shape_rates_bounds_future_days_negative_counts_and_non_positive_window():
+    today = 20013
+    now_ms = today * 86400 * 1000 + 1000
+    turns = [
+        {"agent_type": "cursor", "side": "user", "model": "m", "runtime_version": "1.0", "day": today, "n": 10},
+        {"agent_type": "cursor", "side": "user", "model": "m", "runtime_version": "1.0", "day": today + 2, "n": 50},
+        {"agent_type": "cursor", "side": "user", "model": "m", "runtime_version": "1.0", "day": today, "n": -5},
+        {"agent_type": "cursor", "side": "user", "model": "m", "runtime_version": "1.0", "day": today, "n": True},
+        {"agent_type": "cursor", "side": "user", "model": "m", "runtime_version": "1.0", "day": today, "n": float("inf")},
+        "not-a-dict",
+    ]
+    matches = [
+        {"agent_type": "cursor", "signal": "user_frustration", "model": "m", "runtime_version": "1.0", "day": today, "n": 2},
+        {"agent_type": "cursor", "signal": "user_frustration", "model": "m", "runtime_version": "1.0", "day": today + 2, "n": 25},
+        {"agent_type": "cursor", "signal": "user_frustration", "model": "m", "runtime_version": "1.0", "day": today, "n": -1},
+        "not-a-dict",
+    ]
+    rates = bs.shape_rates(turns, matches, window_days=7, now_ms=now_ms, runtime="cursor")
+    fr = rates["signals"]["user_frustration"]
+    assert fr["eligible"] == 10
+    assert fr["count"] == 2
+    assert fr["rate"] == 0.2
+    assert sum(d["eligible"] for d in fr["per_day"]) == fr["eligible"]
+    assert sum(d["count"] for d in fr["per_day"]) == fr["count"]
+    assert fr["by_model"]["m"]["eligible"] == 10
+
+    clamped = bs.shape_rates(turns[:1], matches[:1], window_days=0, now_ms=now_ms)
+    assert clamped["window_days"] == 1
+    assert len(clamped["signals"]["user_frustration"]["per_day"]) == 1
+
+
+def test_headline_matches_flat_boundary_ignores_nan_and_anchors_since_today():
+    # Exact 0.005 delta is "flat" in shape_rates and must also be "flat" in headline.
+    today = 20013
+    now_ms = today * 86400 * 1000 + 1000
+    rates_eq = bs.shape_rates(
+        [
+            {"agent_type": "cursor", "side": "user", "model": "m", "day": today, "n": 1000},
+            {"agent_type": "cursor", "side": "user", "model": "m", "day": today - 1, "n": 1000},
+        ],
+        [
+            {"agent_type": "cursor", "signal": "user_frustration", "model": "m", "day": today, "n": 105},
+            {"agent_type": "cursor", "signal": "user_frustration", "model": "m", "day": today - 1, "n": 100},
+        ],
+        window_days=1,
+        now_ms=now_ms,
+        runtime="cursor",
+    )
+    assert rates_eq["signals"]["user_frustration"]["trend"]["delta"] == 0.005
+    assert rates_eq["signals"]["user_frustration"]["trend"]["direction"] == "flat"
+    h_eq = bs.headline(rates_eq)
+    assert h_eq["direction"] == "flat"
+
+    # A NaN delta on one signal must not hide a real move on another, and a
+    # move starting on the window's own anchor day says "since today".
+    rates_up = bs.shape_rates(
+        [
+            {"agent_type": "cursor", "side": "user", "model": "m", "day": today, "n": 100},
+            {"agent_type": "cursor", "side": "user", "model": "m", "day": today - 1, "n": 100},
+        ],
+        [
+            {"agent_type": "cursor", "signal": "user_frustration", "model": "m", "day": today, "n": 30},
+            {"agent_type": "cursor", "signal": "user_frustration", "model": "m", "day": today - 1, "n": 5},
+        ],
+        window_days=1,
+        now_ms=now_ms,
+        runtime="cursor",
+    )
+    rates_up["signals"]["user_praise"]["trend"]["delta"] = float("nan")
+    h_up = bs.headline(rates_up)
+    assert h_up["signal"] == "user_frustration"
+    assert h_up["direction"] == "up"
+    assert "since today" in h_up["text"]
+
+
+def test_epoch_ms_rejects_bool_nonfinite_and_handles_lowercase_z_and_odd_fractions():
+    assert bs._epoch_ms(True) is None
+    assert bs._epoch_ms(False) is None
+    assert bs._epoch_ms(float("nan")) is None
+    assert bs._epoch_ms(float("inf")) is None
+    assert bs._epoch_ms(float("-inf")) is None
+    ms = bs._epoch_ms("2026-09-03T10:00:00.5z")
+    assert ms == bs._epoch_ms("2026-09-03T10:00:00.500000+00:00")
+    assert ms is not None
+
+
+def test_classify_turn_supports_message_envelope_whitespace_model_and_rejects_bool_version():
+    nested_row = {
+        "id": "e-nested",
+        "event_type": "message",
+        "session_id": "claude_code:s-nested",
+        "model": "   ",
+        "data": json.dumps({
+            "message": {"role": "user", "content": "wtf why did that break"},
+            "model": "claude-opus-4",
+            "version": True,
+        }),
+    }
+    cls = bs.classify_turn(nested_row)
+    assert cls is not None
+    side, text, model, rver = cls
+    assert side == "user"
+    assert "wtf" in text
+    assert model == "claude-opus-4"
+    assert rver is None
+
+
+def test_evaluate_rows_handles_bad_created_at_and_refreshes_prev_user_recency_order():
+    bad_ts_row = {
+        "id": "e-bad-ts",
+        "event_type": "message",
+        "session_id": "claude_code:s1",
+        "ts": "not-a-timestamp",
+        "created_at": float("inf"),
+        "data": json.dumps({"role": "user", "content": "please check the failing build"}),
+    }
+    prev: dict = {
+        "claude_code:s1": bs.tokens_of("initial prompt words here"),
+        "claude_code:s2": bs.tokens_of("other session words here"),
+    }
+    turns, _matches = bs.evaluate_rows([bad_ts_row], prev)
+    assert len(turns) == 1
+    assert turns[0]["turn_ms"] > 1_000_000_000_000
+    # Re-touching s1 must refresh its recency position to the end of prev_user.
+    assert list(prev.keys())[-1] == "claude_code:s1"
+
+
+def test_run_tick_bool_watermark_shape_coverage_and_json_safe_guards():
+    seen = {}
+
+    class SpyStore:
+        def query_events_by_ingest(self, **kw):
+            seen.update(kw)
+            return []
+
+    state = {"behaviour_signals": {"created_at": True, "after_id": "old"}}
+    assert bs.run_tick(SpyStore(), state) == 0
+    assert not isinstance(seen["created_after"], bool)
+    assert seen["created_after"] > 1_000_000_000_000
+    assert seen["after_id"] is None
+
+    cov = bs.shape_coverage(
+        {
+            "cursor": {"user_turns": True, "assistant_turns": -4},
+            "bad": "not-a-dict",
+        },
+        {"bad_ov": "not-a-dict"},
+    )
+    assert cov["cursor"]["user_turns"] == 0
+    assert cov["cursor"]["assistant_turns"] == 0
+    assert cov["cursor"]["state"] == "none"
+    assert "bad" not in cov
+    assert "bad_ov" not in cov
+
+    assert bs._json_safe(float("nan")) is None
+    assert bs._json_safe(float("inf")) is None
+
+
+def test_duckdb_signal_day_buckets_floor_afternoon_utc_timestamps(tmp_path, monkeypatch):
+    # Odd day 20799 (2026-12-12): exact 12:00:00Z (.5) and 23:59:59Z (.99998)
+    # both rounded up to day 20800 under DuckDB CAST(turn_ms / 86400000 AS BIGINT).
+    from clawmetry import local_store as ls
+
+    db_path = tmp_path / "floor_signals.duckdb"
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(db_path))
+    monkeypatch.setenv("CLAWMETRY_LOCAL_FLUSH_SECS", "3600")
+    monkeypatch.setattr(ls, "DB_PATH", db_path)
+    s = ls.LocalStore()
+    try:
+        day_today = 20799
+        day_hist = 20795
+        ms_noon = day_today * 86400000 + 43200000
+        ms_late = day_today * 86400000 + 86399000
+        ms_hist_late = day_hist * 86400000 + 84600000
+        turns = [
+            {"event_id": "t-noon", "session_id": "claude_code:s1", "agent_type": "claude_code",
+             "side": "user", "model": "m1", "runtime_version": "1.0", "node_id": "n1",
+             "turn_ms": ms_noon},
+            {"event_id": "t-late", "session_id": "claude_code:s1", "agent_type": "claude_code",
+             "side": "user", "model": "m1", "runtime_version": "1.0", "node_id": "n1",
+             "turn_ms": ms_late},
+            {"event_id": "t-hist", "session_id": "claude_code:s1", "agent_type": "claude_code",
+             "side": "user", "model": "m1", "runtime_version": "1.0", "node_id": "n1",
+             "turn_ms": ms_hist_late},
+        ]
+        matches = [
+            {"event_id": "t-noon", "signal": "user_frustration", "session_id": "claude_code:s1",
+             "agent_type": "claude_code", "model": "m1", "runtime_version": "1.0",
+             "node_id": "n1", "turn_ms": ms_noon},
+            {"event_id": "t-late", "signal": "user_frustration", "session_id": "claude_code:s1",
+             "agent_type": "claude_code", "model": "m1", "runtime_version": "1.0",
+             "node_id": "n1", "turn_ms": ms_late},
+            {"event_id": "t-hist", "signal": "user_frustration", "session_id": "claude_code:s1",
+             "agent_type": "claude_code", "model": "m1", "runtime_version": "1.0",
+             "node_id": "n1", "turn_ms": ms_hist_late},
+        ]
+        assert s.record_signal_turns(turns, matches) == 3
+
+        grouped = s.query_signal_grouped(since_ms=day_hist * 86400000)
+        turn_days = {r["day"]: r["n"] for r in grouped["turns"]}
+        match_days = {r["day"]: r["n"] for r in grouped["matches"]}
+        assert turn_days == {day_hist: 1, day_today: 2}
+        assert match_days == {day_hist: 1, day_today: 2}
+
+        rates = bs.shape_rates(
+            grouped["turns"],
+            grouped["matches"],
+            window_days=7,
+            now_ms=ms_late + 500,
+        )
+        fr = rates["signals"]["user_frustration"]
+        assert fr["eligible"] == 3
+        assert fr["count"] == 3
+        assert fr["per_day"][-1]["day"] == "2026-12-12"
+        assert fr["per_day"][-1]["eligible"] == 2
+        assert fr["per_day"][-1]["count"] == 2
+
+        shift_in = s.query_signal_shift_inputs(
+            now_ms=ms_late + 500, short_hours=24, history_days=28,
+        )
+        pair = next(
+            p for p in shift_in["pairs"]
+            if p["signal"] == "user_frustration" and p["agent_type"] == "claude_code"
+        )
+        assert pair["short"] == {"turns": 2, "matches": 2}
+        assert pair["history"] == [{"day": day_hist, "turns": 1, "matches": 1}]
+    finally:
+        try:
+            s.stop(flush=False)
+        except Exception:
+            pass
