@@ -78,6 +78,7 @@ import dataclasses
 import glob
 import json
 import logging
+import math
 import os
 import re
 from datetime import datetime, timezone
@@ -122,15 +123,15 @@ def _parse_ts(ts: Any) -> float:
     Returns 0.0 for anything unparseable so callers never crash on a bad
     or missing timestamp.
     """
-    if ts is None:
+    if ts is None or isinstance(ts, bool):
         return 0.0
     if isinstance(ts, (int, float)):
-        return float(ts)
+        return float(ts) if math.isfinite(ts) else 0.0
     try:
         s = str(ts).strip()
         if not s:
             return 0.0
-        if s.endswith("Z"):
+        if s.endswith(("Z", "z")):
             s = s[:-1] + "+00:00"
         # Pad/truncate fractional seconds to 6 digits for Python 3.9/3.10.
         s = _FRAC_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)
@@ -138,7 +139,7 @@ def _parse_ts(ts: Any) -> float:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, OverflowError, OSError):
         return 0.0
 
 
@@ -221,20 +222,19 @@ def _first_user_text(path: str) -> str:
 
 
 def _first_user_last_assistant(path: str) -> tuple[str, str]:
-    """(first user text, last assistant text) from a chat/agent JSONL —
-    the context a sub-agent was handed and what it answered. -> ('', '')."""
+    """Return (first user text, last visible assistant text) from a chat/agent JSONL.
+
+    Excludes reasoning parts flagged ``thought=true`` so internal thinking does
+    not leak as the sub-agent reply. Returns ('', '') when absent.
+    """
     prompt = reply = ""
     for obj in _iter_records(path):
         rtype = obj.get("type") or ""
         msg = obj.get("message") or {}
         if not isinstance(msg, dict):
             continue
-        parts = msg.get("parts") or []
-        text = ""
-        for part in parts if isinstance(parts, list) else []:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                if part["text"].strip():
-                    text = part["text"].strip()
+        visible, _ = _parts_text(msg.get("parts"))
+        text = visible.strip()
         if not text and isinstance(msg.get("content"), str):
             text = msg["content"].strip()
         if not text:
@@ -284,10 +284,9 @@ def _session_from_file(
             continue
 
         ts = _parse_ts(obj.get("timestamp"))
-        if ts:
-            if not first_ts:
-                first_ts = ts
-            last_ts = ts
+        if ts > 0.0:
+            first_ts = ts if not first_ts else min(first_ts, ts)
+            last_ts = max(last_ts, ts)
 
         if rtype in ("user", "assistant", "tool_result"):
             msg_count += 1
@@ -301,8 +300,8 @@ def _session_from_file(
 
         if rtype == "assistant":
             mdl = obj.get("model")
-            if isinstance(mdl, str) and mdl:
-                model = mdl  # last non-empty model wins
+            if isinstance(mdl, str) and mdl.strip():
+                model = mdl.strip()  # last non-empty model wins
             usage = obj.get("usageMetadata")
             if isinstance(usage, dict):
                 # usageMetadata is cumulative-per-call; sum across calls so the
@@ -322,6 +321,13 @@ def _session_from_file(
     if not first_ts and ended_at:
         first_ts = ended_at
 
+    cost_usd = (
+        derive_cost_usd(model, input_tokens, output_tokens, cache_read_tokens, 0)
+        if (model and (input_tokens or output_tokens or cache_read_tokens))
+        else None
+    )
+    cost_status = "derived" if cost_usd is not None else "tokens_only"
+
     return Session(
         agent=_AGENT,
         id=session_id,
@@ -339,13 +345,9 @@ def _session_from_file(
         reasoning_tokens=reasoning_tokens,
         # Cost in USD is not recorded on disk (the endpoint may be a free local
         # Ollama). Derive it from the token split + model (cache-aware); real
-        # 0.0 for local models, None only when model/tokens are absent.
-        cost_usd=(
-            derive_cost_usd(model, input_tokens, output_tokens, cache_read_tokens, 0)
-            if (model and (input_tokens or output_tokens or cache_read_tokens))
-            else None
-        ),
-        cost_status="derived" if (model and (input_tokens or output_tokens or cache_read_tokens)) else "tokens_only",
+        # 0.0 for local models, None only when model/tokens are absent or unpriced.
+        cost_usd=cost_usd,
+        cost_status=cost_status,
         # Base flag + the read-only settings.json summary (active provider,
         # enabled model set, telemetry target). settings_extra is {} when the
         # file is absent/garbled, so this is always safe.
@@ -373,12 +375,26 @@ def _cwd_kwargs(cwd: str) -> dict:
 
 
 def _int(v: Any) -> int:
-    """Best-effort int coercion; 0 for anything non-numeric."""
+    """Best-effort non-negative int coercion; 0 for non-numeric or non-finite."""
     if isinstance(v, bool):
         return 0
-    if isinstance(v, (int, float)):
-        return int(v)
+    if isinstance(v, int):
+        return v if v > 0 else 0
+    if isinstance(v, float):
+        return int(v) if math.isfinite(v) and v > 0 else 0
     return 0
+
+
+def _parse_limit(limit: Any, default: int) -> int:
+    """Coerce a caller-supplied limit into a non-negative int."""
+    if limit is None or isinstance(limit, bool):
+        return default
+    if isinstance(limit, float) and not math.isfinite(limit):
+        return default
+    try:
+        return max(0, int(limit))
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 # -- settings.json (active provider / enabled models / telemetry target) -----
@@ -446,30 +462,30 @@ def _settings_extra() -> dict[str, Any]:
     telemetry = settings.get("telemetry")
     if isinstance(telemetry, dict):
         target = telemetry.get("target")
-        if isinstance(target, str) and target:
-            extra["telemetryTarget"] = target
+        if isinstance(target, str) and target.strip():
+            extra["telemetryTarget"] = target.strip()
         if isinstance(telemetry.get("enabled"), bool):
             extra["telemetryEnabled"] = telemetry["enabled"]
         endpoint = telemetry.get("otlpEndpoint")
-        if isinstance(endpoint, str) and endpoint:
-            extra["telemetryOtlpEndpoint"] = endpoint
+        if isinstance(endpoint, str) and endpoint.strip():
+            extra["telemetryOtlpEndpoint"] = endpoint.strip()
 
     security = settings.get("security")
     if isinstance(security, dict):
         auth = security.get("auth")
         if isinstance(auth, dict):
             selected = auth.get("selectedType")
-            if isinstance(selected, str) and selected:
-                extra["activeAuthType"] = selected
+            if isinstance(selected, str) and selected.strip():
+                extra["activeAuthType"] = selected.strip()
 
     providers = settings.get("modelProviders")
     if isinstance(providers, dict):
         openai = providers.get("openai")
         if isinstance(openai, list):
             ids = [
-                m.get("id")
+                m["id"].strip()
                 for m in openai
-                if isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("id")
+                if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()
             ]
             if ids:
                 extra["enabledModels"] = ids
@@ -485,7 +501,7 @@ def _settings_mcp_servers() -> list[dict[str, Any]]:
     servers = _read_settings().get("mcpServers")
     if not isinstance(servers, dict):
         return []
-    return [{"name": str(k)} for k in servers if isinstance(k, str) and k.strip()]
+    return [{"name": k.strip()} for k in servers if isinstance(k, str) and k.strip()]
 
 
 def _context_from_file(path: str, session_id: str) -> Event | None:
@@ -520,8 +536,8 @@ def _context_from_file(path: str, session_id: str) -> Event | None:
                     decisions.add(ui["decision"])
                 continue
             ts = _parse_ts(obj.get("timestamp"))
-            if ts and not first_ts:
-                first_ts = ts
+            if ts > 0.0:
+                first_ts = ts if not first_ts else min(first_ts, ts)
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
             parts = msg.get("parts")
             if rtype == "user" and not prompt:
@@ -530,8 +546,8 @@ def _context_from_file(path: str, session_id: str) -> Event | None:
                     prompt = visible
             if rtype == "assistant":
                 mdl = obj.get("model")
-                if isinstance(mdl, str) and mdl:
-                    model = mdl
+                if isinstance(mdl, str) and mdl.strip():
+                    model = mdl.strip()
             if isinstance(parts, list):
                 for pt in parts:
                     fc = pt.get("functionCall") if isinstance(pt, dict) else None
@@ -698,7 +714,7 @@ def _replay_stream(
         if ts and ts > float(state.get("last_ts") or 0.0):
             state["last_ts"] = ts
         seq += 1
-        uuid = str(obj.get("uuid") or "") or f"rec{seq}"
+        uuid = str(obj.get("uuid") or "").strip() or f"rec{seq}"
         if first:
             first = False
             if permission is not None:
@@ -719,7 +735,7 @@ def _replay_stream(
                 continue
             decision = ui.get("decision")
             mapped = _DECISION_MAP.get(str(decision or "").strip().lower())
-            fname = str(ui.get("function_name") or "")
+            fname = str(ui.get("function_name") or "").strip()
             gates = pending_calls.get(fname)
             if not mapped or not gates:
                 continue
@@ -738,7 +754,8 @@ def _replay_stream(
 
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
         parts = msg.get("parts")
-        model = obj.get("model") if isinstance(obj.get("model"), str) else ""
+        raw_model = obj.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) else ""
 
         if rtype == "tool_result":
             if not isinstance(parts, list):
@@ -756,11 +773,12 @@ def _replay_stream(
                     content = json.dumps(resp, default=str)
                 else:
                     content = ""
-                rid = str(fr.get("id") or "") or f"{uuid}:{idx}"
+                fr_id = str(fr.get("id") or "").strip()
+                rid = fr_id or f"{uuid}:{idx}"
                 yield mk(
                     "tool.result", f"{prefix}:result:{rid}", ts,
-                    {"tool": fr.get("name") or "",
-                     "call_id": str(fr.get("id") or ""),
+                    {"tool": str(fr.get("name") or "").strip(),
+                     "call_id": fr_id,
                      "output": _cap_text(content),
                      "status": result.get("status") or ""},
                 )
@@ -792,8 +810,13 @@ def _replay_stream(
             fc = p.get("functionCall") if isinstance(p, dict) else None
             if not isinstance(fc, dict):
                 continue
-            name = str(fc.get("name") or "unknown")
-            call_id = str(fc.get("id") or "")
+            raw_name = fc.get("name")
+            name = (
+                raw_name.strip()
+                if isinstance(raw_name, str) and raw_name.strip()
+                else "unknown"
+            )
+            call_id = str(fc.get("id") or "").strip()
             call_span = f"{prefix}:call:{call_id or f'{uuid}:{idx}'}"
             pending_calls.setdefault(name, []).append(call_span)
             yield mk("tool.call", call_span, ts,
@@ -1023,6 +1046,10 @@ class QwenCodeAdapter(AgentAdapter):
 
     def list_sessions(self, limit: int = 100) -> list[Session]:
         """Return recent sessions, newest first. Never raises on a bad file."""
+        cap = _parse_limit(limit, 100)
+        if cap <= 0:
+            return []
+
         files = self._session_files()
         if not files:
             return []
@@ -1031,7 +1058,7 @@ class QwenCodeAdapter(AgentAdapter):
         # active-provider / telemetry-target summary onto every session.
         settings_extra = _settings_extra()
 
-        sessions: list[Session] = []
+        items: list[tuple[Session, str]] = []
         for path in files:
             session_id = os.path.basename(path)[:-6]  # strip ".jsonl"
             try:
@@ -1041,21 +1068,24 @@ class QwenCodeAdapter(AgentAdapter):
                 logger.warning("QwenCodeAdapter: skipping bad session %s: %s", path, exc)
                 continue
             if sess is not None:
-                sessions.append(sess)
+                items.append((sess, path))
 
         # Sort by logical activity time, newest first. We sort on the parsed
         # timestamp (last record / mtime fallback), NOT raw file mtime, so the
         # ordering is deterministic across a git checkout or file copy in CI.
-        sessions.sort(key=lambda s: s.ended_at or s.started_at or 0.0, reverse=True)
-        parents = sessions[:limit]
+        items.sort(
+            key=lambda item: item[0].ended_at or item[0].started_at or 0.0,
+            reverse=True,
+        )
+        parent_items = items[:cap]
+        parents = [sess for sess, _ in parent_items]
         # Sub-agent fan-out rides after the parent slice so a fanned-out
-        # session can't starve others out of the limit budget.
+        # session can't starve others out of the limit budget. Reuse the
+        # already-discovered chat path instead of re-globbing per parent.
         children: list[Session] = []
-        for sess in parents:
-            path = self._find_session_path(sess.id)
-            if path:
-                children.extend(self._list_subagent_sessions(
-                    path, sess.id, settings_extra))
+        for sess, path in parent_items:
+            children.extend(self._list_subagent_sessions(
+                path, sess.id, settings_extra))
         return parents + children
 
     def list_events(self, session_id: str, limit: int = 500) -> list[Event]:
@@ -1066,6 +1096,10 @@ class QwenCodeAdapter(AgentAdapter):
         ``message`` event for visible text, a ``tool_call`` event per
         functionCall, and a ``tool_result`` event for a tool-result record.
         """
+        cap = _parse_limit(limit, 500)
+        if cap <= 0:
+            return []
+
         path = self._find_session_path(session_id)
         if not path:
             return []
@@ -1073,18 +1107,19 @@ class QwenCodeAdapter(AgentAdapter):
         events: list[Event] = []
         seq = 0
         for obj in _iter_records(path):
-            if len(events) >= limit:
+            if len(events) >= cap:
                 break
             rtype = obj.get("type") or ""
             if rtype == "system":
-                # attribution_snapshot / ui_telemetry — not conversation.
+                # attribution_snapshot / ui_telemetry are not conversation.
                 continue
 
             ts = _parse_ts(obj.get("timestamp"))
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
             role = _norm_role(rtype, msg)
             parts = msg.get("parts")
-            model = obj.get("model") if isinstance(obj.get("model"), str) else ""
+            raw_model = obj.get("model")
+            model = raw_model.strip() if isinstance(raw_model, str) else ""
 
             if rtype == "tool_result":
                 # parts hold one or more functionResponse objects.
@@ -1092,7 +1127,7 @@ class QwenCodeAdapter(AgentAdapter):
                     for p in parts:
                         if not isinstance(p, dict):
                             continue
-                        if len(events) >= limit:
+                        if len(events) >= cap:
                             break
                         fr = p.get("functionResponse")
                         if not isinstance(fr, dict):
@@ -1101,9 +1136,9 @@ class QwenCodeAdapter(AgentAdapter):
                         content = ""
                         if isinstance(resp, dict):
                             out = resp.get("output")
-                            content = out if isinstance(out, str) else json.dumps(resp)
+                            content = out if isinstance(out, str) else json.dumps(resp, default=str)
                         elif resp is not None:
-                            content = json.dumps(resp)
+                            content = json.dumps(resp, default=str)
                         seq += 1
                         events.append(Event(
                             agent=_AGENT,
@@ -1113,15 +1148,15 @@ class QwenCodeAdapter(AgentAdapter):
                             ts=ts,
                             role="tool",
                             content=content,
-                            tool_name=fr.get("name") or "",
-                            extra={"toolCallId": fr.get("id") or ""},
+                            tool_name=str(fr.get("name") or "").strip(),
+                            extra={"toolCallId": str(fr.get("id") or "").strip()},
                         ))
                 continue
 
             # user / assistant records: split parts into thinking, text, calls.
             visible, reasoning = _parts_text(parts)
 
-            if reasoning:
+            if reasoning and len(events) < cap:
                 seq += 1
                 events.append(Event(
                     agent=_AGENT,
@@ -1135,7 +1170,7 @@ class QwenCodeAdapter(AgentAdapter):
                     extra={"model": model} if model else {},
                 ))
 
-            if visible:
+            if visible and len(events) < cap:
                 seq += 1
                 events.append(Event(
                     agent=_AGENT,
@@ -1154,12 +1189,17 @@ class QwenCodeAdapter(AgentAdapter):
                 for p in parts:
                     if not isinstance(p, dict):
                         continue
-                    if len(events) >= limit:
+                    if len(events) >= cap:
                         break
                     fc = p.get("functionCall")
                     if not isinstance(fc, dict):
                         continue
-                    name = fc.get("name") or "unknown"
+                    raw_name = fc.get("name")
+                    name = (
+                        raw_name.strip()
+                        if isinstance(raw_name, str) and raw_name.strip()
+                        else "unknown"
+                    )
                     seq += 1
                     events.append(Event(
                         agent=_AGENT,
@@ -1170,7 +1210,7 @@ class QwenCodeAdapter(AgentAdapter):
                         role=role or "assistant",
                         tool_name=name,
                         tool_calls=[{
-                            "id": fc.get("id") or "",
+                            "id": str(fc.get("id") or "").strip(),
                             "name": name,
                             "arguments": fc.get("args"),
                         }],
@@ -1206,13 +1246,12 @@ class QwenCodeAdapter(AgentAdapter):
         different sessions never collide in the store. Never raises; an
         unknown session yields nothing.
         """
+        budget = _parse_limit(limit, 5000)
+        if budget <= 0:
+            return
         path = self._find_session_path(session_id)
         if not path:
             return
-        try:
-            budget = max(0, int(limit))
-        except (TypeError, ValueError):
-            budget = 5000
         prefix = f"{_AGENT}:{session_id}"
         subagents: dict[str, tuple[str, str, dict[str, Any]]] = {}
         if "::" in session_id:
@@ -1257,7 +1296,7 @@ class QwenCodeAdapter(AgentAdapter):
             if meta.get("parentAgentId"):
                 continue
             stem = name[:-6]
-            key = str(meta.get("toolUseId") or "") or f"file:{stem}"
+            key = str(meta.get("toolUseId") or "").strip() or f"file:{stem}"
             out[key] = (stem, child_path, meta)
         return out
 
@@ -1267,20 +1306,36 @@ class QwenCodeAdapter(AgentAdapter):
         The same session id is the file basename, so a bounded glob across
         the one-level project dirs finds it without walking ``$HOME``.
         """
-        if not session_id:
+        if not isinstance(session_id, str) or not session_id:
             return None
         # Namespaced sub-agent id "<parent>::agent-<id>": resolve into the
         # parent's subagents dir.
         if "::" in session_id:
             parent_id, _, stem = session_id.partition("::")
+            if (
+                not stem
+                or "/" in stem
+                or "\\" in stem
+                or (os.sep and os.sep in stem)
+                or stem in (".", "..")
+                or os.path.basename(stem) != stem
+            ):
+                return None
             parent_path = self._find_session_path(parent_id)
-            if not parent_path or not stem or "/" in stem:
+            if not parent_path:
                 return None
             sub_dir = self._subagents_dir_for(parent_path, parent_id)
             if not sub_dir:
                 return None
             candidate = os.path.join(sub_dir, f"{stem}.jsonl")
             return candidate if os.path.isfile(candidate) else None
+        if (
+            "/" in session_id
+            or "\\" in session_id
+            or (os.sep and os.sep in session_id)
+            or session_id in (".", "..")
+        ):
+            return None
         for path in self._session_files():
             if os.path.basename(path)[:-6] == session_id:
                 return path
