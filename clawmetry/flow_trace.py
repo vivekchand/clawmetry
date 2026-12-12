@@ -13,40 +13,55 @@ Pure functions; routes/bench.py owns store access.
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from clawmetry.quality_signals import normalize_events
 
 _MAX_HOPS = 200
 _LIVE_WINDOW_SECS = 300
+_FRAC_RE = re.compile(r"\.(\d+)")
 
 
 def _num(v: Any, default: float = 0.0) -> float:
+    if v is None or isinstance(v, bool):
+        return default
     try:
         f = float(v)
     except (TypeError, ValueError):
         return default
-    return default if f != f else f
+    return f if math.isfinite(f) else default
 
 
 def _epoch_of(v: Any) -> float | None:
-    if v is None:
+    if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         f = float(v)
+        if not math.isfinite(f):
+            return None
         return f / 1000.0 if f > 1e11 else f
+    s = str(v).strip()
+    if not s:
+        return None
     try:
-        from datetime import datetime, timezone
-        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        iso = _FRAC_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], iso, count=1)
+        dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
     except Exception:
         try:
-            return float(v)
+            f = float(s)
         except (TypeError, ValueError):
             return None
+        if not math.isfinite(f):
+            return None
+        return f / 1000.0 if f > 1e11 else f
 
 
 def _decode_sub_row(row: dict) -> dict[str, Any]:
@@ -69,8 +84,8 @@ def _decode_sub_row(row: dict) -> dict[str, Any]:
         "label": data.get("label") or data.get("displayName") or row.get("task") or "",
         "status": row.get("status") or "",
         "model": data.get("model") or "",
-        "cost_usd": round(_num(row.get("cost_usd")), 4),
-        "tokens": int(_num(row.get("token_count"))),
+        "cost_usd": round(max(0.0, _num(row.get("cost_usd"))), 4),
+        "tokens": int(max(0.0, _num(row.get("token_count")))),
         "spawned_at": row.get("spawned_at"),
         "ended_at": row.get("ended_at"),
     }
@@ -108,8 +123,8 @@ def build_flow_trace(
         ev = norm_list[0]
         receipt = {"i": idx, "ts": raw.get("ts"), "event_type": raw.get("event_type")}
         model = str(raw.get("model") or "").strip()
-        cost = _num(raw.get("cost_usd"))
-        tokens = int(_num(raw.get("token_count")))
+        cost = max(0.0, _num(raw.get("cost_usd")))
+        tokens = int(max(0.0, _num(raw.get("token_count"))))
 
         if ev.kind == "message" and ev.role == "user" and first_user_ts is None:
             first_user_ts = ev.ts
@@ -154,7 +169,7 @@ def build_flow_trace(
         "id": "session", "type": "session", "state": "observed",
         "runtime": runtime,
         "title": session_row.get("title") or "",
-        "turns": int(_num(session_row.get("message_count"))),
+        "turns": int(max(0.0, _num(session_row.get("message_count")))),
     })
     for m in models.values():
         m["cost_usd"] = round(m["cost_usd"], 4)
@@ -187,7 +202,7 @@ def build_flow_trace(
         unobserved.append({"type": "model", "state": "supported_none_seen"})
     if not tools:
         unobserved.append({"type": "tool", "state": "supported_none_seen"})
-    if not subs:
+    if not spawned:
         unobserved.append({"type": "subagent", "state": "supported_none_seen"})
     if not deferred:
         unobserved.append({"type": "deferred", "state": "supported_none_seen"})

@@ -404,3 +404,172 @@ class TestHeadToHeadBases:
         sides = {s["runtime"]: s for m in out["matchups"] for s in m["sides"]}
         assert sides["claude_code"]["rough_rate"] == 0.5
         assert sides["codex"]["rough_rate"] == 0.0
+
+
+class TestBenchEdgeCaseRegressions:
+    def test_custom_min_sessions_is_reflected_in_stamp_reason(self):
+        bench = build_bench({"codex": _cohort(15, 0)}, min_sessions=20)
+        scope = bench["byRuntime"]["codex"]
+        assert scope["stamp"] == STAMP_COASTING
+        assert scope["dollars_per_done"]["value"] is None
+        assert "only 15 measurable runs; needs 20 to price a job" == scope["stamp_reason"]
+
+    def test_non_numeric_bool_context_score_and_whitespace_outcome_guards(self):
+        for bad_score in ("bad", float("nan"), float("inf"), True, False):
+            scope = build_runtime_scope(
+                [_session(True, outcome="   ", tokens=True)],
+                runtime="codex",
+                eff_scope={"score": bad_score, "insufficient_data": False},
+            )
+            assert scope["marks"]["context"]["verdict"] == "unseen"
+            assert scope["marks"]["context"]["state"] == "supported_none_seen"
+            assert scope["spend_usd"] == 0.0
+
+        blank_outcomes = [_session(1.0, outcome="   ") for _ in range(15)]
+        bench = build_bench({"codex": blank_outcomes})
+        assert bench["byRuntime"]["codex"]["dollars_per_done"]["basis"] == "outcomes_unavailable"
+
+    def test_context_curves_handles_mixed_timestamps_unhashable_overflow_and_max_sessions(self):
+        econ = {
+            "utilization": [
+                {"session_id": "a", "ts": "2026-09-01T10:00:00Z", "pct": 30},
+                {"session_id": "a", "ts": None, "pct": 10},
+                {"session_id": "b", "ts": 1700000000, "pct": 40},
+                {"session_id": "b", "ts": "2026-09-01T09:00:00z", "pct": 80},
+            ],
+            "compactions": [
+                {"session_id": "", "ts": 1, "trigger": "proactive"},
+                {"session_id": "a", "ts": "2026-09-01T10:05:00Z", "trigger": "proactive", "reclaimed": 100},
+                {"session_id": "a", "ts": "2026-09-01T09:05:00Z", "trigger": "auto", "reclaimed": 50},
+            ],
+            "overflow_sessions": [{"bad": "dict"}, "b"],
+        }
+        out = build_context_curves(econ, max_sessions=6)
+        assert out["session_count"] == 2
+        by_sid = {c["session_id"]: c for c in out["curves"]}
+        assert by_sid["b"]["overflowed"] is True
+        assert [c["trigger"] for c in by_sid["a"]["compactions"]] == ["auto", "proactive"]
+
+        assert build_context_curves(econ, max_sessions=0)["curves"] == []
+        assert build_context_curves(econ, max_sessions=-1)["curves"] == []
+
+    def test_headtohead_normalizes_windows_cwd_and_avoids_false_cross_workspace_dedup(self):
+        from clawmetry.harness_bench import build_headtohead
+
+        def _ws(rt, cwd, i):
+            row = _session(1.0, session_id="%s:w%d" % (rt, i))
+            row["cwd"] = cwd
+            return row
+
+        grouped = {
+            "claude_code": (
+                [_ws("claude_code", r"C:\Users\dev\app\\", i) for i in range(5)]
+                + [{
+                    "session_id": "claude_code:chat%d" % i,
+                    "cost_usd": 1.0,
+                    "total_tokens": 1000,
+                    "outcome": "success",
+                    "metadata": {"channel": "telegram", "quality": {"measurable": True, "verdicts": []}},
+                } for i in range(5)]
+            ),
+            "codex": [_ws("codex", r" C:\Users\dev\app ", i) for i in range(5)],
+            "openclaw": (
+                [_ws("openclaw", "/repos/other-app/", i) for i in range(5)]
+                + [{
+                    "session_id": "openclaw:chat%d" % i,
+                    "cost_usd": 2.0,
+                    "total_tokens": 1000,
+                    "outcome": "success",
+                    "metadata": {"channel": "telegram", "quality": {"measurable": True, "verdicts": []}},
+                } for i in range(5)]
+            ),
+            "goose": [_ws("goose", "/repos/other-app", i) for i in range(5)],
+        }
+        out = build_headtohead(grouped, max_profiles=10)
+        ws = {m["workspace"]: {s["runtime"] for s in m["sides"]}
+              for m in out["matchups"] if m["basis"] == "workspace"}
+        assert ws["app"] == {"claude_code", "codex"}
+        assert ws["other-app"] == {"openclaw", "goose"}
+
+        # claude_code vs openclaw never appeared together in any workspace matchup,
+        # so their chat_automation workload-profile matchup must not be suppressed.
+        chat = [m for m in out["matchups"]
+                if m["basis"] == "workload_profile" and m["profile"] == "chat_automation"]
+        assert len(chat) == 1
+        assert {s["runtime"] for s in chat[0]["sides"]} == {"claude_code", "openclaw"}
+
+        assert build_headtohead(grouped, max_profiles=0)["matchups"] == []
+        assert build_headtohead(grouped, max_profiles=-1)["matchups"] == []
+
+    def test_flow_trace_guards_infinite_numbers_string_ms_epochs_and_deferred_only_unobserved(self):
+        from clawmetry.flow_trace import _epoch_of
+
+        assert _epoch_of(True) is None
+        assert _epoch_of(float("nan")) is None
+        assert _epoch_of(float("inf")) is None
+        assert _epoch_of("1700000000000") == 1700000000.0
+        assert _epoch_of("2026-09-01T10:00:00.5z") is not None
+
+        events = [
+            {
+                "session_id": "openclaw:inf",
+                "event_type": "model.completed",
+                "ts": "1700000000000",
+                "model": "claude-opus-4-5",
+                "cost_usd": float("inf"),
+                "token_count": float("inf"),
+                "data": {},
+            },
+            {
+                "session_id": "openclaw:inf",
+                "event_type": "model.completed",
+                "ts": 1700000010,
+                "model": "claude-opus-4-5",
+                "cost_usd": -5.0,
+                "token_count": -100,
+                "data": {},
+            },
+        ]
+        subs = [{
+            "subagent_id": "cron-1",
+            "status": "completed",
+            "cost_usd": float("inf"),
+            "token_count": float("inf"),
+            "data": {"kind": "cron", "label": "nightly"},
+        }]
+        trace = build_flow_trace(
+            {"session_id": "openclaw:inf", "last_active_at": "1700000000000", "message_count": float("inf")},
+            events,
+            subs,
+            runtime="openclaw",
+            now=1700001000.0,
+        )
+        assert trace["live"] is False
+        model_station = next(s for s in trace["stations"] if s["type"] == "model")
+        assert model_station["cost_usd"] == 0.0
+        assert model_station["tokens"] == 0
+        assert any(s["type"] == "deferred" for s in trace["stations"])
+        assert not any(s["type"] == "subagent" for s in trace["stations"])
+        assert any(u["type"] == "subagent" for u in trace["unobserved"])
+
+    def test_workload_profiles_handles_windows_paths_garbage_rows_and_nonfinite_spend(self):
+        assert classify_session({"cwd": r"C:\Users\dev\projects\myapp", "metadata": {}}) == "coding"
+        assert classify_session({"cwd": r"C:\Users\dev\Desktop\\", "metadata": {}}) == "general"
+        assert classify_session({"total_tokens": float("inf"), "metadata": {}}) == "general"
+
+        spend = profile_spend({
+            "openclaw": [
+                None,
+                42,
+                _session(float("inf"), session_id="openclaw:inf"),
+                _session(True, session_id="openclaw:bool"),
+                _session(2.5, session_id="openclaw:ok"),
+            ],
+        })
+        assert spend["total_spend_usd"] == 2.5
+        assert len(spend["profiles"]) == 1
+        assert spend["profiles"][0]["spend_share"] == 1.0
+
+        cards = build_recommendations(spend, {}, [None, {"harness": ""}, {"harness": "codex", "benchmark": "b"}])
+        assert len(cards) == 1
+        assert [c["runtime"] for c in cards[0]["candidates"]] == ["openclaw", "codex"]
