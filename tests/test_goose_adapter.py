@@ -307,9 +307,14 @@ def test_read_only_does_not_modify_db(db_path):
     assert before.st_mtime == after.st_mtime
 
 
-def test_open_ro_supports_uri_special_chars_in_db_path(tmp_path):
+@pytest.mark.parametrize(
+    "directory_name",
+    # Windows permits # and %, but reserves ? in filesystem names.
+    ["dir#1%20"] + (["dir#1?v=2%20"] if os.name != "nt" else []),
+)
+def test_open_ro_supports_uri_special_chars_in_db_path(tmp_path, directory_name):
     gen = _load_generator()
-    db = gen.make_fixture(str(tmp_path / "dir#1?v=2%20" / "sessions.db"))
+    db = gen.make_fixture(str(tmp_path / directory_name / "sessions.db"))
     adapter = GooseAdapter(db_path=db)
     assert adapter.detect().detected is True
     assert len(adapter.list_sessions()) == 4
