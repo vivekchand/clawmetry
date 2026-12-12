@@ -24,6 +24,7 @@ whether Ollama is installed). The hosted interceptor adds hardware from
 
 from __future__ import annotations
 
+from collections.abc import Mapping as _MappingABC
 from typing import Any, Dict, Optional
 
 # How the hosted panel names the computer the figures came from. "this
@@ -42,7 +43,7 @@ def build_slice(store: Any, runtime: Optional[str] = None) -> Dict[str, Any]:
     from clawmetry import cost_optimizer_advice as _adv
     from clawmetry import provenance as _prov
 
-    rt = (runtime or "").strip().lower()
+    rt = runtime.strip().lower() if isinstance(runtime, str) else ""
     if rt == "all":
         rt = ""
     base: Dict[str, Any] = {"scope": _adv.scope_label(rt, HOSTED_WHERE),
@@ -70,7 +71,7 @@ def build_slice(store: Any, runtime: Optional[str] = None) -> Dict[str, Any]:
         })
         return _prov.stamp(payload, _adv.cost_provenance("error", where=HOSTED_WHERE))
 
-    if ls_slice is None:
+    if not isinstance(ls_slice, _MappingABC):
         source = "runtime_empty" if rt else "store_empty"
         rows, today, projected, ops = [], None, None, []
     else:

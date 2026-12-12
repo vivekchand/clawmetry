@@ -31,6 +31,8 @@ without a store, a daemon or a dashboard.
 
 from __future__ import annotations
 
+from collections.abc import Mapping as _MappingABC
+import math
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
@@ -101,11 +103,34 @@ def provider_route(model: Any) -> str:
 # ── Observed usage ──────────────────────────────────────────────────────────
 
 def _num(v: Any) -> Optional[float]:
+    if v is None or isinstance(v, bool):
+        return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return f if f == f else None  # NaN is not a number a reader can use
+    return f if math.isfinite(f) else None
+
+
+def _pos_num(v: Any) -> Optional[float]:
+    f = _num(v)
+    return f if (f is not None and f > 0) else None
+
+
+def _nonneg_int(v: Any) -> int:
+    f = _num(v)
+    if f is None or f <= 0:
+        return 0
+    return int(f)
+
+
+def _iter_mappings(items: Any) -> Iterable[Mapping[str, Any]]:
+    if not items or isinstance(items, (str, bytes, _MappingABC)):
+        return ()
+    try:
+        return [item for item in items if isinstance(item, _MappingABC)]
+    except TypeError:
+        return ()
 
 
 def observed_usage(rows: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -118,20 +143,30 @@ def observed_usage(rows: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     the daily rollup applies in SQL).
     """
     seen: Dict[tuple, Dict[str, Any]] = {}
-    for r in rows or ():
-        if not isinstance(r, Mapping):
-            continue
+    for r in _iter_mappings(rows):
         model = str(r.get("model") or "").strip()
         if not model or model.lower() == "unknown":
             continue
-        cost = _num(r.get("cost_usd", r.get("cost")))
-        tokens = _num(r.get("token_count", r.get("tokens")))
-        if not (cost and cost > 0) and not (tokens and tokens > 0):
+        cost = _pos_num(r.get("cost_usd"))
+        if cost is None:
+            cost = _pos_num(r.get("cost"))
+        tokens = _pos_num(r.get("token_count"))
+        if tokens is None:
+            tokens = _pos_num(r.get("tokens"))
+        if cost is None and tokens is None:
             continue
-        key = (r.get("session_id"), str(r.get("ts") or "")[:19], model)
+        sid = r.get("session_id")
+        sid_key = None if sid is None else str(sid)
+        ts_key = str(r.get("ts") or "").strip()[:19]
+        key = (sid_key, ts_key, model)
         prev = seen.get(key)
-        if prev is None or (cost or 0) > (prev["cost"] or 0):
+        if prev is None:
             seen[key] = {"model": model, "cost": cost, "tokens": tokens}
+        else:
+            if cost is not None and (prev["cost"] is None or cost > prev["cost"]):
+                prev["cost"] = cost
+            if tokens is not None and (prev["tokens"] is None or tokens > prev["tokens"]):
+                prev["tokens"] = tokens
     by_model: Dict[str, Dict[str, Any]] = {}
     for turn in seen.values():
         agg = by_model.setdefault(turn["model"], {
@@ -146,7 +181,7 @@ def observed_usage(rows: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         if turn["cost"] is not None and turn["cost"] > 0:
             agg["costUsd"] += turn["cost"]
             agg["costKnownEvents"] += 1
-        if turn["tokens"]:
+        if turn["tokens"] is not None and turn["tokens"] > 0:
             agg["tokens"] += int(turn["tokens"])
     out = []
     for agg in by_model.values():
@@ -166,9 +201,12 @@ def local_advice(usage: List[Mapping[str, Any]]) -> Dict[str, Any]:
     a laptop is not a like-for-like option, and a guess is not an observation.
     """
     events_by_route: Dict[str, int] = {}
-    for u in usage or ():
-        route = u.get("route") or UNRECOGNISED
-        events_by_route[route] = events_by_route.get(route, 0) + int(u.get("events") or 0)
+    for u in _iter_mappings(usage):
+        ev_count = _nonneg_int(u.get("events"))
+        if ev_count <= 0:
+            continue
+        route = str(u.get("route") or "").strip().lower() or UNRECOGNISED
+        events_by_route[route] = events_by_route.get(route, 0) + ev_count
     routes = [
         {"route": r, "label": ROUTE_LABEL.get(r, ROUTE_LABEL[UNRECOGNISED]), "events": n}
         for r, n in sorted(events_by_route.items(), key=lambda kv: -kv[1])
@@ -219,11 +257,15 @@ MAX_EXPERIMENTS = 3
 def experiments(usage: List[Mapping[str, Any]], window: str) -> List[Dict[str, Any]]:
     """Trials worth running, each citing the usage it rests on. No savings figure."""
     out: List[Dict[str, Any]] = []
-    for u in usage or ():
+    for u in _iter_mappings(usage):
         if len(out) >= MAX_EXPERIMENTS:
             break
-        route = u.get("route") or UNRECOGNISED
-        if route == LOCAL or int(u.get("events") or 0) < MIN_EVENTS_FOR_EXPERIMENT:
+        model = str(u.get("model") or "").strip()
+        if not model:
+            continue
+        route = str(u.get("route") or "").strip().lower() or UNRECOGNISED
+        ev_count = _nonneg_int(u.get("events"))
+        if route == LOCAL or ev_count < MIN_EVENTS_FOR_EXPERIMENT:
             continue
         label = ROUTE_LABEL.get(route, ROUTE_LABEL[UNRECOGNISED])
         where = (
@@ -232,13 +274,13 @@ def experiments(usage: List[Mapping[str, Any]], window: str) -> List[Dict[str, A
             else "a cheaper model your deployment already supports"
         )
         out.append({
-            "task": "%s via %s" % (u.get("model"), label),
-            "model": u.get("model"),
+            "task": "%s via %s" % (model, label),
+            "model": model,
             "route": route,
             "routeLabel": label,
             "evidence": {
-                "events": int(u.get("events") or 0),
-                "costUsd": u.get("costUsd"),
+                "events": ev_count,
+                "costUsd": _num(u.get("costUsd")),
                 "window": window,
             },
             "experiment": (
@@ -338,16 +380,17 @@ def scope_label(runtime: Optional[str], where: str) -> str:
     A runtime-scoped view must say so: "all runtimes" above a Codex-only
     dashboard is what made Claude Code spend look like Codex's.
     """
-    rt = (runtime or "").strip().lower()
+    rt = runtime.strip().lower() if isinstance(runtime, str) else ""
+    where_s = str(where or "").strip() or "this computer"
     if not rt or rt == "all":
-        return "all runtimes on " + where
+        return "all runtimes on " + where_s
     try:
         from clawmetry.behaviour_signals import runtime_label
 
         name = runtime_label(rt)
     except Exception:
         name = rt
-    return "%s only, on %s" % (name, where)
+    return "%s only, on %s" % (name, where_s)
 
 
 def advice_fields(usage_rows: Iterable[Mapping[str, Any]], window: str) -> Dict[str, Any]:
@@ -363,9 +406,28 @@ def advice_fields(usage_rows: Iterable[Mapping[str, Any]], window: str) -> Dict[
     }
 
 
+def _recorded_tokens(val: Any) -> Any:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return val if (math.isfinite(val) and val > 0) else None
+    if isinstance(val, str):
+        text = val.strip()
+        if not text or text.lower() == "unknown":
+            return None
+        try:
+            num = float(text.replace(",", ""))
+        except ValueError:
+            return text
+        if not math.isfinite(num) or num <= 0:
+            return None
+        return text
+    return None
+
+
 def tokens_recorded_or_none(ops: Any) -> List[Dict[str, Any]]:
     """A token count nobody recorded is ``None`` ("not recorded"), not "unknown tokens"."""
     return [
-        dict(op, tokens=(None if op.get("tokens") in (None, "", "0", "unknown") else op.get("tokens")))
-        for op in (ops or []) if isinstance(op, Mapping)
+        dict(op, tokens=_recorded_tokens(op.get("tokens")))
+        for op in _iter_mappings(ops)
     ]
