@@ -22,8 +22,13 @@ tests can drive it with fixture rows; routes/bench.py owns all store access.
 
 from __future__ import annotations
 
+import math
 import random
+import re
+from datetime import datetime, timezone
 from typing import Any
+
+_FRAC_RE = re.compile(r"\.(\d+)")
 
 # Minimum measurable sessions before a $/done figure is printed. Matches the
 # quality-thresholds calibration floor so "enough data to judge" means the
@@ -57,14 +62,55 @@ MARK_UNSEEN = "unseen"
 DIMENSIONS = ("context", "model_use", "subagents", "delegation", "completion")
 
 
-def _num(v: Any, default: float = 0.0) -> float:
+def _finite_num(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
     try:
         f = float(v)
     except (TypeError, ValueError):
-        return default
-    if f != f or f in (float("inf"), float("-inf")):
-        return default
-    return f
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _num(v: Any, default: float = 0.0) -> float:
+    f = _finite_num(v)
+    return default if f is None else f
+
+
+def _parse_cap(value: Any, default: int, minimum: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return max(minimum, default)
+    if isinstance(value, float) and not math.isfinite(value):
+        return max(minimum, default)
+    try:
+        return max(minimum, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return max(minimum, default)
+
+
+def _ts_epoch(v: Any) -> float:
+    if v is None or isinstance(v, bool):
+        return 0.0
+    if isinstance(v, (int, float)):
+        f = float(v)
+        if not math.isfinite(f):
+            return 0.0
+        return f / 1000.0 if f > 1e11 else f
+    s = str(v).strip()
+    if not s:
+        return 0.0
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        iso = _FRAC_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], iso, count=1)
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (ValueError, OverflowError, OSError):
+        f = _finite_num(s)
+        if f is None:
+            return 0.0
+        return f / 1000.0 if f > 1e11 else f
 
 
 def _session_features(row: dict) -> dict[str, Any]:
@@ -85,7 +131,7 @@ def _session_features(row: dict) -> dict[str, Any]:
         rough = any(
             isinstance(v, dict) and v.get("severity") == "rough" for v in verdicts
         )
-    outcome = row.get("outcome") or ""
+    outcome = str(row.get("outcome") or "").strip()
     return {
         "session_id": row.get("session_id") or "",
         "cost_usd": max(0.0, _num(row.get("cost_usd"))),
@@ -152,10 +198,10 @@ def _context_mark(eff_scope: dict | None) -> dict[str, Any]:
     if not isinstance(eff_scope, dict) or eff_scope.get("insufficient_data"):
         return _mark(MARK_UNSEEN, STATE_NONE_SEEN, "efficiency_rollup",
                      "not enough model calls recorded to judge context use")
-    score = eff_scope.get("score")
+    score = _finite_num(eff_scope.get("score"))
     if score is None:
         return _mark(MARK_UNSEEN, STATE_NONE_SEEN, "efficiency_rollup")
-    return _mark(MARK_STRONG if _num(score) >= 70 else MARK_WEAK,
+    return _mark(MARK_STRONG if score >= 70 else MARK_WEAK,
                  STATE_OBSERVED, "efficiency_rollup")
 
 
@@ -218,6 +264,7 @@ def build_runtime_scope(
     min_sessions: int = BENCH_MIN_SESSIONS,
 ) -> dict[str, Any]:
     """Score one runtime from its query_quality_sessions rows."""
+    min_sessions = _parse_cap(min_sessions, BENCH_MIN_SESSIONS, minimum=1)
     feats = [_session_features(r) for r in (rows or [])]
     total_spend = round(sum(f["cost_usd"] for f in feats), 2)
     measurable = [f for f in feats if f["measurable"]]
@@ -275,7 +322,11 @@ def build_runtime_scope(
     }
 
 
-def _assign_stamps(scopes: dict[str, dict]) -> None:
+def _assign_stamps(
+    scopes: dict[str, dict],
+    *,
+    min_sessions: int = BENCH_MIN_SESSIONS,
+) -> None:
     priced = [s["dollars_per_done"]["value"] for s in scopes.values()
               if s["dollars_per_done"]["value"] is not None]
     cheapest = min(priced) if priced else None
@@ -296,7 +347,7 @@ def _assign_stamps(scopes: dict[str, dict]) -> None:
             else:
                 s["stamp_reason"] = (
                     "only %d measurable runs; needs %d to price a job"
-                    % (s["measurable_sessions"], BENCH_MIN_SESSIONS)
+                    % (s["measurable_sessions"], min_sessions)
                 )
             continue
         share = s["failed_spend_share"] or 0.0
@@ -327,6 +378,7 @@ def build_bench(
     min_sessions: int = BENCH_MIN_SESSIONS,
 ) -> dict[str, Any]:
     """The one cross-runtime fan-out payload behind GET /api/bench."""
+    min_sessions = _parse_cap(min_sessions, BENCH_MIN_SESSIONS, minimum=1)
     eff = efficiency_by_runtime or {}
     sub = subagent_stats_by_runtime or {}
     scopes: dict[str, dict] = {}
@@ -336,12 +388,12 @@ def build_bench(
                 rows, runtime=rt, eff_scope=eff.get(rt),
                 subagent_stats=sub.get(rt), min_sessions=min_sessions,
             )
-        _assign_stamps(scopes)
+        _assign_stamps(scopes, min_sessions=min_sessions)
     except Exception:
         scopes = {}
     ranked = sorted(
         (s["runtime"] for s in scopes.values() if s["rankable"]),
-        key=lambda rt: scopes[rt]["dollars_per_done"]["value"],
+        key=lambda rt: (scopes[rt]["dollars_per_done"]["value"], rt),
     )
     unranked = sorted(rt for rt in scopes if not scopes[rt]["rankable"])
     return {
@@ -363,16 +415,24 @@ def build_context_curves(econ: dict | None, *, max_sessions: int = 6) -> dict[st
     """Group utilization points into per-session curves with compaction and
     overflow markers attached. Input is query_context_economics output."""
     econ = econ if isinstance(econ, dict) else {}
-    points = econ.get("utilization") or []
-    compactions = econ.get("compactions") or []
-    overflow = set(econ.get("overflow_sessions") or [])
+    raw_points = econ.get("utilization")
+    points = raw_points if isinstance(raw_points, list) else []
+    raw_compactions = econ.get("compactions")
+    compactions = raw_compactions if isinstance(raw_compactions, list) else []
+    raw_overflow = econ.get("overflow_sessions")
+    overflow = (
+        {sid for sid in raw_overflow if isinstance(sid, str) and sid}
+        if isinstance(raw_overflow, (list, tuple, set, frozenset))
+        else set()
+    )
+    cap = _parse_cap(max_sessions, 6, minimum=0)
 
     by_sid: dict[str, list[dict]] = {}
     for p in points:
         if not isinstance(p, dict):
             continue
-        sid = p.get("session_id") or ""
-        if not sid:
+        sid = p.get("session_id")
+        if not isinstance(sid, str) or not sid:
             continue
         by_sid.setdefault(sid, []).append(p)
 
@@ -380,7 +440,9 @@ def build_context_curves(econ: dict | None, *, max_sessions: int = 6) -> dict[st
     for c in compactions:
         if not isinstance(c, dict):
             continue
-        sid = c.get("session_id") or ""
+        sid = c.get("session_id")
+        if not isinstance(sid, str) or not sid:
+            continue
         comp_by_sid.setdefault(sid, []).append({
             "ts": c.get("ts"),
             "trigger": c.get("trigger") or "unknown",
@@ -389,19 +451,26 @@ def build_context_curves(econ: dict | None, *, max_sessions: int = 6) -> dict[st
 
     curves = []
     for sid, pts in by_sid.items():
-        pts.sort(key=lambda p: p.get("ts") or 0)
+        pts.sort(key=lambda p: _ts_epoch(p.get("ts")))
+        comps = comp_by_sid.get(sid, [])
+        comps.sort(key=lambda c: _ts_epoch(c.get("ts")))
         curves.append({
             "session_id": sid,
             "points": [{"ts": p.get("ts"), "pct": _num(p.get("pct"))} for p in pts],
             "peak_pct": max((_num(p.get("pct")) for p in pts), default=0.0),
-            "compactions": comp_by_sid.get(sid, []),
+            "compactions": comps,
             "overflowed": sid in overflow,
             "model": next((p.get("model") for p in pts if p.get("model")), None),
         })
     # Longest, most recent sessions first; cap for the wire.
-    curves.sort(key=lambda c: (len(c["points"]), c["points"][-1]["ts"] or 0
-                               if c["points"] else 0), reverse=True)
-    return {"curves": curves[:max_sessions], "session_count": len(by_sid)}
+    curves.sort(
+        key=lambda c: (
+            len(c["points"]),
+            _ts_epoch(c["points"][-1]["ts"]) if c["points"] else 0.0,
+        ),
+        reverse=True,
+    )
+    return {"curves": curves[:cap], "session_count": len(by_sid)}
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +499,9 @@ def build_headtohead(
     """
     from clawmetry.workload_profiles import classify_session
 
+    min_cohort = _parse_cap(min_cohort, HEADTOHEAD_MIN_COHORT, minimum=1)
+    cap = _parse_cap(max_profiles, 4, minimum=0)
+
     # Two cohort bases (AC-HB-005.1): same workload profile, and same
     # workspace (cwd) where sessions carry one. A workspace matchup is the
     # cleaner like-for-like signal; the profile matchup is the fallback.
@@ -442,8 +514,7 @@ def build_headtohead(
                 if not feats["measurable"]:
                     continue
                 if isinstance(row, dict):
-                    rough_meta = row.get("metadata")
-                    cwd = str(row.get("cwd") or "").rstrip("/")
+                    cwd = str(row.get("cwd") or "").strip().replace("\\", "/").rstrip("/")
                 else:
                     cwd = ""
                 profile = classify_session(row)
@@ -479,16 +550,17 @@ def build_headtohead(
             })
         # Cheapest verified completion first; unpriceable sides last.
         sides.sort(key=lambda s: (s["dollars_per_done"] is None,
-                                  s["dollars_per_done"] or 0))
+                                  s["dollars_per_done"] or 0,
+                                  s["runtime"]))
         return sides[:4]
 
     matchups = []
-    seen_ws_runtimes: set = set()
+    seen_ws_runtime_sets: list[set[str]] = []
     for cwd, by_rt in ws_cohorts.items():
         sides = _sides_for(by_rt)
         if not sides:
             continue
-        seen_ws_runtimes.update(s["runtime"] for s in sides)
+        seen_ws_runtime_sets.append({s["runtime"] for s in sides})
         matchups.append({
             "basis": "workspace",
             "workspace": cwd.rsplit("/", 1)[-1] or cwd,
@@ -499,9 +571,10 @@ def build_headtohead(
         sides = _sides_for(by_rt)
         if not sides:
             continue
-        # A workspace matchup over the same runtimes already tells this
-        # story more precisely; skip the coarser duplicate.
-        if {s["runtime"] for s in sides} <= seen_ws_runtimes and matchups:
+        # A single workspace matchup covering the same runtimes already tells
+        # this story more precisely; skip the coarser duplicate.
+        side_rts = {s["runtime"] for s in sides}
+        if any(side_rts <= ws_rts for ws_rts in seen_ws_runtime_sets):
             continue
         matchups.append({
             "basis": "workload_profile",
@@ -510,7 +583,8 @@ def build_headtohead(
             "sides": sides,
         })
     matchups.sort(key=lambda m: -sum(s["spend_usd"] for s in m["sides"]))
+    selected = matchups[:cap]
     declined = None
-    if not matchups:
+    if not selected:
         declined = "no_comparable_cohorts"
-    return {"matchups": matchups[:max_profiles], "declined_reason": declined}
+    return {"matchups": selected, "declined_reason": declined}

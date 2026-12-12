@@ -11,6 +11,7 @@ $/done where the harness is installed, a dated published pair where not).
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 PROFILE_CODING = "coding"
@@ -36,6 +37,16 @@ PROFILE_QUALITIES: dict[str, list[str]] = {
 _RESEARCH_MIN_TOKENS = 200_000
 
 
+def _num(v: Any) -> float:
+    if v is None or isinstance(v, bool):
+        return 0.0
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
 def classify_session(row: dict) -> str:
     """Best-effort profile for one query_quality_sessions row. Uses only
     facts the row actually carries; defaults to general."""
@@ -56,18 +67,15 @@ def classify_session(row: dict) -> str:
     # Sessions rooted in a repository are coding work.
     if row.get("git_branch") or meta.get("gitBranch"):
         return PROFILE_CODING
-    cwd = str(row.get("cwd") or meta.get("cwd") or "")
+    cwd = str(row.get("cwd") or meta.get("cwd") or "").strip().replace("\\", "/")
     if cwd and not cwd.rstrip("/").endswith(("Desktop", "Documents", "Downloads")):
         # A working directory alone is a weak coding signal; require it to
         # look like a project checkout rather than a home-adjacent folder.
         if any(seg in cwd for seg in ("/projects", "/src", "/repos", "/code", "/dev")):
             return PROFILE_CODING
     # Very long token streams with no repo look like research / long-horizon.
-    try:
-        if float(row.get("total_tokens") or 0) >= _RESEARCH_MIN_TOKENS:
-            return PROFILE_RESEARCH
-    except (TypeError, ValueError):
-        pass
+    if _num(row.get("total_tokens")) >= _RESEARCH_MIN_TOKENS:
+        return PROFILE_RESEARCH
     return PROFILE_GENERAL
 
 
@@ -79,10 +87,9 @@ def profile_spend(rows_by_runtime: dict[str, list[dict]] | None) -> dict[str, An
     grand = 0.0
     for rt, rows in (rows_by_runtime or {}).items():
         for row in rows or []:
-            try:
-                cost = max(0.0, float(row.get("cost_usd") or 0))
-            except (TypeError, ValueError):
-                cost = 0.0
+            if not isinstance(row, dict):
+                continue
+            cost = max(0.0, _num(row.get("cost_usd")))
             p = classify_session(row)
             totals[p] += cost
             per_runtime[p][rt] = per_runtime[p].get(rt, 0.0) + cost
@@ -132,21 +139,25 @@ def build_recommendations(
         ranked = len(measured) >= 2
         if ranked:
             candidates.sort(key=lambda c: (c["dollars_per_done"] is None,
-                                           c["dollars_per_done"] or 0))
+                                           c["dollars_per_done"] or 0,
+                                           c["runtime"] or ""))
         # Top up with published pairs for harnesses the user does not run.
         if len(candidates) < 2:
             seen = {c["runtime"] for c in candidates}
             for p in pubs:
-                if p.get("harness") in seen:
+                if not isinstance(p, dict):
+                    continue
+                harness = str(p.get("harness") or "").strip()
+                if not harness or harness in seen:
                     continue
                 candidates.append({
-                    "runtime": p.get("harness"),
+                    "runtime": harness,
                     "evidence": "published",
                     "published": {k: p.get(k) for k in
                                   ("benchmark", "model", "result",
                                    "result_date", "source_url", "historical")},
                 })
-                seen.add(p.get("harness"))
+                seen.add(harness)
                 if len(candidates) >= 3:
                     break
         cards.append({
