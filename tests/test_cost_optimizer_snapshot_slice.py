@@ -173,3 +173,25 @@ def test_local_route_wording_is_unchanged():
     local = json.dumps(adv.cost_provenance("local_store"))
     assert "on this computer" in local and "connected computer" not in local
     assert "intercepted" in json.dumps(adv.cost_provenance("none"))
+
+
+def test_build_slice_never_raises_on_non_string_runtime_or_malformed_slice(monkeypatch):
+    import routes.infra as infra_mod
+    from clawmetry.cost_optimizer_snapshot import build_slice
+
+    class _DummyStore:
+        pass
+
+    monkeypatch.setattr(infra_mod, "_try_local_store_cost_optimizer", lambda **kw: None)
+    for bad_rt in (123, True, ["codex"]):
+        got = build_slice(_DummyStore(), runtime=bad_rt)
+        assert got["runtime"] == "all"
+        assert got["scope"] == "all runtimes on the connected computer"
+        assert got["todayCost"] is None
+        assert got["provenance"]["todayCost"]["basis"] == "unknown"
+
+    monkeypatch.setattr(infra_mod, "_try_local_store_cost_optimizer", lambda **kw: ["bad"])
+    malformed = build_slice(_DummyStore())
+    assert malformed["todayCost"] is None
+    assert malformed["projectedMonthlyCost"] is None
+    assert malformed["provenance"]["todayCost"]["basis"] == "unknown"

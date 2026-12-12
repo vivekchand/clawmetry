@@ -365,3 +365,94 @@ def test_local_optimizer_still_offers_the_install_instruction(tmp_path):
     actionable and must stay."""
     body = _render(tmp_path, "ok", payload=_local_traffic_payload("local_store"))["body"]
     assert "pip install llmfit" in body.lower()
+
+
+def test_observed_usage_rejects_bool_non_finite_and_negative_values():
+    rows = [
+        {"model": BEDROCK, "cost_usd": True, "token_count": True, "session_id": "s1", "ts": "2026-09-14T10:00:00"},
+        {"model": BEDROCK, "cost_usd": float("inf"), "token_count": float("inf"), "session_id": "s2", "ts": "2026-09-14T10:00:01"},
+        {"model": BEDROCK, "cost_usd": float("-inf"), "token_count": float("nan"), "session_id": "s3", "ts": "2026-09-14T10:00:02"},
+        {"model": "claude-opus-4-7", "cost_usd": 0.25, "token_count": -500, "session_id": "s4", "ts": "2026-09-14T10:00:03"},
+        {"model": "gpt-5", "cost_usd": 0.1, "token_count": 50, "session_id": {"id": "s5"}, "ts": "2026-09-14T10:00:04"},
+    ]
+    usage = {u["model"]: u for u in adv.observed_usage(rows)}
+    assert BEDROCK not in usage
+    assert usage["claude-opus-4-7"]["costUsd"] == 0.25
+    assert usage["claude-opus-4-7"]["tokens"] == 0
+    assert usage["gpt-5"]["events"] == 1 and usage["gpt-5"]["tokens"] == 50
+    assert adv.observed_usage("not-a-list") == []
+    assert adv.observed_usage({"model": "gpt-5", "cost_usd": 1.0}) == []
+
+
+def test_observed_usage_merges_sibling_fields_and_falls_back_from_none():
+    rows = [
+        # Explicit None on canonical keys must fall back to cost / tokens.
+        {"model": BEDROCK, "cost_usd": None, "cost": 0.45, "token_count": None, "tokens": 1200,
+         "session_id": "s1", "ts": "2026-09-14T10:00:00Z"},
+        # Assistant + model.completed siblings split tokens and cost across rows.
+        {"model": "claude-opus-4-7", "cost_usd": None, "token_count": 2500,
+         "session_id": "s2", "ts": " 2026-09-14T10:00:01Z "},
+        {"model": "claude-opus-4-7", "cost_usd": 0.03, "token_count": None,
+         "session_id": "s2", "ts": "2026-09-14T10:00:01Z"},
+        # Costless siblings keep the larger observed token count.
+        {"model": "gpt-5", "cost_usd": None, "token_count": 100,
+         "session_id": "s3", "ts": "2026-09-14T10:00:02Z"},
+        {"model": "gpt-5", "cost_usd": None, "token_count": 2500,
+         "session_id": "s3", "ts": "2026-09-14T10:00:02Z"},
+    ]
+    usage = {u["model"]: u for u in adv.observed_usage(rows)}
+    assert usage[BEDROCK]["costUsd"] == 0.45 and usage[BEDROCK]["tokens"] == 1200
+    assert usage["claude-opus-4-7"]["events"] == 1
+    assert usage["claude-opus-4-7"]["costUsd"] == 0.03
+    assert usage["claude-opus-4-7"]["tokens"] == 2500
+    assert usage["gpt-5"]["events"] == 1
+    assert usage["gpt-5"]["costUsd"] is None
+    assert usage["gpt-5"]["tokens"] == 2500
+
+
+def test_local_advice_experiments_scope_and_tokens_guard_malformed_inputs():
+    zero_only = adv.local_advice([
+        {"route": "anthropic", "events": 0},
+        {"route": "local", "events": False},
+        {"route": "openai", "events": -3},
+        {"route": "bedrock", "events": "bad"},
+        {"route": "vertex", "events": float("inf")},
+        {"route": "local", "events": True},
+        "not-a-mapping",
+    ])
+    assert zero_only["show"] is False
+    assert zero_only["routes"] == []
+    assert "No model traffic" in zero_only["reason"]
+
+    recs = adv.experiments([
+        {"model": "   ", "route": "anthropic", "events": 5},
+        {"model": "gpt-5", "route": "openai", "events": "bad"},
+        {"model": "gpt-5", "route": "openai", "events": True},
+        "not-a-mapping",
+        {"model": "gpt-5", "route": "openai", "events": 4, "costUsd": float("inf")},
+    ], "window")
+    assert len(recs) == 1
+    assert recs[0]["model"] == "gpt-5"
+    assert recs[0]["evidence"]["costUsd"] is None
+
+    assert adv.scope_label(True, "  ") == "all runtimes on this computer"
+    assert adv.scope_label(123, "this computer") == "all runtimes on this computer"
+
+    ops = adv.tokens_recorded_or_none([
+        {"tokens": 0},
+        {"tokens": 0.0},
+        {"tokens": -5},
+        {"tokens": "   "},
+        {"tokens": "UNKNOWN"},
+        {"tokens": " 0 "},
+        {"tokens": "0.0"},
+        {"tokens": True},
+        {"tokens": float("nan")},
+        {"tokens": float("inf")},
+        {"tokens": "1,200"},
+        {"tokens": 450},
+    ])
+    assert [op["tokens"] for op in ops[:10]] == [None] * 10
+    assert ops[10]["tokens"] == "1,200"
+    assert ops[11]["tokens"] == 450
+    assert adv.tokens_recorded_or_none({"tokens": 5}) == []
