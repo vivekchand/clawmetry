@@ -78,7 +78,11 @@ def _names(items: Any, *keys: str) -> list[str]:
     for item in items[:_STEP_CAP]:
         name: Any = item
         if isinstance(item, dict):
-            name = next((item.get(k) for k in keys if item.get(k)), None)
+            name = next(
+                (item.get(k) for k in keys
+                 if isinstance(item.get(k), str) and item.get(k).strip()),
+                None,
+            )
         if isinstance(name, str) and name.strip():
             out.append(name.strip()[:200])
     return out
@@ -115,10 +119,14 @@ def recipe_payload(recipe_json: Any) -> dict[str, Any] | None:
     for name in _names(data.get("sub_recipes") or data.get("subRecipes"),
                        "name", "path"):
         steps.append({"kind": "sub_recipe", "name": name})
-    title = data.get("title") or data.get("name")
+    title = next(
+        (data.get(k).strip() for k in ("title", "name")
+         if isinstance(data.get(k), str) and data.get(k).strip()),
+        "",
+    )
     return {
         "workflow": "recipe",
-        "title": _cap(title, 120) if isinstance(title, str) else "",
+        "title": _cap(title, 120),
         "description": _cap(data.get("description"), 400),
         "version": str(data.get("version") or ""),
         "steps": steps[:_STEP_CAP],
@@ -161,10 +169,7 @@ def iter_replay_events(db_path: str, session_id: str, limit: int = 5000):
     """
     from clawmetry.adapters import goose as _g
 
-    try:
-        budget = max(0, int(limit))
-    except (TypeError, ValueError):
-        budget = 5000
+    budget = _g._parse_limit(limit, 5000)
     if budget <= 0:
         return
     conn = _g._open_ro(db_path)
@@ -192,7 +197,10 @@ def iter_replay_events(db_path: str, session_id: str, limit: int = 5000):
     model = _g._model_from_config(
         row["model_config_json"] if "model_config_json" in keys else None,
         row["provider_name"] if "provider_name" in keys else None)
-    first_msg_ts = _g._parse_ts(messages[0]["created_timestamp"]) if messages else 0.0
+    first_msg_ts = next(
+        (t for m in messages for t in (_g._parse_ts(m["created_timestamp"]),) if t > 0),
+        0.0,
+    )
     created = _g._parse_ts(row["created_at"] if "created_at" in keys else None)
     # The header events must not sort after the first message.
     start_ts = min(t for t in (created, first_msg_ts) if t) if (
@@ -220,10 +228,17 @@ def iter_replay_events(db_path: str, session_id: str, limit: int = 5000):
         if recipe is not None:
             yield mk("workflow.start", "0recipe", start_ts, recipe)
 
-        for msg in messages:
-            role = msg["role"] or ""
+        for msg_idx, msg in enumerate(messages, 1):
+            role = str(msg["role"] or "").strip().lower()
             ts = _g._parse_ts(msg["created_timestamp"])
-            base = f"m{int(msg['id']):010d}"
+            raw_mid = msg["id"]
+            if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) and raw_mid >= 0:
+                base = f"m{raw_mid:010d}"
+            else:
+                try:
+                    base = f"m{int(raw_mid):010d}"
+                except (TypeError, ValueError, OverflowError):
+                    base = f"m{msg_idx:010d}"
             blocks = _g._decode_blocks(msg["content_json"])
             text = _g._text_of_blocks(blocks)
             # The message text goes first so a turn opens before its tools.
@@ -268,7 +283,7 @@ def iter_replay_events(db_path: str, session_id: str, limit: int = 5000):
                         "call_id": call_id,
                         "output": _cap(_g._tool_result_text(result)),
                         "status": str(result.get("status") or ""),
-                        "is_error": bool(value.get("isError")),
+                        "is_error": _g._as_bool(value.get("isError")),
                     })
 
     try:

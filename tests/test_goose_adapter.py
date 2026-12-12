@@ -305,3 +305,93 @@ def test_read_only_does_not_modify_db(db_path):
     after = os.stat(db_path)
     assert before.st_size == after.st_size
     assert before.st_mtime == after.st_mtime
+
+
+def test_open_ro_supports_uri_special_chars_in_db_path(tmp_path):
+    gen = _load_generator()
+    db = gen.make_fixture(str(tmp_path / "dir#1?v=2%20" / "sessions.db"))
+    adapter = GooseAdapter(db_path=db)
+    assert adapter.detect().detected is True
+    assert len(adapter.list_sessions()) == 4
+    assert len(adapter.list_events("20260525_1")) == 2
+
+
+def test_list_sessions_batches_message_counts_in_single_db_open(db_path, monkeypatch):
+    from clawmetry.adapters import goose as goose_mod
+
+    opens = []
+    real_open = goose_mod._open_ro
+
+    def counting_open(path):
+        opens.append(path)
+        return real_open(path)
+
+    monkeypatch.setattr(goose_mod, "_open_ro", counting_open)
+    sessions = GooseAdapter(db_path=db_path).list_sessions()
+    assert len(sessions) == 4
+    assert len(opens) == 1
+    by_id = {s.id: s for s in sessions}
+    assert by_id["20260525_1"].message_count == 2
+    assert by_id["20260525_3"].message_count == 6
+
+
+def test_parse_ts_limits_cost_and_bool_string_guards(tmp_path):
+    import json as _json
+
+    assert _parse_ts(True) == 0.0
+    assert _parse_ts(float("nan")) == 0.0
+    assert _parse_ts(float("inf")) == 0.0
+    assert _parse_ts("nan") == 0.0
+    assert _parse_ts("inf") == 0.0
+    assert _parse_ts("2026-05-25T19:51:12z") == pytest.approx(
+        _parse_ts("2026-05-25T19:51:12Z"))
+
+    gen = _load_generator()
+    db = str(tmp_path / "guards.db")
+    conn = sqlite3.connect(db)
+    conn.executescript(gen.SCHEMA)
+    conn.execute(
+        "INSERT INTO sessions (id, name, working_dir, created_at, updated_at, "
+        "total_tokens, input_tokens, output_tokens, accumulated_cost, "
+        "provider_name, model_config_json) "
+        "VALUES ('s_bad', 42, '/tmp', '2026-05-25 10:00:00', '2026-05-25 10:00:01', "
+        "150, 100, 50, -5.0, 'anthropic', ?)",
+        (_json.dumps({"model_name": "   ", "model": "claude-sonnet-4-5"}),),
+    )
+    conn.execute(
+        "INSERT INTO sessions (id, name, working_dir, created_at, updated_at, "
+        "total_tokens, provider_name) "
+        "VALUES ('s_two', 'Second', '/tmp', '2026-05-25 10:00:02', '2026-05-25 10:00:03', "
+        "10, 'ollama')",
+    )
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content_json, created_timestamp) "
+        "VALUES ('s_bad', 'user', ?, 1779738672)",
+        (_json.dumps([{
+            "type": "toolResponse",
+            "id": "c1",
+            "toolResult": {
+                "status": "success",
+                "value": {"content": [{"type": "text", "text": "ok"}], "isError": "false"},
+            },
+        }]),),
+    )
+    conn.commit()
+    conn.close()
+
+    adapter = GooseAdapter(db_path=db)
+    assert adapter.list_sessions(limit=0) == []
+    assert adapter.list_sessions(limit=-2) == []
+    assert len(adapter.list_sessions(limit="bad")) == 2
+    assert len(adapter.list_sessions(limit=True)) == 2
+    by_id = {s.id: s for s in adapter.list_sessions()}
+    assert by_id["s_bad"].title == "42"
+    assert by_id["s_bad"].model == "claude-sonnet-4-5"
+    assert by_id["s_bad"].cost_status == "derived"
+    assert by_id["s_bad"].cost_usd is not None and by_id["s_bad"].cost_usd > 0
+
+    assert adapter.list_events("s_bad", limit=0) == []
+    events = adapter.list_events("s_bad", limit="bad")
+    assert len(events) == 1
+    assert events[0].type == "tool_result"
+    assert events[0].extra["isError"] is False

@@ -328,3 +328,61 @@ def test_sync_hook_writes_rows_the_endpoint_serves(store, cron_adapter,
         "thinking", "tool.call", "tool.result", "llm.response",
     ]
     assert all(r["session_id"] == "goose:cron-1" for r in rows)
+
+
+def test_replay_guards_limit_case_role_malformed_id_timestamp_and_recipe(tmp_path):
+    rec = recipe_payload({
+        "title": "   ",
+        "name": "  Daily Triage  ",
+        "extensions": [{"name": "   ", "type": "stdio"}],
+    })
+    assert rec["title"] == "Daily Triage"
+    assert rec["extensions"] == ["stdio"]
+
+    sess_dir = tmp_path / "goose" / "sessions"
+    sess_dir.mkdir(parents=True)
+    db = str(sess_dir / "sessions.db")
+    conn = sqlite3.connect(db)
+    conn.execute(f"CREATE TABLE sessions ({_MODERN_COLS})")
+    conn.execute(
+        "CREATE TABLE messages (id TEXT, message_id TEXT, session_id TEXT, "
+        "role TEXT, content_json TEXT, created_timestamp INTEGER, tokens INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO sessions (id, name, session_type, working_dir, created_at, "
+        "provider_name, model_config_json, goose_mode) "
+        "VALUES ('r1', 'Replay', 'user', '/tmp', '2026-05-25 20:00:00', "
+        "'anthropic', ?, 'auto')",
+        (json.dumps({"model_name": "claude-haiku-4-5"}),),
+    )
+    conn.execute(
+        "INSERT INTO messages (id, session_id, role, content_json, created_timestamp, tokens) "
+        "VALUES (NULL, 'r1', ' Assistant ', ?, NULL, NULL)",
+        (_text("Answer one."),),
+    )
+    conn.execute(
+        "INSERT INTO messages (id, session_id, role, content_json, created_timestamp, tokens) "
+        "VALUES ('msg-uuid-2', 'r1', 'user', ?, 1779738700, NULL)",
+        (json.dumps([{
+            "type": "toolResponse",
+            "id": "call_2",
+            "toolResult": {
+                "status": "success",
+                "value": {"content": [{"type": "text", "text": "ok"}], "isError": "false"},
+            },
+        }]),),
+    )
+    conn.commit()
+    conn.close()
+
+    adapter = GooseAdapter(db_path=db)
+    events = list(adapter.iter_replay_events("r1", limit=float("inf")))
+    assert len(events) == 3
+    assert len(list(adapter.iter_replay_events("r1", limit=True))) == 3
+    assert [validate(e) for e in events] == [[]] * len(events)
+    assert events[0]["kind"] == "mode.changed"
+    assert events[0]["ts"] == pytest.approx(1779738700.0)
+    assert events[1]["kind"] == "llm.response"
+    assert events[2]["kind"] == "tool.result"
+    assert events[2]["payload"]["is_error"] is False
+    assert len({e["span_id"] for e in events}) == 3
