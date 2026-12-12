@@ -1,7 +1,44 @@
 """Bounded repair of session content written before session redaction."""
 from __future__ import annotations
 
+import re
+
 from clawmetry import redaction
+
+_CONTENT_COLUMN = re.compile(
+    r"(?:^|[.(])(?P<field>title|intent|intent_source|metadata|cwd|git_branch|eval_reason)(?:$|[)])"
+)
+
+
+def redact_content_projection(rows, description):
+    """Guard text projections, including legacy rows awaiting writer repair.
+
+    This covers shared text columns in search, eval and join consumers,
+    including aggregate expressions. Numeric
+    metrics, identities and event payloads used by integrity remain intact.
+    """
+    if not rows or redaction._disabled():
+        return rows
+    from clawmetry.local_store import _from_blob, _to_blob
+
+    fields = []
+    for i, column in enumerate(description or ()):
+        match = _CONTENT_COLUMN.search(str(column[0]).lower())
+        if match:
+            fields.append((i, match.group("field")))
+    if not fields:
+        return rows
+    result = []
+    for row in rows:
+        safe = list(row)
+        for i, field in fields:
+            original = safe[i]
+            value = _from_blob(original) if field == "metadata" else original
+            safe[i], _ = redaction.scrub_payload(value, field)
+            if field == "metadata" and isinstance(original, (bytes, bytearray)):
+                safe[i] = _to_blob(safe[i])
+        result.append(tuple(safe))
+    return result
 
 
 class SessionContentMixin:

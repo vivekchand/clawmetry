@@ -58,7 +58,7 @@ from clawmetry.security_ingest_store import SecurityIngestStoreMixin, SECURITY_I
 from clawmetry.application_archive_store import ApplicationArchiveStoreMixin, ARCHIVE_DDL
 from clawmetry.investigations import InvestigationStoreMixin
 from clawmetry.investigation_catalog import InvestigationCatalogMixin
-from clawmetry.session_content import SessionContentMixin
+from clawmetry.session_content import SessionContentMixin, redact_content_projection
 # REQ-OBS-OIA-001: a value the store cannot hold is refused on its own, not a
 # store failure (span batch retry, OTLP record refusal, event token count).
 from clawmetry.store_errors import (  # noqa: F401  (re-exported for tests)
@@ -18865,8 +18865,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                 except (ValueError, TypeError, UnicodeDecodeError):
                     meta = {}
             d["metadata"] = meta
-            from clawmetry.redaction import redact_session
-            out.append(redact_session(d))
+            out.append(d)
         return out
 
     def query_compactions(
@@ -21873,16 +21872,20 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         on a 4.4 GB store with 8 readers and a writer: p50 0.21 s -> 0.06 s,
         p95 1.02 s -> 0.44 s, 2.7x the throughput, single-reader cost
         unchanged."""
+        def read():
+            cursor = self._read_cursor().execute(sql, params)
+            return redact_content_projection(cursor.fetchall(), cursor.description)
+
         try:
             gen = self._conn_generation
             try:
-                return self._read_cursor().execute(sql, params).fetchall()
+                return read()
             except Exception as first:
                 # A recovery closed the parent (and with it this cursor)
                 # between our generation read and the execute: refresh once.
                 if gen == self._conn_generation or _is_fatal_db_state(first):
                     raise
-                return self._read_cursor().execute(sql, params).fetchall()
+                return read()
         except Exception as exc:
             # An invalidated handle fails every read the same way. Until
             # 2026-09-02 only the flush path knew how to recover, so a daemon
@@ -21895,7 +21898,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
             _report_fatal_db_once(exc)
             if not self.recover_invalidated_db(exc, seen_generation=gen):
                 raise
-            return self._read_cursor().execute(sql, params).fetchall()
+            return read()
 
 
 # ── helpers ────────────────────────────────────────────────────────────────

@@ -146,3 +146,29 @@ def test_legacy_read_guard_covers_rows_waiting_for_bounded_repair(store):
         'INSERT INTO sessions(agent_type,session_id,title,metadata,updated_at) VALUES (?,?,?,?,?)',
         ['codex','waiting',SECRET,json.dumps({'note':SECRET}).encode(),7])
     assert SECRET not in json.dumps(store.query_sessions_table(), default=str)
+
+
+def test_legacy_search_eval_and_join_projections_obey_the_same_policy(store):
+    store._conn.execute(
+        'INSERT INTO sessions(agent_type,session_id,title,metadata,intent,eval_reason,eval_score,updated_at) '
+        'VALUES (?,?,?,?,?,?,?,?)',
+        ['codex','waiting',SECRET,json.dumps({'note':SECRET}).encode(),SECRET,SECRET,0.5,7])
+    assert SECRET not in json.dumps(store.query_search(q='ghp'), default=str)
+    assert SECRET not in json.dumps(store.query_recent_evals(), default=str)
+    assert SECRET not in str(store._fetch(
+        'SELECT s.intent,s.metadata,ANY_VALUE(s.title) FROM sessions s GROUP BY s.intent,s.metadata', []))
+    assert SECRET not in str(store._fetch('SELECT title,metadata,intent,eval_reason FROM sessions',[]))
+    assert store._fetch('SELECT session_id,eval_score FROM sessions',[]) == [('waiting',0.5)]
+
+
+def test_projection_guard_preserves_explicit_raw_capture(store, monkeypatch):
+    monkeypatch.setenv('CLAWMETRY_REDACT','0')
+    store.ingest_session({'session_id':'safe', 'title':SECRET})
+    assert SECRET in json.dumps(store.query_sessions_table(),default=str)
+    assert SECRET in str(store._fetch('SELECT title FROM sessions', []))
+
+
+def test_secret_bearing_metadata_keys_are_also_scrubbed(store):
+    store.ingest_session({'session_id':'safe', 'metadata':{SECRET: {'safe':SECRET}}})
+    assert SECRET not in str(row(store))
+    assert SECRET not in str(store._fetch('SELECT metadata FROM sessions', []))

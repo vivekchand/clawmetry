@@ -614,7 +614,8 @@ def _scrub_strict(value: Any, key: str, withheld: list, pii: bool = True) -> Any
             withheld.append("error")
             return WITHHELD_ERROR
     if isinstance(value, dict):
-        return {k: _scrub_strict(v, k if isinstance(k, str) else "", withheld, pii)
+        return {(_scrub_strict(k, "", withheld, pii) if isinstance(k, str) else k):
+                _scrub_strict(v, k if isinstance(k, str) else "", withheld, pii)
                 for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         # An attribute array inherits its name: semconv sends
