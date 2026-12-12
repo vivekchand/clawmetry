@@ -51,6 +51,8 @@ entry beside ``basis``, so every consumer that ignores them keeps working.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping as _MappingABC
+import math
 from typing import Any, Dict, Mapping, Optional
 
 from clawmetry import provenance as _prov
@@ -124,6 +126,29 @@ def _clean(text: Any) -> str:
     return str(text or "").strip()
 
 
+def _clean_evidence(evidence: Any) -> Dict[str, Any]:
+    """Return a sanitised evidence map, dropping blank, boolean and non-finite values."""
+    if not isinstance(evidence, _MappingABC):
+        return {}
+    cleaned: Dict[str, Any] = {}
+    for raw_k, val in evidence.items():
+        key = _clean(raw_k)
+        if not key or val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, str):
+            text = val.strip()
+            if not text:
+                continue
+            cleaned[key] = text
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                continue
+            cleaned[key] = val
+        elif val:
+            cleaned[key] = val
+    return cleaned
+
+
 def label(entry: Mapping[str, Any], cost_basis: str, *,
           rate_source: str = "",
           billing_route: Optional[str] = None,
@@ -136,13 +161,19 @@ def label(entry: Mapping[str, Any], cost_basis: str, *,
     or route degrades to ``unknown`` rather than raising, because this runs
     while building payloads and a typo must not take a tab down.
     """
-    base = dict(entry or {})
+    if entry is None:
+        base: Dict[str, Any] = {}
+    elif isinstance(entry, _MappingABC):
+        base = dict(entry)
+    else:
+        base = _prov.unknown("invalid provenance entry")
     b = _clean(cost_basis).lower()
-    ev = {str(k): v for k, v in dict(evidence or {}).items() if v}
+    ev = _clean_evidence(evidence)
     if b not in COST_BASES:
         base = _prov.unknown(
             "unrecognised financial basis %r" % (cost_basis,),
-            formula=base.get("formula", ""), source=base.get("source", ""))
+            formula=base.get("formula", ""), source=base.get("source", ""),
+            window=base.get("window"))
         b = UNKNOWN
     need = REQUIRED_EVIDENCE.get(b)
     if need and not ev.get(need):
@@ -157,8 +188,9 @@ def label(entry: Mapping[str, Any], cost_basis: str, *,
     base["cost_basis"] = b
     base["cost_basis_label"] = COST_BASIS_LABEL[b]
     base["cost_basis_hint"] = COST_BASIS_HINT[b]
-    if rate_source:
-        base["rate_source"] = _clean(rate_source)
+    rs = _clean(rate_source)
+    if rs:
+        base["rate_source"] = rs
     if billing_route is not None:
         r = _clean(billing_route).lower()
         if r not in BILLING_ROUTES:
@@ -167,6 +199,8 @@ def label(entry: Mapping[str, Any], cost_basis: str, *,
         base["billing_route_label"] = BILLING_ROUTE_LABEL[r]
     if ev and b in REQUIRED_EVIDENCE:
         base["evidence"] = ev
+    else:
+        base.pop("evidence", None)
     return base
 
 
@@ -202,7 +236,7 @@ def coverage_entries(coverage: Optional[Mapping[str, Any]],
     ``out_of_pocket_usd`` is kept for older consumers; its label says what it
     actually is.
     """
-    cov = coverage or {}
+    cov = coverage if isinstance(coverage, _MappingABC) else {}
     rest_route = ROUTE_METERED if cov.get("any_metered") else ROUTE_UNKNOWN
     covered = published_rate(
         "the published-rate value of usage on routes a detected subscription "
@@ -227,7 +261,7 @@ def coverage_entries(coverage: Optional[Mapping[str, Any]],
 
 def entry_cost_basis(entry: Any) -> Optional[str]:
     """The financial basis on a provenance entry, or ``None``. Never raises."""
-    if isinstance(entry, dict):
+    if isinstance(entry, _MappingABC):
         got = entry.get("cost_basis")
         return got if got in COST_BASES else None
     return None
