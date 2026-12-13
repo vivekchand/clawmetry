@@ -20973,6 +20973,7 @@ def _build_external_calls():
                 # made the hosted card total an unknown price as free.
                 "cost_usd":    c.get("cost_usd"),
                 "endpoint_host": (c.get("endpoint_host") or "")[:120],
+                "kind":        (c.get("kind") or "")[:32],
                 "input_tokens":  c.get("input_tokens") or 0,
                 "output_tokens": c.get("output_tokens") or 0,
                 "model":       (c.get("model") or "")[:60],
