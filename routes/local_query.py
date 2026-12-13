@@ -830,7 +830,7 @@ _DAEMON_METHODS = frozenset({
     "custom_run_start",
     "custom_run_append",
     "custom_run_end",
-    "query_custom_run",
+    "custom_run_get",
     "query_improve_candidates",
     # Same rows as query_events with the two bulk ``data`` keys dropped
     # (content / tool_calls). The Cost-tab roll-ups scan 20k-50k events and
@@ -1432,7 +1432,11 @@ def http_local_method(method: str):
     # added there but not here was served without the daemon's private token.
     # A prefix fails closed: a new trace operation is gated the day it exists.
     if method in {"query_node_activity", "query_node_activity_live", "set_node_activity_preferences", "review_node_activity_event",
-                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events"} or (
+                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events",
+                  # Custom run writes: the ingest routes own authentication
+                  # and the entitlement gate, so this RPC must not be a way
+                  # around them from the dashboard port.
+                  "custom_run_start", "custom_run_append", "custom_run_end", "custom_run_get"} or (
             method == "robotics_query" and (operation.startswith("trace_")
                 or operation in {"guard_ack", "set_observation_only", "control_plane"})):
         # This Blueprint also exists on the dashboard. Its internal RPC route

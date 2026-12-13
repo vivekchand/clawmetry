@@ -57,7 +57,7 @@ def test_one_run_keeps_one_identity_from_start_to_end(store):
     assert started_at == "2025-12-13T10:00:00.000000Z"
     assert ended_at == "2025-12-13T10:05:00.000000Z"
 
-    read = store.query_custom_run(run_id="run_a")
+    read = store.custom_run_get(run_id="run_a")
     assert read["found"] and read["event_count"] == 1
     assert read["run"]["runtime"] == "audit_engine"
     assert read["run"]["metadata"]["build"] == "abc123"
@@ -110,7 +110,7 @@ def test_a_retry_stores_nothing_twice_and_says_so(store):
     again = store.custom_run_append(run_id="run_e", runtime="my_engine", events=batch)
     assert first["accepted"] == 5 and first["duplicates"] == []
     assert again["accepted"] == 0 and sorted(again["duplicates"]) == sorted(first["ids"])
-    assert store.query_custom_run(run_id="run_e")["event_count"] == 5
+    assert store.custom_run_get(run_id="run_e")["event_count"] == 5
 
 
 def test_the_persisted_run_decides_the_runtime(store):
@@ -129,13 +129,13 @@ def test_ending_an_unknown_run_creates_nothing(store):
     assert store.custom_run_end(run_id="ghost") == {
         "ok": False, "error": "run_not_found", "run_id": "ghost"}
     assert _sessions(store, "ghost") == []
-    assert store.query_custom_run(run_id="ghost") == {"found": False, "run_id": "ghost"}
+    assert store.custom_run_get(run_id="ghost") == {"found": False, "run_id": "ghost"}
 
 
 def test_bad_events_are_rejected_with_a_reason_and_good_ones_still_land(store):
     out = store.custom_run_append(run_id="run_g", runtime="my_engine", events=[
         {"id": "g1", "event_type": "step"},
-        {"event_type": "step"},
+        {"id": "", "event_type": "step"},
         {"id": "g3", "ts": "not a time"},
         "nope",
         {"id": "g1", "event_type": "step"},
@@ -164,7 +164,7 @@ def test_bad_arguments_are_refused_without_writing(store, call, kwargs):
 def test_the_contract_is_reachable_through_the_daemon_and_fails_as_unavailable(monkeypatch):
     import routes.local_query as lq
     import clawmetry.local_store as ls
-    names = ("custom_run_start", "custom_run_append", "custom_run_end", "query_custom_run")
+    names = ("custom_run_start", "custom_run_append", "custom_run_end", "custom_run_get")
     assert set(names) <= set(lq._DAEMON_METHODS)
     # The daemon cannot be reached (stubbed: this must never call a real one).
     # Each write answers None, which the route maps to a retryable 503; it is
@@ -176,5 +176,152 @@ def test_the_contract_is_reachable_through_the_daemon_and_fails_as_unavailable(m
     assert proxy.custom_run_start(run_id="r", runtime="x") is None
     assert proxy.custom_run_append(run_id="r", events=[]) is None
     assert proxy.custom_run_end(run_id="r") is None
-    assert [name for name, _ in calls] == list(names[:3])
+    assert proxy.custom_run_get(run_id="r") is None  # not [] : unavailable, not absent
+    assert [name for name, _ in calls] == list(names)
     assert calls[1][1] == {"run_id": "r", "events": []}
+
+
+# ── independent review of 659ec50809 ─────────────────────────────────────────
+def _seed_real_session(store):
+    store.ingest_session({
+        "session_id": "real-1", "agent_type": "claude_code", "node_id": "n",
+        "agent_id": "agentX", "workspace_id": "ws1", "status": "active",
+        "total_tokens": 5000, "cost_usd": 1.25, "message_count": 40,
+        "started_at": "2025-12-01T00:00:00Z"})
+    return store._fetch(
+        "SELECT agent_type, agent_id, workspace_id, status, total_tokens, cost_usd,"
+        " message_count, ended_at FROM sessions WHERE session_id = 'real-1'", [])
+
+
+def test_a_custom_run_cannot_touch_another_runtimes_session(store):
+    before = _seed_real_session(store)
+    refused = {"ok": False, "error": "run_id_in_use", "run_id": "real-1", "runtime": "claude_code"}
+    assert store.custom_run_append(
+        run_id="real-1", runtime="eng", events=[{"id": "b1", "event_type": "x"}]) == refused
+    assert store.custom_run_end(run_id="real-1", status="failed") == refused
+    assert store.custom_run_start(run_id="real-1", runtime="eng") == refused
+    assert store.custom_run_get(run_id="real-1") == {"found": False, "run_id": "real-1"}
+    after = store._fetch(
+        "SELECT agent_type, agent_id, workspace_id, status, total_tokens, cost_usd,"
+        " message_count, ended_at FROM sessions WHERE session_id = 'real-1'", [])
+    assert after == before
+    assert store._fetch("SELECT COUNT(*) FROM events WHERE id = 'b1'", [])[0][0] == 0
+
+
+def test_an_id_owned_by_another_run_is_rejected_not_called_a_duplicate(store):
+    store.custom_run_append(run_id="A1", runtime="eng", events=[dict(DOC_EVENT)])
+    out = store.custom_run_append(run_id="A2", runtime="eng2", events=[dict(DOC_EVENT)])
+    assert out["accepted"] == 0 and out["duplicates"] == []
+    assert out["rejected"] == [{"id": "evt_1", "reason": "id already used by another run"}]
+    assert store.custom_run_get(run_id="A2") == {"found": False, "run_id": "A2"}
+
+
+def test_an_append_that_overlaps_an_end_does_not_reopen_the_run(store):
+    store.custom_run_start(run_id="X", runtime="eng")
+    real_flush = store.flush
+
+    def flush_then_end():
+        real_flush()
+        import threading
+        t = threading.Thread(target=lambda: store.custom_run_end(run_id="X", ended_at=1765620500))
+        t.start()
+        t.join(timeout=0.5)  # blocked behind the append if the contract is serialised
+
+    store.flush = flush_then_end
+    try:
+        store.custom_run_append(run_id="X", events=[{"id": "x1", "event_type": "s"}])
+    finally:
+        store.flush = real_flush
+    import time
+    for _ in range(50):
+        run = store.custom_run_get(run_id="X")["run"]
+        if run["ended_at"]:
+            break
+        time.sleep(0.05)
+    assert run["status"] == "ended" and run["ended_at"] == "2025-12-13T10:08:20.000000Z"
+
+
+def test_two_starts_at_once_leave_one_run(store):
+    import threading
+    gate = threading.Barrier(2)
+    results = []
+
+    def go(runtime):
+        gate.wait()
+        results.append(store.custom_run_start(run_id="race", runtime=runtime))
+
+    threads = [threading.Thread(target=go, args=(r,)) for r in ("one", "two")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r["ok"] for r in results) == [False, True]
+    assert len(_sessions(store, "race")) == 1
+
+
+def test_two_identical_batches_at_once_are_counted_once(store):
+    import threading
+    batch = [{"id": f"c{i}", "event_type": "s"} for i in range(50)]
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        store.custom_run_append(run_id="dup", runtime="eng", events=batch))) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r["accepted"] for r in results) == [0, 50]
+    assert sorted(len(r["duplicates"]) for r in results) == [0, 50]
+
+
+def test_a_run_id_with_a_known_runtime_prefix_is_refused(store):
+    assert store.custom_run_start(run_id="claude_code:evil", runtime="eng") == {
+        "ok": False, "error": "bad_run_id"}
+    assert store.custom_run_append(run_id="claude_code:evil", events=[])["error"] == "bad_run_id"
+    assert store.custom_run_start(run_id="job:42", runtime="eng")["ok"] is True
+
+
+def test_append_does_not_reset_what_the_run_already_holds(store):
+    store.custom_run_start(run_id="keep", runtime="eng", node_id="node-9",
+                           metadata={"build": "b1"}, started_at=1765620000)
+    store.custom_run_append(run_id="keep", events=[dict(DOC_EVENT, id="k1")])
+    run = store.custom_run_get(run_id="keep")["run"]
+    assert run["node_id"] == "node-9" and run["metadata"]["build"] == "b1"
+    assert run["started_at"] == "2025-12-13T10:00:00.000000Z"
+    assert run["last_active_at"] == "2025-12-13T10:00:00.250000Z"
+
+
+def test_ending_twice_keeps_the_first_end(store):
+    store.custom_run_start(run_id="twice", runtime="eng")
+    first = store.custom_run_end(run_id="twice", ended_at=1765620300, status="failed")
+    again = store.custom_run_end(run_id="twice")
+    assert again["already_ended"] is True
+    assert again["run"]["ended_at"] == first["run"]["ended_at"]
+    assert again["run"]["status"] == "failed"
+
+
+def test_an_empty_or_wholly_rejected_append_creates_no_run(store):
+    assert store.custom_run_append(run_id="ghost2", events=[])["accepted"] == 0
+    assert store.custom_run_append(run_id="ghost2", events=["nope"])["accepted"] == 0
+    assert _sessions(store, "ghost2") == []
+
+
+def test_a_missing_id_is_filled_and_float_or_text_counts_are_counted(store):
+    out = store.custom_run_append(run_id="fill", runtime="eng", events=[
+        {"event_type": "model.completed", "model": "claude-3.5-sonnet",
+         "data": {"input_tokens": 100.0, "output_tokens": "20"}}])
+    assert out["accepted"] == 1 and out["ids"][0].startswith("evt_")
+    ((_, _, _, tokens, cost, _),) = _events(store, "fill")
+    assert tokens == 120 and cost > 0
+
+
+def test_the_rpc_route_refuses_these_methods_without_the_daemon_token():
+    """The dashboard also serves this blueprint. Without the gate the writes
+    skipped the ingest routes' authentication and entitlement check."""
+    import flask
+    import routes.local_query as lq
+    app = flask.Flask(__name__)
+    app.register_blueprint(lq.bp_local_query)
+    client = app.test_client()
+    for name in ("custom_run_start", "custom_run_append", "custom_run_end", "custom_run_get"):
+        response = client.post("/__local_query__/" + name, json={"kwargs": {"run_id": "r"}})
+        assert response.status_code == 401, name

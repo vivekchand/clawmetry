@@ -17,16 +17,24 @@ Public API (all keyword-only, all on the daemon allowlist):
 * ``custom_run_start(run_id, runtime, node_id, metadata, started_at)``
 * ``custom_run_append(run_id, events, node_id, runtime)``
 * ``custom_run_end(run_id, ended_at, status, metadata)``
-* ``query_custom_run(run_id)``
+* ``custom_run_get(run_id)`` (not ``query_*``: an unreachable daemon must
+  read as ``None``, and the proxy answers ``[]`` for that prefix)
 
-Requires the consuming class to supply ``_fetch``, ``ingest_session``,
-``ingest_many`` and ``flush`` (LocalStore does).
+A custom run only ever touches rows it created: the session carries a
+``custom_run`` marker in its metadata, and a run id that already belongs to
+another runtime's session is refused. The four methods are serialised by one
+lock so a check and the write it guards cannot interleave.
+
+Requires the consuming class to supply ``_fetch``, ``_conn``, ``_write_lock``,
+``ingest_session``, ``ingest_many`` and ``flush`` (LocalStore does).
 """
 from __future__ import annotations
 
 import json
 import re
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -58,11 +66,28 @@ def _now_iso() -> str:
     return _iso(time.time()) or ""
 
 
+_LOCK = threading.RLock()
+
+
 def _clean_id(value: Any) -> Optional[str]:
     if not isinstance(value, str):
         return None
     value = value.strip()
     return value if 0 < len(value) <= MAX_ID_LEN else None
+
+
+def _clean_run_id(value: Any) -> Optional[str]:
+    """A run id, refusing one that would be booked to another runtime: the
+    spend rollups read the runtime from a ``<runtime>:`` session-id prefix."""
+    value = _clean_id(value)
+    if value is None:
+        return None
+    cut = value.find(":")
+    if cut > 0:
+        from clawmetry.local_store import _NON_OPENCLAW_RUNTIME_PREFIXES
+        if value[:cut].lower() in _NON_OPENCLAW_RUNTIME_PREFIXES:
+            return None
+    return value
 
 
 def _clean_runtime(value: Any) -> Optional[str]:
@@ -73,7 +98,14 @@ def _clean_runtime(value: Any) -> Optional[str]:
 
 
 def _count(value: Any) -> Optional[int]:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    """A token count: an integer, an integral float, or digits in a string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    elif isinstance(value, str) and value.strip().isdigit() and len(value.strip()) <= 12:
+        value = int(value.strip())
+    if not isinstance(value, int) or not (0 <= value < 10 ** 12):
         return None
     return value
 
@@ -82,9 +114,14 @@ def normalise_event(raw: Any, run_id: str, runtime: str, node_id: str) -> Tuple[
     """One pushed event in the store's shape, or ``(None, reason)``."""
     if not isinstance(raw, dict):
         return None, "event must be an object"
-    event_id = _clean_id(raw.get("id"))
-    if event_id is None:
-        return None, "id is required (a string of at most %d characters)" % MAX_ID_LEN
+    if raw.get("id") is None:
+        # Documented: the server fills a missing id. Such an event cannot be
+        # recognised on a retry, so a client that retries should send ids.
+        event_id = "evt_" + uuid.uuid4().hex
+    else:
+        event_id = _clean_id(raw.get("id"))
+        if event_id is None:
+            return None, "id must be a string of at most %d characters" % MAX_ID_LEN
     event_type = raw.get("event_type") or raw.get("type") or "event"
     if not isinstance(event_type, str):
         return None, "event_type must be a string"
@@ -142,17 +179,25 @@ class CustomRunsMixin:
             })
         return out
 
-    def _custom_run(self, run_id: str) -> Optional[dict]:
+    def _custom_run(self, run_id: str) -> Tuple[Optional[dict], Optional[str]]:
+        """``(run, None)``, or ``(None, runtime)`` when the id belongs to a
+        session this contract did not create, or ``(None, None)``."""
         rows = self._custom_run_rows(run_id)
-        marked = [r for r in rows if r["metadata"].get("custom_run")]
-        return (marked or rows or [None])[0]
+        for row in rows:
+            if row["metadata"].get("custom_run") is True:
+                return row, None
+        return None, (rows[0]["runtime"] if rows else None)
 
-    def query_custom_run(self, *, run_id: str) -> dict:
+    @staticmethod
+    def _custom_in_use(run_id: str, runtime: str) -> dict:
+        return {"ok": False, "error": "run_id_in_use", "run_id": run_id, "runtime": runtime}
+
+    def custom_run_get(self, *, run_id: str) -> dict:
         """The run and how many of its events are stored."""
-        run_id = _clean_id(run_id)
+        run_id = _clean_run_id(run_id)
         if run_id is None:
             return {"found": False, "error": "bad_run_id"}
-        run = self._custom_run(run_id)
+        run, _foreign = self._custom_run(run_id)
         if run is None:
             return {"found": False, "run_id": run_id}
         count = self._fetch(
@@ -161,130 +206,166 @@ class CustomRunsMixin:
         return {"found": True, "run": run, "event_count": int(count[0][0]) if count else 0}
 
     # ── writes ───────────────────────────────────────────────────────────
-    def _custom_run_write(self, run: dict) -> None:
-        self.ingest_session({
-            "session_id": run["run_id"], "agent_type": run["runtime"],
-            "node_id": run.get("node_id"), "started_at": run.get("started_at"),
-            "last_active_at": run.get("last_active_at"), "ended_at": run.get("ended_at"),
-            "status": run.get("status"), "metadata": run.get("metadata") or {},
-        })
+    def _custom_run_update(self, run: dict, assignments: str, params: list) -> None:
+        """Change named columns of the run's own row and nothing else. A full
+        session upsert would reset the totals and identity it does not own."""
+        from clawmetry.local_store import _txn
+        with self._write_lock:
+            with _txn(self._conn):
+                self._conn.execute(
+                    "UPDATE sessions SET " + assignments + ", updated_at = ?, content_hash = NULL"  # nosec B608 - fixed column lists from this module
+                    " WHERE agent_type = ? AND session_id = ?",
+                    params + [int(time.time() * 1000), run["runtime"], run["run_id"]])
+            hashes = getattr(self, "_session_hashes", None)
+            if isinstance(hashes, dict):
+                hashes.pop((run["runtime"], run["run_id"]), None)
 
     def custom_run_start(self, *, run_id: str, runtime: str = "custom",
                          node_id: str = "", metadata: Any = None,
                          started_at: Any = None) -> dict:
         """Open a run. Idempotent for the same runtime; refuses another one."""
-        run_id = _clean_id(run_id)
+        run_id = _clean_run_id(run_id)
         runtime = _clean_runtime(runtime)
         if run_id is None:
             return {"ok": False, "error": "bad_run_id"}
         if runtime is None:
             return {"ok": False, "error": "bad_runtime"}
-        existing = self._custom_run(run_id)
-        if existing is not None and existing["runtime"] != runtime:
-            return {"ok": False, "error": "run_exists_other_runtime",
-                    "run_id": run_id, "runtime": existing["runtime"]}
-        if existing is not None:
-            return {"ok": True, "created": False, "run": existing}
         started = _now_iso() if started_at is None else _iso(started_at)
         if not started:
             return {"ok": False, "error": "bad_started_at"}
-        meta = dict(metadata) if isinstance(metadata, dict) else {}
-        meta["custom_run"] = True
-        self._custom_run_write({
-            "run_id": run_id, "runtime": runtime, "node_id": node_id or None,
-            "started_at": started, "last_active_at": started, "ended_at": None,
-            "status": "active", "metadata": meta,
-        })
-        stored = self._custom_run(run_id)
+        with _LOCK:
+            existing, foreign = self._custom_run(run_id)
+            if foreign is not None:
+                return self._custom_in_use(run_id, foreign)
+            if existing is not None and existing["runtime"] != runtime:
+                return {"ok": False, "error": "run_exists_other_runtime",
+                        "run_id": run_id, "runtime": existing["runtime"]}
+            if existing is not None:
+                return {"ok": True, "created": False, "run": existing}
+            meta = dict(metadata) if isinstance(metadata, dict) else {}
+            meta["custom_run"] = True
+            self.ingest_session({
+                "session_id": run_id, "agent_type": runtime, "node_id": node_id or None,
+                "started_at": started, "last_active_at": started, "ended_at": None,
+                "status": "active", "metadata": meta,
+            })
+            stored, _ = self._custom_run(run_id)
         if stored is None:
             return {"ok": False, "error": "not_stored", "run_id": run_id}
         return {"ok": True, "created": True, "run": stored}
 
     def custom_run_append(self, *, run_id: str, events: Any, node_id: str = "",
                           runtime: str = "custom") -> dict:
-        """Store events for a run and report the ids that are durably there."""
-        run_id = _clean_id(run_id)
+        """Store events for a run and report the ids that are durably there.
+
+        ``ids`` were stored by this call and ``duplicates`` were already in
+        this run: both are confirmed. ``rejected`` were not stored.
+        """
+        run_id = _clean_run_id(run_id)
         if run_id is None:
             return {"ok": False, "error": "bad_run_id"}
         if not isinstance(events, list):
             return {"ok": False, "error": "events_must_be_a_list"}
         if len(events) > MAX_BATCH:
             return {"ok": False, "error": "batch_too_large", "limit": MAX_BATCH}
-        run = self._custom_run(run_id)
-        if run is None:
-            # Appending to a run that was never opened opens it, under the
-            # runtime the caller named. The run, once stored, decides.
-            started = self.custom_run_start(run_id=run_id, runtime=runtime, node_id=node_id)
-            if not started.get("ok"):
-                return started
-            run = started["run"]
-        resolved = run["runtime"]
-        node = node_id or run.get("node_id") or "node-local"
-        wanted: List[dict] = []
-        rejected: List[dict] = []
-        seen = set()
-        for index, raw in enumerate(events):
-            event, reason = normalise_event(raw, run_id, resolved, node)
-            if event is None:
-                rejected.append({"index": index, "reason": reason})
-            elif event["id"] in seen:
-                rejected.append({"index": index, "id": event["id"],
-                                 "reason": "id repeated in this batch"})
-            else:
-                seen.add(event["id"])
-                wanted.append(event)
-        ids = [event["id"] for event in wanted]
-        before = self._custom_event_ids(ids)
-        fresh = [event for event in wanted if event["id"] not in before]
-        if fresh:
-            self.ingest_many(fresh)
-            self.flush()
-        after = self._custom_event_ids(ids)
-        stored = [i for i in ids if i in after and i not in before]
-        for event in fresh:
-            if event["id"] not in after:
-                rejected.append({"id": event["id"], "reason": "not stored"})
-        if stored:
-            latest = max(e["ts"] for e in fresh if e["id"] in after)
-            if not run.get("last_active_at") or latest > run["last_active_at"]:
-                self._custom_run_write(dict(run, last_active_at=latest))
+        with _LOCK:
+            run, foreign = self._custom_run(run_id)
+            if foreign is not None:
+                return self._custom_in_use(run_id, foreign)
+            resolved = run["runtime"] if run else _clean_runtime(runtime)
+            if resolved is None:
+                return {"ok": False, "error": "bad_runtime"}
+            node = node_id or (run or {}).get("node_id") or "node-local"
+            wanted: List[dict] = []
+            rejected: List[dict] = []
+            seen = set()
+            for index, raw in enumerate(events):
+                event, reason = normalise_event(raw, run_id, resolved, node)
+                if event is None:
+                    rejected.append({"index": index, "reason": reason})
+                elif event["id"] in seen:
+                    rejected.append({"index": index, "id": event["id"],
+                                     "reason": "id repeated in this batch"})
+                else:
+                    seen.add(event["id"])
+                    wanted.append(event)
+            ids = [event["id"] for event in wanted]
+            before = self._custom_event_owners(ids)
+            mine = (run_id, resolved)
+            duplicates = [i for i in ids if before.get(i) == mine]
+            for i in ids:
+                if i in before and before[i] != mine:
+                    rejected.append({"id": i, "reason": "id already used by another run"})
+            fresh = [event for event in wanted if event["id"] not in before]
+            stored: List[str] = []
+            if fresh:
+                if run is None:
+                    # Appending to a run that was never opened opens it, but
+                    # only once there is something to store.
+                    opened = self.custom_run_start(
+                        run_id=run_id, runtime=resolved, node_id=node_id)
+                    if not opened.get("ok"):
+                        return opened
+                    run = opened["run"]
+                self.ingest_many(fresh)
+                self.flush()
+                after = self._custom_event_owners(ids)
+                for event in fresh:
+                    if after.get(event["id"]) == mine:
+                        stored.append(event["id"])
+                    else:
+                        rejected.append({"id": event["id"], "reason": "not stored"})
+            if stored:
+                latest = max(e["ts"] for e in fresh if e["id"] in stored)
+                self._custom_run_update(
+                    run, "last_active_at = CASE WHEN last_active_at IS NULL"
+                    " OR last_active_at < ? THEN ? ELSE last_active_at END",
+                    [latest, latest])
         return {
             "ok": True, "run_id": run_id, "runtime": resolved,
             "accepted": len(stored), "ids": stored,
-            "duplicates": [i for i in ids if i in before],
-            "rejected": rejected,
+            "duplicates": duplicates, "rejected": rejected,
         }
 
-    def _custom_event_ids(self, ids: List[str]) -> set:
-        found: set = set()
+    def _custom_event_owners(self, ids: List[str]) -> Dict[str, Tuple[str, str]]:
+        """``id -> (session_id, runtime)`` for the ids that are stored."""
+        found: Dict[str, Tuple[str, str]] = {}
         for offset in range(0, len(ids), 500):
             chunk = ids[offset:offset + 500]
             marks = ",".join("?" * len(chunk))
             rows = self._fetch(
-                f"SELECT id FROM events WHERE id IN ({marks})", chunk)  # nosec B608 - only "?" placeholders are interpolated
-            found.update(str(row[0]) for row in rows)
+                f"SELECT id, session_id, agent_type FROM events WHERE id IN ({marks})", chunk)  # nosec B608 - only "?" placeholders are interpolated
+            for row in rows:
+                found[str(row[0])] = (str(row[1]), str(row[2]))
         return found
 
     def custom_run_end(self, *, run_id: str, ended_at: Any = None,
                        status: str = "ended", metadata: Any = None) -> dict:
-        """Close the run on its own row. Never creates one."""
-        run_id = _clean_id(run_id)
+        """Close the run on its own row. Never creates one. Ending a run that
+        is already ended, without a new time, changes nothing."""
+        from clawmetry.local_store import _to_blob
+        run_id = _clean_run_id(run_id)
         if run_id is None:
             return {"ok": False, "error": "bad_run_id"}
-        run = self._custom_run(run_id)
-        if run is None:
-            return {"ok": False, "error": "run_not_found", "run_id": run_id}
         ended = _now_iso() if ended_at is None else _iso(ended_at)
         if not ended:
             return {"ok": False, "error": "bad_ended_at"}
-        meta = dict(run["metadata"])
-        if isinstance(metadata, dict):
-            meta.update(metadata)
-        meta["custom_run"] = True
-        self._custom_run_write(dict(
-            run, ended_at=ended, metadata=meta,
-            status=status if status in _END_STATES else "ended"))
-        stored = self._custom_run(run_id)
+        with _LOCK:
+            run, foreign = self._custom_run(run_id)
+            if foreign is not None:
+                return self._custom_in_use(run_id, foreign)
+            if run is None:
+                return {"ok": False, "error": "run_not_found", "run_id": run_id}
+            if run.get("ended_at") and ended_at is None:
+                return {"ok": True, "run": run, "already_ended": True}
+            meta = dict(run["metadata"])
+            if isinstance(metadata, dict):
+                meta.update(metadata)
+            meta["custom_run"] = True
+            self._custom_run_update(
+                run, "ended_at = ?, status = ?, metadata = ?",
+                [ended, status if status in _END_STATES else "ended", _to_blob(meta)])
+            stored, _ = self._custom_run(run_id)
         if stored is None or stored.get("ended_at") != ended:
             return {"ok": False, "error": "not_stored", "run_id": run_id}
         return {"ok": True, "run": stored}
