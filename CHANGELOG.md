@@ -1,5 +1,15 @@
 ## Unreleased
 
+### Fixed: preserve replay progress, deletion visibility and large session totals (#6976, #6979, #6980, #6981, #6982, #6985, #6986)
+
+- Read current OpenClaw SQLite activity alongside historical transcripts, with separate durable cursors and bounded replay pages. Keep named-agent ownership and privacy settings through replay and legacy content repair.
+- Validate the exact runtime and native profile before control dispatch. Keep unsupported or ambiguous ownership unavailable, and use only explicit configured Qwen billing routes.
+- Refresh cached event lists, aggregates and SpendFlow after committed pruning. Keep rollback and empty deletion behavior, and prevent an older concurrent read from repopulating deleted results.
+- Preserve large lifetime token totals with an atomic BIGINT migration that retains supported indexes and rolls back on unsupported dependencies. Keep per-runtime SpendFlow thinking-token conventions and response deduplication.
+- Accept absent optional startup arguments without changing environment precedence. Add restart-aware core capability identity for subsequent extension compatibility checks; this does not enable a new runtime protocol.
+- Require canonical encoded AES keys for new organization-key imports and compute their identifiers without historical passphrase derivation. Preserve existing ciphertext and fingerprints; historical key migration remains separate work.
+- Verified targeted regressions, independent source review, isolated OpenClaw ingest and restart, and migration compatibility on three DuckDB versions. Full runtime, hosted and physical-device qualification remain tracked separately.
+
 ### Fixed: protect session content and bind Cursor controls to the intended session (#6971, #6972, #6973)
 
 - Apply configured redaction to session titles, metadata and evaluation details before persistence and to legacy query projections. Repair older stored content through bounded daemon maintenance while preserving identifiers and explicit raw capture settings.
