@@ -825,6 +825,8 @@ _DAEMON_METHODS = frozenset({
     "query_cohort_sessions",
     "query_similar_sessions",
     "query_events",
+    # Periodic OTLP exporter: ingest-ordered page, oldest first (P-021).
+    "query_events_ingest_page",
     "query_improve_candidates",
     # Same rows as query_events with the two bulk ``data`` keys dropped
     # (content / tool_calls). The Cost-tab roll-ups scan 20k-50k events and

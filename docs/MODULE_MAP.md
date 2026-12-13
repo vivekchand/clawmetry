@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-381 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+383 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -311,6 +311,8 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/openclaw_sqlite.py` | medium | OpenClaw 2026.9.x SQLite transcript store -> JSONL mirror. |
 | `clawmetry/org_key.py` | small | The organisation key: one secret, shared by the people in one organisation. |
 | `clawmetry/otel_discovery.py` | medium | Find applications on this machine that already emit OpenTelemetry (#4784). |
+| `clawmetry/otel_export_cursor.py` | small | Durable position of the periodic OTLP exporter. |
+| `clawmetry/otel_export_store.py` | small | OtelExportStoreMixin for LocalStore. |
 | `clawmetry/otel_exporter.py` | medium | Outbound OTLP trace exporter for ClawMetry. |
 | `clawmetry/otel_openclaw.py` | small | Free OpenClaw exporter compatibility, independent of configured service name. |
 | `clawmetry/otel_profiles.py` | medium | OTel runtime profiles — the seam between the generic OTLP receiver and runtime-specific knowledge (WO-57). |

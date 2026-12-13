@@ -52,8 +52,9 @@ class _FakeStore:
     def query_sessions(self, **kwargs):
         return self._sessions
 
-    def query_events(self, **kwargs):
-        return self._events
+    def query_events_ingest_page(self, after_created_at=0, after_id="", **kwargs):
+        rows = [dict(e, created_at=i + 1) for i, e in enumerate(self._events)]
+        return [r for r in rows if (r["created_at"], r["id"]) > (after_created_at, after_id)]
 
 
 SESSION = {
@@ -86,12 +87,13 @@ def collector():
 
 
 @pytest.fixture
-def wired(monkeypatch, collector):
+def wired(monkeypatch, collector, tmp_path):
     import clawmetry.local_store as ls
 
     store = _FakeStore([SESSION], [TOOL_EVENT])
     monkeypatch.setattr(ls, "get_store", lambda **kw: store)
-    monkeypatch.setattr(oe, "_last_watermark", None)
+    monkeypatch.setenv("CLAWMETRY_HOME", str(tmp_path))
+    monkeypatch.setattr(oe, "_positions", {})
     return collector
 
 
@@ -142,7 +144,9 @@ def test_flush_emits_wellformed_spans(wired):
 
 def test_trace_ids_are_deterministic_across_flushes(wired):
     oe._flush_once(wired.endpoint, {})
-    oe._last_watermark = None  # simulate a restart re-exporting the window
+    # Simulate re-exporting the window: forget the position in memory and on disk.
+    oe._positions.clear()
+    oe._cursor.save(oe._cursor.key("env", wired.endpoint), oe._cursor.START)
     oe._flush_once(wired.endpoint, {})
     first, second = wired.payloads
     span_a = first["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
@@ -151,9 +155,10 @@ def test_trace_ids_are_deterministic_across_flushes(wired):
     assert span_a["spanId"] == span_b["spanId"]
 
 
-def test_watermark_advances_past_exported_rows(wired):
+def test_cursor_advances_past_exported_rows(wired):
     oe._flush_once(wired.endpoint, {})
-    assert oe._last_watermark == "2026-07-30T10:05:00+00:00"
+    assert oe._cursor.load(oe._cursor.key("env", wired.endpoint)) == (1, "ev-1")
+    assert oe._flush_once(wired.endpoint, {}) == 0
 
 
 def test_start_exporter_scopes(monkeypatch, tmp_path):
