@@ -207,7 +207,7 @@ def test_catalog_alias_flag_false_for_canonical_keys(ent):
         assert by_id[fid]["alias"] is False, fid
 
 
-def test_catalog_alias_keys_live_inside_pro_only(ent):
+def test_catalog_alias_keys_live_inside_a_paid_bucket(ent):
     """Every alias key must exist in a paid bucket — otherwise the flag
     advertises a row that ``allows_feature`` won't actually unlock. The two
     the Starter card sells sit in Starter; the alert pair stays Pro."""

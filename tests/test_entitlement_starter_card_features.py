@@ -104,6 +104,7 @@ def test_the_catalogue_reports_starter_as_the_minimum_tier(ent, feature):
 def test_grace_mode_is_unchanged(monkeypatch, tmp_path):
     """Fail open on entitlement: with enforcement off every feature passes."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("CLAWMETRY_ENFORCE", raising=False)
     import clawmetry.entitlements as e
 

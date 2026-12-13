@@ -22,7 +22,7 @@ Total: **5 PRs, 58 new tests, all green locally, all green in CI.**
 | /pricing line | Where it lives |
 |---|---|
 | Free: 7-day retention | `_TIER_RETENTION_DAYS[OSS] = 7`, enforced by retention-prune thread |
-| Starter: multi-runtime, fleet, cloud sync, all channels, approval queue, budget limits, per-runtime health timeline | `STARTER_FEATURES` (7 keys); existing route gates |
+| Starter: multi-runtime, fleet, cloud sync, all channels, approval queue, budget limits, per-runtime health timeline, anomaly detection, cost optimizer | `STARTER_FEATURES` (9 keys); existing route gates |
 | Starter: 30-day retention | `_TIER_RETENTION_DAYS[CLOUD_STARTER] = 30` |
 | Pro: per-run waste flags + compare, error triage, Self-Evolve, asset registry, eval suite, tool policy | `PRO_ONLY_FEATURES`; routes/selfevolve.py + routes/assets.py gated |
 | Pro: OTel export to Datadog / Grafana / Honeycomb | `clawmetry/otel_push.py` + `/api/otel/export` (pull) + `/api/otel/push/flush` (push) |

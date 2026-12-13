@@ -167,7 +167,7 @@ def test_cost_optimizer_endpoint_returns_402_when_enforced(enforce, path):
         assert body["error"] == "upgrade_required"
         assert body["feature"] == "cost_optimizer"
         # Starter feature — required_tier must be TIER_CLOUD_STARTER so the
-        # paywall CTA routes users to the right plan (not Starter, not
+        # paywall CTA routes users to the right plan (not Pro, not
         # Enterprise).
         assert body["required_tier"] == enforce.TIER_CLOUD_STARTER
         # ``tier`` reflects the caller's current tier so the UI can render

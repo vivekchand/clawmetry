@@ -1584,6 +1584,8 @@ jobs:
             tests/test_entitlement*.py \
             tests/test_entitlements*.py \
             tests/test_entitlement_has_capacity_batch.py \
+            tests/test_anomaly_detection_route_gates.py \
+            tests/test_cost_optimizer_route_gates.py \
             tests/test_required_tier_canonical.py \
             tests/test_tier_catalog.py \
             tests/test_tier_cli.py \
