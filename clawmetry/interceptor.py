@@ -246,7 +246,12 @@ def _is_llm_url(url: str) -> bool:
     # Azure OpenAI lives on a customer-named resource host (#5936), so it
     # cannot be a fixed pattern; the parser also requires the /openai/ path.
     from clawmetry.providers_pricing import parse_azure_openai_url
-    return parse_azure_openai_url(url) is not None
+    if parse_azure_openai_url(url) is not None:
+        return True
+    # An OpenAI-compatible endpoint on a host declared in the compatibility
+    # contract or named by the user (clawmetry/interceptor_endpoints.py).
+    from clawmetry import interceptor_endpoints
+    return interceptor_endpoints.match(url) is not None
 
 
 def _is_tts_url(url: str) -> bool:
@@ -312,6 +317,10 @@ def _detect_provider(url: str) -> str:
         return "google"
     if "openrouter.ai" in url_lower:
         return "openrouter"
+    from clawmetry import interceptor_endpoints
+    compatible = interceptor_endpoints.match(url)
+    if compatible is not None:
+        return compatible["provider"]
     return "unknown"
 
 
@@ -481,7 +490,15 @@ def _build_event(
         azure = parse_azure_openai_url(url)
     # An Azure deployment name says nothing about the model behind it, so with
     # no model reported there is no rate to estimate from (#5936).
+    from clawmetry import interceptor_endpoints
+    compatible = None if azure is not None else interceptor_endpoints.match(url)
+    if compatible is not None and provider != compatible["provider"]:
+        compatible = None  # one of the named providers claimed this URL first
     if azure is not None and not model:
+        cost = None
+    elif compatible is not None:
+        # Someone else's endpoint serving a model by name: the vendor's list
+        # price for that name is not this endpoint's price. Unknown, not zero.
         cost = None
     elif not usage_reported:
         cost = None  # no usage from the provider: unknown, never zero
@@ -509,6 +526,8 @@ def _build_event(
         event["endpoint_host"] = azure["resource"]
         if azure.get("deployment"):
             event["deployment"] = azure["deployment"]
+    if compatible is not None:
+        event["endpoint_host"] = compatible["host"]
     via_gateway = _inside_litellm_proxy()
     if via_gateway:
         # This process IS a LiteLLM proxy, so this call is the upstream leg of

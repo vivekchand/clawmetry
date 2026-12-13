@@ -178,6 +178,30 @@ class HttpxUsage(unittest.TestCase):
         self.assertIs(event["usage_reported"], False)
         self.assertNotIn("cost_usd", event)
 
+    def test_compatible_endpoint_is_a_model_call_sync_and_async(self):
+        """P-048: an OpenAI-compatible host from the compatibility contract."""
+        url = "https://platform.openinfer.io/v1/chat/completions"
+        body = json.dumps({"model": "llama-3.3-70b", "usage": {
+            "prompt_tokens": 310, "completion_tokens": 42}}).encode()
+        reply = _client(_Sync([body])).post(url, json={"model": "llama-3.3-70b"})
+        self.assertEqual(reply.content, body)
+
+        async def go():
+            transport = httpx.MockTransport(
+                lambda request: httpx.Response(200, stream=_Async(pieces(CHAT_STREAM, 9))))
+            async with httpx.AsyncClient(transport=transport) as client:
+                async with client.stream("POST", url, json={"model": "m", "stream": True}) as r:
+                    return b"".join([chunk async for chunk in r.aiter_raw()])
+
+        self.assertEqual(asyncio.run(go()), CHAT_STREAM)
+        whole, streamed = self.events()
+        for event in (whole, streamed):
+            self.assertEqual(event["provider"], "openinfer")
+            self.assertEqual(event["endpoint_host"], "platform.openinfer.io")
+            self.assertNotIn("cost_usd", event)
+        self.assertEqual((whole["input_tokens"], whole["output_tokens"]), (310, 42))
+        self.assertEqual((streamed["input_tokens"], streamed["output_tokens"]), (120, 30))
+
     def test_async_stream_is_untouched_and_accounted(self):
         chunks = pieces(ANTHROPIC_STREAM, 9)
         inner = _Async(chunks)
