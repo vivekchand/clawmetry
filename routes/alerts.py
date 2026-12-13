@@ -1096,23 +1096,52 @@ def api_agent_budget_get(agent_id):
 def api_agent_budget_put(agent_id):
     """Upsert a per-agent budget override row.
 
-    Body: ``{"daily_limit_usd": 5.0, "monthly_limit_usd": 100.0}``.
-    Either field may be omitted (or null) to fall back to global on that
-    side. Non-numeric inputs are rejected."""
+    Body: ``{"daily_limit_usd": 5.0, "monthly_limit_usd": 100.0}``
+    (``daily_usd`` / ``monthly_usd`` are accepted as the same fields).
+    A field set to null falls back to global on that side; a field the
+    body does not name keeps its stored value. The body must name at least one of them: a body with no budget
+    field used to be accepted and stored as "no limit on either side",
+    which silently removed an existing budget. Non-numeric, non-finite and
+    conflicting inputs are rejected."""
+    import math
     import dashboard as _d
     if not agent_id:
         return jsonify({"ok": False, "error": "agent_id required"}), 400
-    data = request.get_json(silent=True) or {}
-    raw_daily = data.get("daily_limit_usd")
-    raw_monthly = data.get("monthly_limit_usd")
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
+
+    def _pick(name, alias):
+        """The value sent for one side, under either spelling."""
+        if name in data and alias in data and data[name] != data[alias]:
+            return None, f"{name} and {alias} disagree; send one"
+        return data.get(name, data.get(alias)), None
+
+    names = ("daily_limit_usd", "daily_usd", "monthly_limit_usd", "monthly_usd")
+    if not any(key in data for key in names):
+        return jsonify({
+            "ok": False,
+            "error": "no budget field in the body; nothing was changed",
+            "fields": ["daily_limit_usd", "monthly_limit_usd"],
+        }), 400
+    raw_daily, err = _pick("daily_limit_usd", "daily_usd")
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    raw_monthly, err = _pick("monthly_limit_usd", "monthly_usd")
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
 
     def _norm(v, name):
         if v is None or v == "":
             return None, None
+        if isinstance(v, bool):
+            return None, f"{name} must be a number"
         try:
             f = float(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None, f"{name} must be a number"
+        if not math.isfinite(f):
+            return None, f"{name} must be a finite number"
         if f < 0:
             return None, f"{name} must be >= 0"
         return f, None
@@ -1123,6 +1152,14 @@ def api_agent_budget_put(agent_id):
     monthly, err = _norm(raw_monthly, "monthly_limit_usd")
     if err:
         return jsonify({"ok": False, "error": err}), 400
+    # A side the body does not name keeps what is stored. The store's
+    # upsert writes both columns, so passing None for an unnamed side used
+    # to clear it: {"daily_usd": 7} removed an existing monthly limit.
+    existing = _d._get_agent_budget(agent_id) or {}
+    if not any(k in data for k in ("daily_limit_usd", "daily_usd")):
+        daily = existing.get("daily_limit_usd")
+    if not any(k in data for k in ("monthly_limit_usd", "monthly_usd")):
+        monthly = existing.get("monthly_limit_usd")
     ok = _d._set_agent_budget(
         agent_id, daily_limit_usd=daily, monthly_limit_usd=monthly
     )
