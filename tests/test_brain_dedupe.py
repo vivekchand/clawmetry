@@ -225,3 +225,66 @@ def test_appjs_provenance_pill_unwraps_sender_object():
     fn = js.split("function _provenancePillHtml", 1)[1][:2500]
     assert "typeof senderVal === 'object'" in fn
     assert ".name || senderVal.username" in fn
+
+
+def test_collapse_mixed_aware_and_naive_timestamps():
+    rows = [
+        {
+            "id": "r-aware",
+            "session_id": _SID,
+            "ts": "2026-07-31T15:48:42.000Z",
+            "event_type": "assistant",
+            "cost_usd": 0.05,
+            "data": {"type": "assistant", "content": _REPLY},
+        },
+        {
+            "id": "r-naive",
+            "session_id": _SID,
+            "ts": "2026-07-31T15:48:41.000",
+            "event_type": "model.completed",
+            "cost_usd": 0.0,
+            "data": {"type": "model.completed", "completionText": _REPLY},
+        },
+        {
+            "id": "other-1",
+            "session_id": "other-session",
+            "ts": "2026-07-31T15:49:00.000Z",
+            "event_type": "assistant",
+            "cost_usd": 0.02,
+            "data": {"type": "assistant", "content": "Another message long enough to trigger pass one dedup!"},
+        },
+        {
+            "id": "other-2",
+            "session_id": "other-session",
+            "ts": "2026-07-31T15:49:01.000Z",
+            "event_type": "model.completed",
+            "cost_usd": 0.0,
+            "data": {"type": "model.completed", "completionText": "Another message long enough to trigger pass one dedup!"},
+        },
+    ]
+    out = collapse_duplicate_brain_rows(rows)
+    ids = [r["id"] for r in out]
+    assert ids == ["r-aware", "other-1"], ids
+
+
+def test_collapse_mixed_aware_and_missing_timestamp():
+    rows = [
+        {
+            "id": "r-aware",
+            "session_id": _SID,
+            "ts": "2026-07-31T15:48:42.000Z",
+            "event_type": "assistant",
+            "cost_usd": 0.05,
+            "data": {"type": "assistant", "content": _REPLY},
+        },
+        {
+            "id": "r-missing",
+            "session_id": _SID,
+            "ts": "",
+            "event_type": "model.completed",
+            "cost_usd": 0.0,
+            "data": {"type": "model.completed", "completionText": _REPLY},
+        },
+    ]
+    out = collapse_duplicate_brain_rows(rows)
+    assert [r["id"] for r in out] == ["r-aware"]

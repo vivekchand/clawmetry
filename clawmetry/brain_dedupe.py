@@ -100,10 +100,15 @@ def collapse_events(items, *, get_src, get_session, get_detail, get_time,
 
 
 def _collapse(items, get_src, get_session, get_detail, get_time, get_richness):
+    min_ts = _dt.datetime.min.replace(tzinfo=_dt.timezone.utc)
+
     def _parse(it):
         try:
             ts = get_time(it) or ""
-            return _dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            parsed = _dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return parsed.replace(tzinfo=_dt.timezone.utc)
+            return parsed.astimezone(_dt.timezone.utc)
         except Exception:
             return None
 
@@ -117,7 +122,7 @@ def _collapse(items, get_src, get_session, get_detail, get_time, get_richness):
         for evs in groups.values():
             if len(evs) < 2:
                 continue
-            ordered = sorted(evs, key=lambda e: (_parse(e) or _dt.datetime.min))
+            ordered = sorted(evs, key=lambda e: (_parse(e) or min_ts))
             cluster = [ordered[0]]
             clusters = [cluster]
             for prev, cur in zip(ordered, ordered[1:]):
