@@ -3,7 +3,7 @@
 ### Fixed: preserve replay progress, deletion visibility and large session totals (#6976, #6979, #6980, #6981, #6982, #6985, #6986)
 
 - Read current OpenClaw SQLite activity alongside historical transcripts, with separate durable cursors and bounded replay pages. Keep named-agent ownership and privacy settings through replay and legacy content repair.
-- Validate the exact runtime and native profile before control dispatch. Keep unsupported or ambiguous ownership unavailable, and use only explicit configured Qwen billing routes.
+- Validate the OpenClaw runtime and native profile before control dispatch. Keep unsupported or ambiguous ownership unavailable, and use only explicit configured Qwen billing routes.
 - Refresh cached event lists, aggregates and SpendFlow after committed pruning. Keep rollback and empty deletion behavior, and prevent an older concurrent read from repopulating deleted results.
 - Preserve large lifetime token totals with an atomic BIGINT migration that retains supported indexes and rolls back on unsupported dependencies. Keep per-runtime SpendFlow thinking-token conventions and response deduplication.
 - Accept absent optional startup arguments without changing environment precedence. Add restart-aware core capability identity for subsequent extension compatibility checks; this does not enable a new runtime protocol.
