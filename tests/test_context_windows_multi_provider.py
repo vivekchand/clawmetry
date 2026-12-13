@@ -187,3 +187,48 @@ def test_gpt_4_1_mini_is_not_shadowed_into_the_4o_window():
     assert resolve_context_window("gpt-4.1-mini").tokens == 1_000_000
     # ...while 4o-mini keeps its own, genuinely smaller window.
     assert resolve_context_window("gpt-4o-mini").tokens == 128_000
+
+
+def test_short_and_digit_patterns_do_not_false_match_substrings():
+    # "o1" and "o3" must not steal unrelated models/deployments that contain
+    # "pro1", "demo1", "studio3", or "proto3".
+    cw_pro1 = resolve_context_window("google/gemini-pro1.5")
+    assert cw_pro1.tokens == 1_000_000 and cw_pro1.family == "google"
+
+    cw_demo1 = resolve_context_window("azure/demo1/gemini-1.5-pro")
+    assert cw_demo1.tokens == 2_000_000 and cw_demo1.family == "google"
+
+    cw_studio3 = resolve_context_window("azure/studio3/deepseek-chat")
+    assert cw_studio3.tokens == 128_000 and cw_studio3.family == "deepseek"
+
+    cw_proto3 = resolve_context_window("vllm/proto3-70b")
+    assert cw_proto3.source == "default" and cw_proto3.family == ""
+
+    # Digit-ending patterns must not match longer numeric tokens.
+    cw_1106 = resolve_context_window("gpt-4-1106-preview")
+    assert cw_1106.matched != "GPT-4.1" and cw_1106.tokens != 1_000_000
+
+    cw_llama30 = resolve_context_window("llama-30b")
+    assert cw_llama30.source == "default"
+
+    cw_claude2025 = resolve_context_window("claude-20250514")
+    assert cw_claude2025.tokens == 200_000
+
+    # Real o1/o3 identifiers still match even after a false-prefix segment.
+    cw_real_o1 = resolve_context_window("co1/o1-mini")
+    assert cw_real_o1.tokens == 128_000 and cw_real_o1.family == "openai"
+    cw_real_o3 = resolve_context_window("openai/o3-2025-04-16")
+    assert cw_real_o3.tokens == 200_000 and cw_real_o3.family == "openai"
+
+
+def test_observed_tokens_handles_infinity_nan_bool_and_large_integers():
+    for bad in (float("inf"), float("-inf"), float("nan"), True, False):
+        cw = resolve_context_window("gpt-5", bad)  # type: ignore[arg-type]
+        assert cw.tokens == 400_000 and cw.source == "model_table"
+
+    # Integer tier rounding must not overflow or lose precision on huge ints.
+    huge = 10**40 + 1
+    cw_huge = resolve_context_window("gpt-5", huge)
+    assert cw_huge.source == "observed_floor"
+    assert cw_huge.tokens >= huge
+    assert cw_huge.tokens % 2_000_000 == 0

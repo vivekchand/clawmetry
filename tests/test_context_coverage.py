@@ -157,3 +157,36 @@ def test_empty_store_returns_empty_rows_without_raising(store):
     out = store.query_context_coverage()
     assert out["runtimes"] == []
     assert out["summary"]["runtimes"] == 0
+
+
+def test_declared_support_and_verdict_guard_whitespace_bool_and_bad_counts():
+    assert cc.declared_support("  Cursor  ", " UTILIZATION ") is False
+    assert cc.declared_support("  codex ", " Compaction ") is False
+    assert cc.verdict("codex", "compaction", True) == "unsupported"  # type: ignore[arg-type]
+    assert cc.verdict("codex", "compaction", None) == "unsupported"  # type: ignore[arg-type]
+    assert cc.verdict("codex", "compaction", float("inf")) == "unsupported"  # type: ignore[arg-type]
+    assert cc.explain("codex", " COMPACTION ", " UNSUPPORTED ") != ""
+
+
+def test_summarise_handles_none_rows_and_null_signal_cells():
+    assert cc.summarise(None)["runtimes"] == 0  # type: ignore[arg-type]
+    rows = [
+        None,
+        "bad",
+        {
+            "runtime": "openclaw",
+            "compaction": None,
+            "utilization": {"verdict": "observed"},
+            "overflow": {"verdict": "observed"},
+        },
+        {
+            "runtime": "codex",
+            "compaction": {"verdict": "unsupported"},
+            "utilization": {"verdict": "observed"},
+            "overflow": {"verdict": "observed"},
+        },
+    ]
+    out = cc.summarise(rows)  # type: ignore[arg-type]
+    assert out["runtimes"] == 2
+    assert out["fully_observable"] == 1
+    assert out["partially_observable"] == 1
