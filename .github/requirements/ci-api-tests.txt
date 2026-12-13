@@ -1,16 +1,17 @@
 # Hash-pinned install set for ci.yml's api-tests matrix job.
 #
-# Direct requirements: flask pytest requests waitress
+# Direct requirements: duckdb flask pytest requests waitress
 #
 # Used by the `api-tests` job in ci.yml, which boots dashboard.py and runs
 # tests/test_api.py against it. That job was the last one in ci.yml still
 # resolving its dependencies at job start: every run took whatever the index
 # served that minute, in the job that decides whether this repo's HTTP
-# surface works. The four names above are exactly what the previous line
-# asked for -- flask and waitress to boot the dashboard, pytest to run the
-# suite, requests because tests/conftest.py imports it at module scope and
-# collection fails without it. Nothing is added and nothing is dropped, so
-# no cell's behaviour changes.
+# surface works. Flask and waitress boot the dashboard, pytest runs the
+# suite, and requests is imported by tests/conftest.py at collection. DuckDB
+# is also required by the Assessment privacy job, which shares this set
+# and exercises the actual persistence and legacy-content repair boundary.
+# DuckDB uses 1.4.4 below Python 3.11 (1.4.5 is excluded by setup.py) and
+# 2.0.1 on Python 3.11+, matching its declared interpreter requirements.
 #
 # WHY THIS FILE CARRIES ENVIRONMENT MARKERS, and no other set here does.
 #
@@ -266,6 +267,64 @@ colorama==0.4.6 ; sys_platform == 'win32' \
 exceptiongroup==1.3.1 ; python_full_version < '3.11' \
     --hash=sha256:8b412432c6055b0b7d14c310000ae93352ed6754f70fa8f7c34141f91c4e3219 \
     --hash=sha256:a7a39a3bd276781e98394987d3a5701d0c4edffb633bb7a5144577f82c773598
+duckdb==1.4.4 ; python_full_version < '3.11' \
+    --hash=sha256:0509b39ea7af8cff0198a99d206dca753c62844adab54e545984c2e2c1381616 \
+    --hash=sha256:0d636ceda422e7babd5e2f7275f6a0d1a3405e6a01873f00d38b72118d30c10b \
+    --hash=sha256:1af6e76fe8bd24875dc56dd8e38300d64dc708cd2e772f67b9fbc635cc3066a3 \
+    --hash=sha256:1f8d55843cc940e36261689054f7dfb6ce35b1f5b0953b0d355b6adb654b0d52 \
+    --hash=sha256:25874f8b1355e96178079e37312c3ba6d61a2354f51319dae860cf21335c3a20 \
+    --hash=sha256:337f8b24e89bc2e12dadcfe87b4eb1c00fd920f68ab07bc9b70960d6523b8bc3 \
+    --hash=sha256:452c5b5d6c349dc5d1154eb2062ee547296fcbd0c20e9df1ed00b5e1809089da \
+    --hash=sha256:453b115f4777467f35103d8081770ac2f223fb5799178db5b06186e3ab51d1f2 \
+    --hash=sha256:47dd4162da6a2be59a0aef640eb08d6360df1cf83c317dcc127836daaf3b7f7c \
+    --hash=sha256:49123b579e4a6323e65139210cd72dddc593a72d840211556b60f9703bda8526 \
+    --hash=sha256:4c25d5b0febda02b7944e94fdae95aecf952797afc8cb920f677b46a7c251955 \
+    --hash=sha256:50f2eb173c573811b44aba51176da7a4e5c487113982be6a6a1c37337ec5fa57 \
+    --hash=sha256:53cd6423136ab44383ec9955aefe7599b3fb3dd1fe006161e6396d8167e0e0d4 \
+    --hash=sha256:5536eb952a8aa6ae56469362e344d4e6403cc945a80bc8c5c2ebdd85d85eb64b \
+    --hash=sha256:59c8d76016dde854beab844935b1ec31de358d4053e792988108e995b18c08e7 \
+    --hash=sha256:5ba684f498d4e924c7e8f30dd157da8da34c8479746c5011b6c0e037e9c60ad2 \
+    --hash=sha256:5cdc4126ec925edf3112bc656ac9ed23745294b854935fa7a643a216e4455af6 \
+    --hash=sha256:5e1933fac5293fea5926b0ee75a55b8cfe7f516d867310a5b251831ab61fe62b \
+    --hash=sha256:6703dd1bb650025b3771552333d305d62ddd7ff182de121483d4e042ea6e2e00 \
+    --hash=sha256:6792ca647216bd5c4ff16396e4591cfa9b4a72e5ad7cdd312cec6d67e8431a7c \
+    --hash=sha256:6cb357cfa3403910e79e2eb46c8e445bb1ee2fd62e9e9588c6b999df4256abc1 \
+    --hash=sha256:6fb1225a9ea5877421481d59a6c556a9532c32c16c7ae6ca8d127e2b878c9389 \
+    --hash=sha256:707530f6637e91dc4b8125260595299ec9dd157c09f5d16c4186c5988bfbd09a \
+    --hash=sha256:7df7351328ffb812a4a289732f500d621e7de9942a3a2c9b6d4afcf4c0e72526 \
+    --hash=sha256:7eec0bf271ac622e57b7f6554a27a6e7d1dd2f43d1871f7962c74bcbbede15ba \
+    --hash=sha256:8097201bc5fd0779d7fcc2f3f4736c349197235f4cb7171622936343a1aa8dbf \
+    --hash=sha256:8bba52fd2acb67668a4615ee17ee51814124223de836d9e2fdcbc4c9021b3d3c \
+    --hash=sha256:8e5c2d8a0452df55e092959c0bfc8ab8897ac3ea0f754cb3b0ab3e165cd79aff \
+    --hash=sha256:a3c8542db7ffb128aceb7f3b35502ebaddcd4f73f1227569306cc34bad06680c \
+    --hash=sha256:b297eff642503fd435a9de5a9cb7db4eccb6f61d61a55b30d2636023f149855f \
+    --hash=sha256:bf138201f56e5d6fc276a25138341b3523e2f84733613fc43f02c54465619a95 \
+    --hash=sha256:c65d15c440c31e06baaebfd2c06d71ce877e132779d309f1edf0a85d23c07e92 \
+    --hash=sha256:c9566a4ed834ec7999db5849f53da0a7ee83d86830c33f471bf0211a1148ca12 \
+    --hash=sha256:cd1be3d48577f5b40eb9706c6b2ae10edfe18e78eb28e31a3b922dcff1183597 \
+    --hash=sha256:d0440f59e0cd9936a9ebfcf7a13312eda480c79214ffed3878d75947fc3b7d6d \
+    --hash=sha256:d525de5f282b03aa8be6db86b1abffdceae5f1055113a03d5b50cd2fb8cf2ef8 \
+    --hash=sha256:ddcfd9c6ff234da603a1edd5fd8ae6107f4d042f74951b65f91bc5e2643856b3 \
+    --hash=sha256:e041f2fbd6888da090eca96ac167a7eb62d02f778385dd9155ed859f1c6b6dc8 \
+    --hash=sha256:e870a441cb1c41d556205deb665749f26347ed13b3a247b53714f5d589596977 \
+    --hash=sha256:f28a18cc790217e5b347bb91b2cab27aafc557c58d3d8382e04b4fe55d0c3f66 \
+    --hash=sha256:fb94de6d023de9d79b7edc1ae07ee1d0b4f5fa8a9dcec799650b5befdf7aafec
+duckdb==2.0.1 ; python_full_version >= '3.11' \
+    --hash=sha256:13b30d7a5894eba65b13692d7527c6ab34272ac356c9048bf5c6546bc3c8595e \
+    --hash=sha256:39ffeb136abed770a496e5592a464f18a07b1543e7ddb1ff6453215e179f1647 \
+    --hash=sha256:4c70c88a9cfb4dc6d4b1892da39a2974e6b51b67845cc12e192a99ec4e41b211 \
+    --hash=sha256:5b3f493140e35b75298ee0fc606d98e3065e8601e64fe81b09326de7a6fd68e0 \
+    --hash=sha256:6034635ec5da2d204e671858287aba90b9174d3e2773db6680f939cbfb810683 \
+    --hash=sha256:67a7dab509897ec1f1d46283783edb8fdc005f02fde6e263fb77a8a3bf7f1b85 \
+    --hash=sha256:68ff6c4ff3dda16762019db0591ee775954094c266f99e16212884a4e656009d \
+    --hash=sha256:7e4ea6aa02ce732d589a2b30daea79c3ea4f1515b6d05ede93fe687007aaf62b \
+    --hash=sha256:8d6ed58d7cd42d7f2afafa0c9900cd7842d07d7bd7c1f6a2f9e7fdb5dffda756 \
+    --hash=sha256:ba06918b64d4061bd9ed722dc10adf66f9a10f96426e2403db93a36f590ba3dc \
+    --hash=sha256:c73e8f28853c66d0590ec1bd35ee6ef837ccd50fa4b429149f79ec57e0f0556a \
+    --hash=sha256:dd8961476eb9e048d1e784eb6bad7aad39304d72b4e4fd8c021f1863b7ee6425 \
+    --hash=sha256:eb32b389d99d14cbbec4c110f58237c77eacefc65ef6f737619f413c97a91a77 \
+    --hash=sha256:f8c5bf863b967ee1fa9b068d1a048c9a3b4b11ad8c17d57df70cd50b67334a10 \
+    --hash=sha256:f9458590d4f88d3c862393e3f709c097dc61dcb68533cc895b5d91545736bed6
 flask==3.1.3 \
     --hash=sha256:0ef0e52b8a9cd932855379197dd8f94047b359ca0a78695144304cb45f87c9eb \
     --hash=sha256:f4bcbefc124291925f1a26446da31a5178f9483862233b23c0c96a20701f670c
