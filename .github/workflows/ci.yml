@@ -43,7 +43,7 @@ jobs:
       - name: Install locked test dependencies
         run: pip install --require-hashes -r .github/requirements/ci-api-tests.txt
       - name: Verify mandatory masking and local restoration
-        run: python -m pytest tests/test_assessment_privacy.py tests/test_redaction_pii.py tests/test_session_content_redaction.py tests/test_empty_heartbeat_contract.py -q --tb=short
+        run: python -m pytest tests/test_assessment_privacy.py tests/test_redaction_pii.py tests/test_session_content_redaction.py tests/test_empty_heartbeat_contract.py tests/test_device_pairing_privacy.py -q --tb=short
 
   # The v2 React bundle is built from source into the published wheel, but
   # until this job existed that build ran ONLY in publish.yml and
@@ -1021,8 +1021,8 @@ jobs:
       - name: The sync cycle isolates every ingest call
         run: python3 -m pytest tests/test_sync_cycle_fault_isolation.py -q
 
-      - name: Billing route identity and device diagnostics preserve source boundaries
-        run: python3 -m pytest tests/test_billing_detection.py tests/test_billing_route_identity.py tests/test_device_pairing_privacy.py -q
+      - name: Billing route identity preserves source boundaries
+        run: python3 -m pytest tests/test_billing_detection.py tests/test_billing_route_identity.py -q
 
       - name: Portable system uptime, memory, and CPU helpers
         run: python3 -m pytest tests/test_uptime_portable.py -q
