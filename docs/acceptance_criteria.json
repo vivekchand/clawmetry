@@ -3389,6 +3389,12 @@
       "doc": "Promise repair",
       "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
       "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Use an authoritative runtime/job identity for every schedule operation. Implement supported native Hermes management or explicitly refuse it; never send an operation to another runtime. Test identical job IDs on two runtimes, ownership, missing capability, and safe create/update/run/delete against disposable jobs."
+    },
+    {
+      "id": "AC-PROM-008.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Carry rate provenance and priced coverage through storage, totals, alerts, budgets and exports. Keep unknown unpriceable unless a distinct baseline estimate is explicitly selected and labeled; never call a generic fallback a known model rate."
     }
   ]
 }

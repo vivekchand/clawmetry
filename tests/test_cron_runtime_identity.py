@@ -10,6 +10,14 @@ from clawmetry import sync
 import routes.crons as crons
 
 
+@pytest.fixture(autouse=True)
+def current_sync_module(monkeypatch):
+    # Other store tests reimport this module. Patch the same live module that
+    # the HTTP handlers import, rather than a detached collection-time object.
+    import importlib
+    monkeypatch.setitem(globals(), "sync", importlib.import_module("clawmetry.sync"))
+
+
 @pytest.mark.parametrize("path,body", [
     ("/api/cron/run", {"jobId": "same-id"}),
     ("/api/cron/toggle", {"jobId": "same-id"}),

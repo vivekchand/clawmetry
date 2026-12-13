@@ -8986,20 +8986,26 @@ def _detect_billing_qwen(home: Path) -> dict:
     qdir = home / ".qwen"
     s = _bm_read_json(qdir / "settings.json")
     sel = ""
-    base_urls = ""
     if isinstance(s, dict):
-        try:
-            sel = str(((s.get("security") or {}).get("auth") or {}).get("selectedType") or "").lower()
-        except Exception:
-            sel = ""
-        try:
-            base_urls = json.dumps(s.get("modelProviders") or s).lower()
-        except Exception:
-            base_urls = ""
-    if "coding.dashscope.aliyuncs.com" in base_urls or "coding.dashscope.aliyuncs.com" in str(_bm_env("OPENAI_BASE_URL")).lower():
-        return _bm("subscription", tier_key="default_qwen_coding_plan")
+        security = s.get("security", {})
+        if not isinstance(security, dict):
+            return _bm("unknown")
+        auth = security.get("auth", {})
+        if not isinstance(auth, dict):
+            return _bm("unknown")
+        if "selectedType" in auth:
+            selected = auth["selectedType"]
+            if not isinstance(selected, str) or not selected:
+                return _bm("unknown")
+            sel = selected.lower()
     if sel == "qwen-oauth":
         return _bm("subscription", tier_key="default_qwen_oauth")
+    from clawmetry.billing_route_identity import qwen_configured_route
+    route = qwen_configured_route(s, sel, _bm_env("OPENAI_BASE_URL"))
+    if route == "coding_plan":
+        return _bm("subscription", tier_key="default_qwen_coding_plan")
+    if route == "unknown":
+        return _bm("unknown")
     if sel in ("openai", "anthropic", "gemini", "vertex-ai"):
         return _bm("metered", label="API key")
     if (qdir / "oauth_creds.json").exists():
@@ -14622,21 +14628,21 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
     global _SEEN_PAIRING_DEVICES
     try:
         from clawmetry.adapters.openclaw import _gateway_trusted_proxy_devices
-    except Exception as _e:
-        log.debug("sync_device_pairing_events: adapter unavailable: %s", _e)
+    except Exception:
+        log.debug("sync_device_pairing_events: adapter unavailable")
         return 0
     try:
         from clawmetry import local_store as _ls
         store = _ls.get_store()
-    except Exception as _e:
-        log.debug("sync_device_pairing_events: local_store unavailable: %s", _e)
+    except Exception:
+        log.debug("sync_device_pairing_events: local_store unavailable")
         return 0
 
     node_id = config.get("node_id", "") if isinstance(config, dict) else ""
     try:
         result = _gateway_trusted_proxy_devices()
-    except Exception as _e:
-        log.debug("sync_device_pairing_events: RPC failed: %s", _e)
+    except Exception:
+        log.debug("sync_device_pairing_events: RPC failed")
         return 0
 
     devices = result.get("gatewayTrustedProxyDevices") or []
@@ -14675,8 +14681,8 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
                 "node_id": node_id,
             })
             n += 1
-        except Exception as _e_in:
-            log.debug("sync_device_pairing_events: ingest failed for %s: %s", device_id, _e_in)
+        except Exception:
+            log.debug("sync_device_pairing_events: ingest failed")
 
     if n:
         store.flush()
