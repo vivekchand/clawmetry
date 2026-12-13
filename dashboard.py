@@ -12275,9 +12275,11 @@ def _start_otlp_compat_listener(host=None, port=None, debug=False):
         log.debug("waitress missing; OTLP compat listener not started")
         return None
     try:
+        from clawmetry.request_security import WAITRESS_PROXY_OPTIONS
+
         server = _create_server(
             _build_otlp_compat_app(), host=host, port=port,
-            threads=4, channel_timeout=60,
+            threads=4, channel_timeout=60, **WAITRESS_PROXY_OPTIONS
         )
     except OSError as e:
         # Port in use is the common, expected case: the user already runs an
@@ -13974,7 +13976,10 @@ def _run_server(args):
             # for its lifetime. Older 8-thread default got exhausted after 2-3
             # tab reloads, leaving new requests stuck pending. 32 gives ~10 tabs
             # of headroom before queuing.
-            serve(app, host=args.host, port=args.port, threads=32, channel_timeout=120)
+            from clawmetry.request_security import WAITRESS_PROXY_OPTIONS
+
+            serve(app, host=args.host, port=args.port, threads=32,
+                  channel_timeout=120, **WAITRESS_PROXY_OPTIONS)
         except ImportError:
             # Waitress not installed -- fall back to Flask dev server.
             # On Windows with redirected stdout (e.g. Start-Process),
