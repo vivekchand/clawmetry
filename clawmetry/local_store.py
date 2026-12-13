@@ -13755,6 +13755,14 @@ class LocalStore(OtelExportStoreMixin, SessionContentMixin, ApplicationArchiveSt
         (OR IGNORE stays as a belt-and-braces guard only)."""
         if not rows16:
             return
+        # ``created_at`` is the commit-order stamp readers page on
+        # (clawmetry/otel_export_store.py). ``_event_to_row`` fills it before
+        # the write lock is taken, and a flush can then wait seconds for that
+        # lock while a direct insert commits with a later stamp, which would
+        # put this batch behind a cursor that has already passed it. Stamped
+        # again here, under the lock, so stamps follow commit order.
+        committed_at = int(time.time() * 1000)
+        rows16 = [r[:12] + (committed_at,) + r[13:] for r in rows16]
         ncols = self._EVENT_INSERT_NCOLS
         row_ph = "(" + ",".join("?" * ncols) + ")"
         chunk_rows = 200  # 4000 bind params per statement, well within limits

@@ -303,6 +303,7 @@ CLAWMETRY_AUTO_COMPACT=0               # Kill switch for startup compaction
 
 # Received telemetry (OTLP)
 CLAWMETRY_OTLP_CONTENT=redacted        # full | redacted (default) | metadata: how much span/log content the OTLP receivers store. Secret masking (CLAWMETRY_REDACT) and personal-data filtering (CLAWMETRY_REDACT_PII) stay separate switches. clawmetry/otlp_content.py
+CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS=24 # Periodic OTLP exporter: how far back a destination with no saved position starts (`all` = everything retained). CLAWMETRY_OTEL_EXPORT_MAX_PAGES (20) bounds the pages of 500 events sent per tick
 
 # Egress
 CLAWMETRY_OFFLINE=1                    # Air-gapped: no install ping, no version check. See docs/EGRESS.md

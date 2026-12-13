@@ -19,13 +19,14 @@ class _Collector:
     def __init__(self):
         self.payloads = []
         self.fail = False
+        self.status = 503
         me = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 if me.fail:
-                    self.send_response(503)
+                    self.send_response(me.status)
                     self.end_headers()
                     return
                 me.payloads.append(json.loads(body))
@@ -62,6 +63,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAWMETRY_LOCAL_FLUSH_SECS", "0.05")
     monkeypatch.setenv("CLAWMETRY_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("CLAWMETRY_OTEL_EXPORT_MAX_PAGES", raising=False)
+    monkeypatch.delenv("CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS", raising=False)
     import clawmetry.local_store as ls
     ls = importlib.reload(ls)
     from clawmetry import otel_exporter as oe
@@ -73,6 +75,9 @@ def rig(tmp_path, monkeypatch):
     # exporter delivers, not on the fixture.
     monkeypatch.setattr(oe, "_SETTLE_MS", 0, raising=False)
     monkeypatch.setattr(oe, "_positions", {}, raising=False)
+    monkeypatch.setattr(oe, "_refusals", {}, raising=False)
+    for name in ("pages_rejected", "events_rejected"):
+        monkeypatch.setitem(oe._stats, name, 0)
     monkeypatch.setattr(oe, "_last_watermark", None, raising=False)
     collector = _Collector()
 
@@ -136,8 +141,12 @@ def test_a_refused_page_is_retried_from_the_same_place(rig):
     rig.collector.fail = True
     with pytest.raises(RuntimeError):
         rig.oe._flush_once(rig.endpoint, {})
-    assert cursor.load(cursor.key("env", rig.endpoint)) == cursor.START
+    assert cursor.load(rig.oe._cursor_key("env", rig.endpoint)) is None
     assert rig.collector.spans() == []
+    assert rig.oe.get_stats()["backlog_pending"] is True
+    rig.collector.fail = False
+    rig.drain()
+    assert len(rig.collector.spans()) == 7
     rig.collector.fail = False
     rig.drain()
     assert {s["spanId"] for s in rig.collector.spans()} == {
@@ -184,8 +193,9 @@ def test_a_new_destination_starts_from_the_beginning(rig):
     rig.drain()
     other = _Collector()
     try:
-        while rig.oe._flush_once(other.endpoint, {}):
-            pass
+        for _ in range(20):
+            if not rig.oe._flush_once(other.endpoint, {}):
+                break
         assert len(other.spans()) == 3
     finally:
         other.close()
@@ -195,7 +205,105 @@ def test_an_unreadable_cursor_file_means_start_over(rig, tmp_path):
     from clawmetry import otel_export_cursor as cursor
     (tmp_path / "home").mkdir(exist_ok=True)
     (tmp_path / "home" / "otel_export_cursor.json").write_text("{not json")
-    assert cursor.load("anything") == cursor.START
+    assert cursor.load("anything") is None
     assert cursor.save("k", (5, "x")) is True
     assert cursor.load("k") == (5, "x")
-    assert cursor.load("other") == cursor.START
+    assert cursor.load("other") is None
+
+
+def _age(rig, ids, hours):
+    """Make stored rows look ingested ``hours`` ago."""
+    marks = ",".join("?" * len(ids))
+    with rig.store._write_lock:
+        rig.store._conn.execute(
+            f"UPDATE events SET created_at = created_at - ? WHERE id IN ({marks})",
+            [int(hours * 3600 * 1000)] + list(ids))
+
+
+def test_a_first_run_sends_the_last_day_not_the_whole_store(rig, monkeypatch):
+    """An upgrade is a first run for every existing user: history older than
+    the backfill window is not dumped on a collector that bills per span."""
+    rig.add(["old-1", "old-2"])
+    _age(rig, ["old-1", "old-2"], 48)
+    rig.add(["new-1"])
+    rig.drain()
+    sent = {s["spanId"] for s in rig.collector.spans()}
+    assert sent == {rig.oe._span_id("new-1:0")}
+
+    monkeypatch.setenv("CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS", "all")
+    other = _Collector()
+    try:
+        for _ in range(20):
+            if not rig.oe._flush_once(other.endpoint, {}):
+                break
+        assert len(other.spans()) == 3
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_a_page_the_collector_will_never_take_does_not_block_what_follows(rig, status):
+    rig.add(_ids(4))
+    rig.collector.fail, rig.collector.status = True, status
+    for _ in range(2):  # retried first: a brief misconfiguration costs nothing
+        with pytest.raises(RuntimeError):
+            rig.oe._flush_once(rig.endpoint, {})
+    assert rig.oe.get_stats()["pages_rejected"] == 0
+    rig.oe._flush_once(rig.endpoint, {})  # third refusal: given up and counted
+    stats = rig.oe.get_stats()
+    assert (stats["pages_rejected"], stats["events_rejected"]) == (1, 4)
+    assert str(status) in stats["last_rejection"]
+    rig.collector.fail = False
+    rig.add(["after-1"])
+    rig.drain()
+    assert {s["spanId"] for s in rig.collector.spans()} == {rig.oe._span_id("after-1:0")}
+
+
+def test_a_server_error_is_never_given_up(rig):
+    rig.add(_ids(2))
+    rig.collector.fail = True
+    for _ in range(6):
+        with pytest.raises(RuntimeError):
+            rig.oe._flush_once(rig.endpoint, {})
+    assert rig.oe.get_stats()["pages_rejected"] == 0
+    rig.collector.fail = False
+    rig.drain()
+    assert len(rig.collector.spans()) == 2
+
+
+def test_a_failed_session_read_retries_the_page(rig, monkeypatch):
+    """The dashboard's proxy answers [] when the daemon times out. Tool spans
+    must not go out without their session span."""
+    rig.add(_ids(3))
+    real = rig.store.query_sessions
+    monkeypatch.setattr(rig.store, "query_sessions", lambda **kw: [])
+    with pytest.raises(RuntimeError):
+        rig.oe._flush_once(rig.endpoint, {})
+    assert rig.collector.payloads == []
+    monkeypatch.setattr(rig.store, "query_sessions", real)
+    rig.drain()
+    assert len(rig.collector.spans()) == 3
+    assert len(rig.collector.spans("claude_code.session")) >= 1
+
+
+def test_ingest_stamps_follow_commit_order(rig, monkeypatch):
+    """A batch built before the write lock was free is stamped when it
+    commits, so it cannot land behind a row that committed while it waited."""
+    import clawmetry.local_store as ls
+    real = ls._event_to_row
+    monkeypatch.setattr(ls, "_event_to_row",
+                        lambda e, u: real(e, u)[:12] + (1000,) + real(e, u)[13:])
+    rig.add(["waited-1"])
+    monkeypatch.setattr(ls, "_event_to_row", real)
+    row = rig.store._fetch("SELECT created_at FROM events WHERE id = ?", ["waited-1"])
+    import time
+    assert abs(row[0][0] - time.time() * 1000) < 60_000
+    rig.drain()
+    assert rig.oe._span_id("waited-1:0") in {s["spanId"] for s in rig.collector.spans()}
+
+
+def test_the_cursor_is_per_store_file(rig, monkeypatch):
+    import clawmetry.local_store as ls
+    here = rig.oe._cursor_key("env", rig.endpoint)
+    monkeypatch.setattr(ls, "DB_PATH", "/somewhere/else.duckdb")
+    assert rig.oe._cursor_key("env", rig.endpoint) != here

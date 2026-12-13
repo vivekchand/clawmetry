@@ -6,9 +6,12 @@ event timestamp with a newest-first limit dropped everything behind the
 newest page and could never see an event that arrived late with an older
 time (P-021).
 
-``created_at`` is stamped by the single writer when a batch is flushed, so it
-follows the order rows become visible. Rows younger than ``settle_ms`` are
-withheld so a millisecond bucket is closed before a reader moves past it.
+``created_at`` is stamped under the store's write lock, at the insert
+(``LocalStore._insert_event_rows_locked`` and the few direct inserts), so it
+follows commit order. Rows younger than ``settle_ms`` are withheld so a
+millisecond bucket is closed before a reader moves past it. A system clock
+that steps backwards further than the settle window can still place a row
+behind a reader.
 
 Requires the consuming class to supply ``self._fetch`` (LocalStore does).
 """

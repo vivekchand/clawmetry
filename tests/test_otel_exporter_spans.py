@@ -94,6 +94,9 @@ def wired(monkeypatch, collector, tmp_path):
     monkeypatch.setattr(ls, "get_store", lambda **kw: store)
     monkeypatch.setenv("CLAWMETRY_HOME", str(tmp_path))
     monkeypatch.setattr(oe, "_positions", {})
+    # The fake store numbers its rows 1, 2, ...: far older than the default
+    # one-day first-run window.
+    monkeypatch.setenv("CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS", "all")
     return collector
 
 
@@ -146,7 +149,7 @@ def test_trace_ids_are_deterministic_across_flushes(wired):
     oe._flush_once(wired.endpoint, {})
     # Simulate re-exporting the window: forget the position in memory and on disk.
     oe._positions.clear()
-    oe._cursor.save(oe._cursor.key("env", wired.endpoint), oe._cursor.START)
+    oe._cursor.save(oe._cursor_key("env", wired.endpoint), oe._cursor.START)
     oe._flush_once(wired.endpoint, {})
     first, second = wired.payloads
     span_a = first["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
@@ -157,7 +160,7 @@ def test_trace_ids_are_deterministic_across_flushes(wired):
 
 def test_cursor_advances_past_exported_rows(wired):
     oe._flush_once(wired.endpoint, {})
-    assert oe._cursor.load(oe._cursor.key("env", wired.endpoint)) == (1, "ev-1")
+    assert oe._cursor.load(oe._cursor_key("env", wired.endpoint)) == (1, "ev-1")
     assert oe._flush_once(wired.endpoint, {}) == 0
 
 

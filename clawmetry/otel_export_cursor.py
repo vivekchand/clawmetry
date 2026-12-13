@@ -6,7 +6,8 @@ The position is the ``(created_at, id)`` of the last event a collector
 accepted; :func:`save` is called only after a successful POST, which makes
 delivery at-least-once across a crash or restart.
 
-A missing or unreadable file means "start from the beginning". Span ids are
+A missing or unreadable file means the destination has no position; the
+exporter then starts from its bounded backfill window. Span ids are
 deterministic, so re-sending carries the same ids.
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ import json
 import os
 import threading
 from datetime import datetime, timezone
-from typing import Tuple
+from typing import Optional, Tuple
 
 _lock = threading.Lock()
 START: Tuple[int, str] = (0, "")
@@ -28,9 +29,10 @@ def path() -> str:
     return os.path.join(home, "otel_export_cursor.json")
 
 
-def key(scope: str, endpoint: str) -> str:
-    """Identify one destination without storing its URL (it can hold a token)."""
-    return hashlib.sha256(f"{scope}\n{endpoint}".encode()).hexdigest()[:16]
+def key(scope: str, endpoint: str, store: str = "") -> str:
+    """Identify one destination of one store without storing its URL (it can
+    hold a token). A changed URL, scope or store path is a new destination."""
+    return hashlib.sha256(f"{scope}\n{endpoint}\n{store}".encode()).hexdigest()[:16]
 
 
 def _read() -> dict:
@@ -42,15 +44,16 @@ def _read() -> dict:
         return {}
 
 
-def load(cursor_key: str) -> Tuple[int, str]:
+def load(cursor_key: str) -> Optional[Tuple[int, str]]:
+    """The saved position, or None when this destination has none yet."""
     entry = _read().get(cursor_key)
     if not isinstance(entry, dict):
-        return START
+        return None
     created_at, event_id = entry.get("created_at"), entry.get("id")
     if isinstance(created_at, bool) or not isinstance(created_at, int) or created_at < 0:
-        return START
+        return None
     if not isinstance(event_id, str):
-        return START
+        return None
     return (created_at, event_id)
 
 
