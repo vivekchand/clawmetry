@@ -1678,3 +1678,110 @@ def test_a_pull_request_finds_its_title_despite_a_different_case(store):
     assert row["title"] == "Add the thing"
     assert row["state"] == "merged"
     assert row["url"].endswith("/NordWind/Repo/pull/7")
+
+
+def test_extract_session_delivery_preserves_files_from_single_pass_iterator():
+    edit_ev = {
+        "event_type": "tool_call",
+        "ts": "2026-10-15T10:00:00Z",
+        "data": {
+            "role": "assistant",
+            "tool_name": "Edit",
+            "tool_calls": [{
+                "id": "toolu_edit",
+                "name": "Edit",
+                "input": {"file_path": "src/app.py"},
+            }],
+        },
+    }
+    pr_ev = _call("https://github.com/nordwind/repo/pull/12", ts="2026-10-15T10:00:01Z")
+    cost_ev = _usage(1.25, ts="2026-10-15T10:00:02Z")
+    stream = _newest_first([edit_ev, pr_ev, cost_ev])
+
+    from_list = attribution.extract_session_delivery(stream, "s-iter", runtime="claude_code")
+    from_gen = attribution.extract_session_delivery((e for e in stream), "s-iter", runtime="claude_code")
+
+    list_files = [a["ref"] for a in from_list["artifacts"] if a["kind"] == attribution.KIND_FILE]
+    gen_files = [a["ref"] for a in from_gen["artifacts"] if a["kind"] == attribution.KIND_FILE]
+    assert "src/app.py" in list_files
+    assert gen_files == list_files
+
+
+def test_distribute_pr_cost_preserves_case_folded_and_repaired_repo_spend():
+    # Case-folded repo alongside another repo with the SAME PR number #42.
+    events_case = [
+        _call("https://github.com/NVIDIA/OpenShell/pull/42", ts="2026-10-15T10:00:00Z"),
+        _call("https://github.com/NVIDIA/OpenShell/pull/42", ts="2026-10-15T10:00:01Z"),
+        _usage(1.0, ts="2026-10-15T10:00:02Z"),
+        _call("https://github.com/nvidia/openshell/pull/42", ts="2026-10-15T10:00:03Z"),
+        _usage(1.5, ts="2026-10-15T10:00:04Z"),
+        _call("https://github.com/nordwind/gateway/pull/42", ts="2026-10-15T10:00:05Z"),
+        _usage(0.5, ts="2026-10-15T10:00:06Z"),
+    ]
+    res_case = attribution.extract_session_delivery(events_case, "s-case")
+    pr_costs = {
+        (a["repo"], a["ref"]): a["cost_usd"]
+        for a in res_case["artifacts"]
+        if a["kind"] == attribution.KIND_PR
+    }
+    assert pr_costs[("NVIDIA/OpenShell", "42")] == pytest.approx(2.5, abs=1e-6)
+    assert pr_costs[("nordwind/gateway", "42")] == pytest.approx(0.5, abs=1e-6)
+    assert res_case["unattributed_usd"] == pytest.approx(0.0, abs=1e-6)
+
+    # Prefix-repaired truncated repo alongside another repo with the SAME PR #42.
+    events_trunc = [
+        _call("git clone https://github.com/nordwind/clawmetry", ts="2026-10-15T10:00:00Z"),
+        _call("https://github.com/nordwind/clawm/pull/42", ts="2026-10-15T10:00:01Z"),
+        _usage(1.5, ts="2026-10-15T10:00:02Z"),
+        _call("https://github.com/nordwind/gateway/pull/42", ts="2026-10-15T10:00:03Z"),
+        _usage(0.5, ts="2026-10-15T10:00:04Z"),
+    ]
+    res_trunc = attribution.extract_session_delivery(events_trunc, "s-trunc")
+    trunc_costs = {
+        (a["repo"], a["ref"]): a["cost_usd"]
+        for a in res_trunc["artifacts"]
+        if a["kind"] == attribution.KIND_PR
+    }
+    assert trunc_costs[("nordwind/clawmetry", "42")] == pytest.approx(1.5, abs=1e-6)
+    assert trunc_costs[("nordwind/gateway", "42")] == pytest.approx(0.5, abs=1e-6)
+    assert res_trunc["unattributed_usd"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_chronological_orders_mixed_utc_offsets_and_numeric_epochs():
+    # 12:00:00+02:00 == 10:00:00Z, chronologically BEFORE 10:00:01Z,
+    # and 1792058402000 ms == 2026-10-15T10:00:02Z.
+    e_pr = _call("https://github.com/nordwind/repo/pull/88", ts="2026-10-15T12:00:00+02:00")
+    e_u1 = _usage(2.5, ts="2026-10-15T10:00:01Z")
+    e_u2 = _usage(1.5, ts=1792058402000)
+
+    ordered = attribution.chronological([e_u2, e_pr, e_u1])
+    assert ordered == [e_pr, e_u1, e_u2]
+
+    res = attribution.extract_session_delivery([e_u2, e_pr, e_u1], "s-tz")
+    prs = [a for a in res["artifacts"] if a["kind"] == attribution.KIND_PR]
+    assert len(prs) == 1
+    assert prs[0]["cost_usd"] == pytest.approx(4.0, abs=1e-6)
+    assert res["unattributed_usd"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_cost_of_rejects_booleans_and_falls_back_from_bool_column():
+    assert attribution._cost_of({"cost_usd": True}) == 0.0
+    assert attribution._cost_of({"data": {"extra": {"costUsd": True}}}) == 0.0
+    assert attribution._cost_of({
+        "cost_usd": False,
+        "data": {"extra": {"costUsd": 0.25}},
+    }) == pytest.approx(0.25, abs=1e-9)
+
+
+def test_extract_session_delivery_normalizes_whitespace_and_bool_runtime():
+    r_blank = attribution.extract_session_delivery([], "s-blank", runtime="   ")
+    assert r_blank["runtime"] is None
+    assert r_blank["agent_type"] == "openclaw"
+
+    r_bool = attribution.extract_session_delivery([], "s-bool", runtime=True)  # type: ignore[arg-type]
+    assert r_bool["runtime"] is None
+    assert r_bool["agent_type"] == "openclaw"
+
+    r_pad = attribution.extract_session_delivery([], "s-pad", runtime=" claude_code ")
+    assert r_pad["runtime"] == "claude_code"
+    assert r_pad["agent_type"] == "claude_code"
