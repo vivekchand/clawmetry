@@ -19,7 +19,8 @@ _lock = threading.Lock()
 _INT_KEYS = (
     "calls", "input_tokens", "output_tokens", "total_tokens",
     "reasoning_tokens", "priced_calls", "unpriced_calls", "tts_calls",
-    "external_calls", "dropped",
+    "external_calls", "dropped", "cache_read_tokens", "cache_write_tokens",
+    "usage_unreported_calls",
 )
 
 
@@ -67,6 +68,10 @@ def record(event) -> None:
                 _stats["output_tokens"] += out
                 _stats["total_tokens"] += inp + out
                 _stats["reasoning_tokens"] += _int(event.get("reasoning_tokens"))
+                _stats["cache_read_tokens"] += _int(event.get("cache_read_tokens"))
+                _stats["cache_write_tokens"] += _int(event.get("cache_write_tokens"))
+                if event.get("usage_reported") is False:
+                    _stats["usage_unreported_calls"] += 1
                 _stats["priced_calls" if cost is not None else "unpriced_calls"] += 1
             elif kind == "tts_call":
                 _stats["tts_calls"] += 1

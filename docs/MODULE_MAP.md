@@ -283,6 +283,8 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/instrument.py` | medium | ``clawmetry instrument <runtime>`` — switch a runtime's own OpenTelemetry exporter on and point it at the local ClawMetry receiver (WO-57). |
 | `clawmetry/interceptor.py` | medium | Zero-config HTTP interceptor for LLM API cost tracking. |
 | `clawmetry/interceptor_stats.py` | small | In-process counters for what the HTTP interceptor captured. |
+| `clawmetry/interceptor_stream.py` | medium | Pass-through taps that let the interceptor see a streamed reply. |
+| `clawmetry/interceptor_usage.py` | medium | Token usage out of a provider reply, whole or streamed. |
 | `clawmetry/investigation_catalog.py` | small | Bounded persisted session discovery and the entitled error-group seam. |
 | `clawmetry/investigations.py` | medium | Scoped, bounded investigation reads shared by local and encrypted clients. |
 | `clawmetry/latency_tracker.py` | small | Per-endpoint p50/p95 handler-latency tracker (in-memory rolling window). |
