@@ -309,6 +309,12 @@ def _detect_provider(url: str) -> str:
     from clawmetry.providers_pricing import parse_azure_openai_url
     if parse_azure_openai_url(url) is not None:
         return "azure-openai"
+    # Before the substring rules below: a host the contract names is that
+    # endpoint, even when its name or query happens to contain "openai.com".
+    from clawmetry import interceptor_endpoints
+    compatible = interceptor_endpoints.match(url)
+    if compatible is not None:
+        return compatible["provider"]
     if "anthropic.com" in url_lower:
         return "anthropic"
     if "openai.com" in url_lower:
@@ -317,10 +323,6 @@ def _detect_provider(url: str) -> str:
         return "google"
     if "openrouter.ai" in url_lower:
         return "openrouter"
-    from clawmetry import interceptor_endpoints
-    compatible = interceptor_endpoints.match(url)
-    if compatible is not None:
-        return compatible["provider"]
     return "unknown"
 
 
@@ -493,7 +495,7 @@ def _build_event(
     from clawmetry import interceptor_endpoints
     compatible = None if azure is not None else interceptor_endpoints.match(url)
     if compatible is not None and provider != compatible["provider"]:
-        compatible = None  # one of the named providers claimed this URL first
+        compatible = None  # the caller classified this call some other way
     if azure is not None and not model:
         cost = None
     elif compatible is not None:

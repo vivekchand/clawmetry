@@ -76,6 +76,36 @@ def test_a_named_provider_keeps_its_own_classification(monkeypatch):
     assert interceptor._is_llm_url("https://example.com/v1/chat/completions") is False
 
 
+@pytest.mark.parametrize("entry,url,host", [
+    ("[::1]:8000=local", "http://[::1]:8000/v1/chat/completions", "[::1]:8000"),
+    ("llm.internal:443", "https://llm.internal/v1/chat/completions", "llm.internal"),
+    ("llm.internal", "https://llm.internal:443/v1/chat/completions", "llm.internal"),
+    ("llm.internal", "https://llm.internal.:8443/v1/chat/completions", "llm.internal:8443"),
+    ("http://llm.internal:8000/v1", "http://llm.internal:8000/v1/responses", "llm.internal:8000"),
+])
+def test_ports_ipv6_and_url_entries_are_understood(monkeypatch, entry, url, host):
+    monkeypatch.setenv(endpoints.ENV, entry)
+    assert endpoints.match(url)["host"] == host
+
+
+def test_the_same_endpoint_reads_the_same_with_or_without_its_default_port():
+    assert (endpoints.match("https://platform.openinfer.io:443/v1/chat/completions")
+            == endpoints.match(OPENINFER))
+
+
+@pytest.mark.parametrize("name", sorted(endpoints.RESERVED_PROVIDERS))
+def test_a_user_entry_cannot_take_a_known_providers_name(monkeypatch, name):
+    """The name picks the usage parser and the price table."""
+    monkeypatch.setenv(endpoints.ENV, "llm.internal=" + name)
+    assert endpoints.match("https://llm.internal/v1/chat/completions")["provider"] == "openai-compatible"
+
+
+@pytest.mark.parametrize("host", sorted(endpoints.NAMED_HOSTS))
+def test_the_contract_never_claims_a_known_providers_host(monkeypatch, host):
+    monkeypatch.setenv(endpoints.ENV, "%s=mine,%s" % (host, host))
+    assert endpoints.match("https://%s/v1/chat/completions" % host) is None
+
+
 # ── through the patched client ───────────────────────────────────────────────
 
 def test_a_completion_to_the_declared_endpoint_is_a_model_call(events):  # noqa: F811
@@ -112,6 +142,36 @@ def test_other_paths_and_lookalikes_stay_external_calls(events):  # noqa: F811
     _post(_requests_session(REPLY), "https://platform.openinfer.io.example.com/v1/chat/completions")
     assert events() == []
     assert [e["type"] for e in _all_events()] == ["external_api_call", "external_api_call"]
+
+
+@pytest.mark.parametrize("entry,url", [
+    ("openai.company.internal=corp-gw", "https://openai.company.internal/v1/chat/completions"),
+    ("llm.internal:8000=corp-gw", "https://llm.internal:8000/v1/chat/completions?upstream=api.openai.com"),
+    ("us-central1-aiplatform.googleapis.com=corp-gw",
+     "https://us-central1-aiplatform.googleapis.com/v1/projects/p/endpoints/openapi/chat/completions"),
+    ("gw.anthropic.com.example=corp-gw", "https://gw.anthropic.com.example/v1/chat/completions"),
+])
+def test_a_named_host_is_not_misfiled_under_a_big_provider(events, monkeypatch, entry, url):  # noqa: F811
+    """A name or query that contains "openai.com" used to win and invent a price."""
+    monkeypatch.setenv(endpoints.ENV, entry)
+    body = json.dumps({"model": "gpt-4o-mini", "usage": {
+        "prompt_tokens": 1000, "completion_tokens": 1000}}).encode()
+    _post(_requests_session(body), url)
+    (event,) = events()
+    assert event["provider"] == "corp-gw" and "cost_usd" not in event
+    assert (event["input_tokens"], event["output_tokens"]) == (1000, 1000)
+    assert "usage_reported" not in event and event["endpoint_host"]
+
+
+@pytest.mark.parametrize("entry", ["api.openai.com=openai", "api.openai.com=mine", "api.openai.com"])
+def test_naming_a_real_provider_does_not_strip_its_price(events, monkeypatch, entry):  # noqa: F811
+    monkeypatch.setenv(endpoints.ENV, entry)
+    body = json.dumps({"model": "gpt-4o-mini", "usage": {
+        "prompt_tokens": 1000, "completion_tokens": 1000}}).encode()
+    _post(_requests_session(body), "https://api.openai.com/v1/chat/completions")
+    (event,) = events()
+    assert event["provider"] == "openai" and event["cost_usd"] > 0
+    assert "endpoint_host" not in event
 
 
 def test_a_user_named_loopback_endpoint_is_captured(events, monkeypatch):  # noqa: F811

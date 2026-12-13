@@ -194,8 +194,19 @@ class HttpxUsage(unittest.TestCase):
                     return b"".join([chunk async for chunk in r.aiter_raw()])
 
         self.assertEqual(asyncio.run(go()), CHAT_STREAM)
-        whole, streamed = self.events()
-        for event in (whole, streamed):
+        with _client(_Sync(pieces(CHAT_STREAM, 9))).stream(
+                "POST", url, json={"model": "m", "stream": True}) as r:
+            self.assertEqual(b"".join(r.iter_raw()), CHAT_STREAM)
+
+        async def whole_async():
+            transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+            async with httpx.AsyncClient(transport=transport) as client:
+                return (await client.post(url, json={"model": "llama-3.3-70b"})).content
+
+        self.assertEqual(asyncio.run(whole_async()), body)
+        whole, streamed, streamed_sync, whole_async_event = self.events()
+        self.assertEqual((streamed_sync["input_tokens"], whole_async_event["input_tokens"]), (120, 310))
+        for event in (whole, streamed, streamed_sync, whole_async_event):
             self.assertEqual(event["provider"], "openinfer")
             self.assertEqual(event["endpoint_host"], "platform.openinfer.io")
             self.assertNotIn("cost_usd", event)
