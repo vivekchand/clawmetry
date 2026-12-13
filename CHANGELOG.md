@@ -1,5 +1,13 @@
 ## Unreleased
 
+### Fixed: SDK capture counts model calls to OpenAI-compatible endpoints (#7013)
+
+- A chat completion sent to `platform.openinfer.io` is recorded as a model call with its provider, model and token counts. It was recorded as a plain external call with none of them.
+- `CLAWMETRY_INTERCEPT_LLM_HOSTS=host[:port][=name],...` names other OpenAI-compatible endpoints, such as a gateway or a server you run. Only their model calls are read (`/chat/completions`, `/responses`, `/completions`, `/embeddings`). See `docs/SDK_TRACKING.md`.
+- These calls are recorded without a cost and count as unpriced in `clawmetry.track.get_stats()`. A model served by another endpoint does not cost what the vendor that named it charges.
+- Calls to Anthropic, OpenAI, Azure OpenAI, Google and OpenRouter are classified and priced exactly as before.
+- Verified with regression tests through the real patched `requests` and `httpx` clients, whole and streamed, on Python 3.9 and the local default, an independent review with a 1,620 event comparison against the previous release, and required CI on Linux, macOS and Windows. Not verified: a live call to OpenInfer. Known gap: the dashboard store still writes a missing cost as 0.0 for these calls.
+
 ### Security: a reverse proxy on the same machine is no longer treated as a local caller (#7010)
 
 - The dashboard lets a caller on the same machine in without a token, and refuses that shortcut when the request carries `X-Forwarded-For`, `X-Real-IP` or `Forwarded`. The web server (waitress 3 and newer) removed `X-Forwarded-For` and `Forwarded` before that check ran, so the refusal never happened for those two headers.
