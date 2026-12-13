@@ -25,13 +25,13 @@ def _digest(value):
 
 def _validated_cursor(cursor):
     """Keep only fixed-size native progress, before issuing any source read."""
-    if cursor is None or cursor == {}:
+    if cursor is None:
         return {}, False
-    if (
-        not isinstance(cursor, dict)
-        or type(cursor.get("schema")) is not int
-        or cursor["schema"] != _SCHEMA
-    ):
+    if type(cursor) is not dict:
+        return {}, True
+    if not cursor:
+        return {}, False
+    if type(cursor.get("schema")) is not int or cursor["schema"] != _SCHEMA:
         return {}, True
     required = ("offset", "head_length", "record_index", "generation", "source_errors")
     counts = {}
@@ -89,6 +89,10 @@ def read_jsonl_page(
     identities by the consumer; positional formats cannot prove that alone.
     """
     previous, invalid_cursor = _validated_cursor(cursor)
+    if invalid_cursor:
+        log.warning(
+            "native JSONL: invalid saved cursor; bounded rescan keeps coverage incomplete"
+        )
     result = {
         "schema": _SCHEMA,
         "records": [],

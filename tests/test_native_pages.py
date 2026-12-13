@@ -150,3 +150,24 @@ def test_cursor_metadata_is_whitelisted_and_invalid_counts_cannot_shift_ids(tmp_
         assert page["records"] == [{"id": 0}], key
         assert page["cursor"]["record_index"] == 1, key
         assert page["coverage"] == "partial", key
+
+
+def test_unsupported_cursor_equality_is_not_called_and_warning_has_no_input(
+    tmp_path, caplog
+):
+    from clawmetry.native_pages import read_jsonl_page
+
+    class UnsupportedCursor:
+        def __eq__(self, other):
+            raise AssertionError("synthetic-private-cursor-payload")
+
+    path = tmp_path / "private-source-name.jsonl"
+    path.write_text('{"id":0}\n')
+    page = read_jsonl_page(path, UnsupportedCursor(), limit=1)
+    assert page["reset"] and page["error"] == "invalid_cursor"
+    assert page["records"] == [{"id": 0}]
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 1
+    assert "invalid saved cursor" in warnings[0]
+    assert "synthetic-private-cursor-payload" not in warnings[0]
+    assert str(path) not in warnings[0]
