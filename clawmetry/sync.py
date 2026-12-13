@@ -14663,7 +14663,6 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
         seen_key = f"{device_id}:{approval_method}"
         if seen_key in _SEEN_PAIRING_DEVICES:
             continue
-        _SEEN_PAIRING_DEVICES[seen_key] = now_iso
 
         approved_at = dev.get("approvedAt") or now_iso
         scope_cap = dev.get("scopeCap")
@@ -14680,6 +14679,8 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
                 "identity": dev.get("label"),
                 "node_id": node_id,
             })
+            # A failed write must remain eligible for the next poll.
+            _SEEN_PAIRING_DEVICES[seen_key] = now_iso
             n += 1
         except Exception:
             log.debug("sync_device_pairing_events: ingest failed")
