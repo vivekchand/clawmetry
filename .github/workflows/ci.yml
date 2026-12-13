@@ -275,6 +275,9 @@ jobs:
       - name: Notarization diagnostics preserve secrets and publication gates
         run: python3 -m pytest tests/test_notary_diagnostics.py -q
 
+      - name: Core startup identity stays pinned across package updates
+        run: python3 -m pytest tests/test_core_startup_identity.py -q
+
       # The CI scripts that fetch an operator-supplied URL screen its scheme
       # before urlopen, which otherwise also opens file:, ftp: and data:.
       # Listed by name because the ratchet is right -- a test file no
