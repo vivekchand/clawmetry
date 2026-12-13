@@ -2,11 +2,12 @@
 
 LOOPBACK_ADDRS = frozenset({"127.0.0.1", "::1", "localhost"})
 
-# How the dashboard must start waitress. With no trusted proxy configured,
-# waitress removes X-Forwarded-For and Forwarded before the application runs,
-# which blinds the forwarded-header rule below: a reverse proxy on this host
-# then reads as a local caller. Leaving the headers in place changes nothing
-# else, because waitress only acts on them for a trusted proxy.
+# How every waitress listener that runs the dashboard auth check must start.
+# With no trusted proxy configured, waitress 3.0 and newer remove
+# X-Forwarded-For and Forwarded before the application runs (2.x left them
+# alone), which blinds the forwarded-header rule below: a reverse proxy on
+# this host then reads as a local caller. Leaving the headers in place changes
+# nothing else, because waitress only acts on them for a trusted proxy.
 WAITRESS_PROXY_OPTIONS = {"clear_untrusted_proxy_headers": False}
 
 

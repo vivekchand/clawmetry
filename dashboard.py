@@ -12275,9 +12275,11 @@ def _start_otlp_compat_listener(host=None, port=None, debug=False):
         log.debug("waitress missing; OTLP compat listener not started")
         return None
     try:
+        from clawmetry.request_security import WAITRESS_PROXY_OPTIONS
+
         server = _create_server(
             _build_otlp_compat_app(), host=host, port=port,
-            threads=4, channel_timeout=60,
+            threads=4, channel_timeout=60, **WAITRESS_PROXY_OPTIONS
         )
     except OSError as e:
         # Port in use is the common, expected case: the user already runs an
