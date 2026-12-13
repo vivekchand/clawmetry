@@ -1,5 +1,17 @@
 ## Unreleased
 
+### Fixed: OpenTelemetry export, SDK capture and custom run storage match their documentation (#6994, #6995, #6996, #6997, #6998)
+
+- `GET /api/otel/export` returns the stored sessions and events with their real times. It read a response key that was never set, so it answered with no records, and event times were exported as 1970.
+- The periodic OTLP exporter delivers every stored event. It pages oldest first from a position saved on disk, moves on only after the collector accepts a page, and continues after a restart. It used to send only the newest 500 events behind an in-memory timestamp, so a busy node lost everything behind that page.
+- A destination with no saved position starts 24 hours back. Set `CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS=all` to send everything retained. A page the collector refuses with 400, 413 or 422 on three ticks running is skipped and counted in `pages_rejected`; server and network errors are retried without limit.
+- Exported session spans carry the session's real runtime in the span name and `gen_ai.system`. They were always `openclaw`. Update collector queries that match on the old name.
+- `CLAWMETRY_TRACK=1` turns on SDK capture when the program imports `clawmetry`, and `clawmetry.track.get_stats()` returns what was captured: calls, tokens, cost, unpriced and unreported calls, dropped writes. `clawmetry.track.reset_stats()` is new. `CLAWMETRY_NO_INTERCEPT` still wins.
+- SDK capture accounts for streamed replies, the OpenAI Responses shape and cache counters, through httpx (sync and async) and requests. A streamed reply reaches the caller unchanged and is recorded when the stream ends. A call whose provider sent no usage has no cost and is counted as unreported, never as zero cost.
+- The store gains a confirmed contract for custom runs (`custom_run_start`, `custom_run_append`, `custom_run_end`, `custom_run_get`). One run keeps one runtime and one session, the documented flat token fields are counted and priced, and an append answers with the ids that are stored. The Pro ingest routes move onto it in their next release; until then `/api/v1/runs/*` behaves as before.
+- Event rows are stamped when they are committed, so a reader paging in ingest order cannot pass a batch that was still waiting for the write lock.
+- Verified with regression tests against real temporary stores and a local collector on Python 3.9 and 3.12, independent review of each change, and required CI on Linux, macOS and Windows. Not verified: real collector vendors, real provider traffic through the stream capture, and Windows for the capture paths.
+
 ### Fixed: preserve replay, store visibility and quality evidence (#6976, #6979, #6980, #6981, #6982, #6984, #6985, #6986, #6988, #6990)
 
 - Read current OpenClaw SQLite activity alongside historical transcripts, with separate durable cursors and bounded replay pages. Keep named-agent ownership and privacy settings through replay and legacy content repair.
