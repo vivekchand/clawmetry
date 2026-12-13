@@ -30,7 +30,8 @@ def command(monkeypatch):
 
 @pytest.mark.parametrize("value", ["owned weak phrase", "ghp_" + "A" * 40, "x" * 1000,
                                     "\x00" + owned_key(), owned_key() + "==", "é" * 50,
-                                    owned_key() + " " * 150 + "owned-tail"])
+                                    owned_key() + " " * 150 + "owned-tail",
+                                    owned_key() + " " * 150])
 @pytest.mark.parametrize("source", ["prompt", "stdin", "file"])
 def test_actual_cli_rejects_invalid_import_before_save_or_fingerprint(command, monkeypatch, tmp_path, capsys, value, source):
     import getpass

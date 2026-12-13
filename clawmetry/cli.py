@@ -6347,21 +6347,20 @@ def _read_secret_arg(path, prompt: str) -> str:
     """
     import sys as _sys
 
-    def bounded_read(stream):
-        value = stream.read(129)
+    def bounded_input(value):
         if len(value) > 128:
             raise ValueError("Encoded organisation key input is too long")
         return value.strip()
 
     if path:
         with open(os.path.expanduser(str(path)), "r", encoding="utf-8") as fh:
-            return bounded_read(fh)
+            return bounded_input(fh.read(129))
     if not _sys.stdin.isatty():
-        return bounded_read(_sys.stdin)
+        return bounded_input(_sys.stdin.read(129))
     try:
         import getpass as _gp
 
-        return _gp.getpass(prompt).strip()
+        return bounded_input(_gp.getpass(prompt))
     except Exception:
         return ""
 
