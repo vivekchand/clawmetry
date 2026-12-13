@@ -142,6 +142,33 @@ class TestCostEstimation:
         assert ci._estimate_cost_with_cache("unknown-model-xyz", "", 1000, 500, 200, 0) is None
         assert ci._estimate_cost_with_cache("unknown-model-xyz", "groq", 1000, 500, 200, 0) is None
 
+    @pytest.mark.parametrize("provider", ["openai", "anthropic", "azure-openai", "openrouter", ""])
+    @pytest.mark.parametrize("model", ["acme-private-7", "text-embedding-3-small", "gpt-4o-mini", "claude-next"])
+    def test_cache_counters_do_not_decide_whether_a_call_has_a_price(self, provider, model):
+        """One model at one endpoint: priced on every call or on none."""
+        from clawmetry import interceptor as ci
+        url = "https://api.openai.com/v1/chat/completions"
+        plain = ci._build_event(provider, url, model, 1000, 500, 1.0, 200, "requests")
+        cached = ci._build_event(provider, url, model, 1000, 500, 1.0, 200, "requests",
+                                 cache_read_tokens=200)
+        assert ("cost_usd" in plain) is ("cost_usd" in cached)
+        assert ("cost_usd" in plain) is (model in ("gpt-4o-mini", "claude-next"))
+
+    def test_when_the_basis_cannot_be_read_no_price_is_given(self, monkeypatch):
+        from clawmetry import interceptor as ci, providers_pricing
+
+        def boom(*a, **k):
+            raise RuntimeError("table unavailable")
+        monkeypatch.setattr(providers_pricing, "rate_basis", boom)
+        assert ci._is_generic_rate("o3") is True
+        assert ci._estimate_cost("o3", 1000, 500) is None
+        assert ci._estimate_cost("gpt-4o", 1_000_000, 0) == pytest.approx(2.5), "own table unaffected"
+
+    @pytest.mark.parametrize("odd", [None, "", 7, b"x", [], "x" * 100000])
+    def test_the_basis_check_never_raises(self, odd):
+        from clawmetry import interceptor as ci
+        assert ci._is_generic_rate(odd) in (True, False)
+
     @pytest.mark.parametrize("model", ["o3", "grok-2", "gemini-2.5-pro", "gpt-5", "gpt-9-not-listed",
                                        "claude-next", "mistral-large-latest"])
     def test_a_recognised_model_is_priced_as_before(self, model):

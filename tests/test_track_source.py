@@ -145,8 +145,8 @@ def test_cost_version_boundary_no_false_match():
 
 def test_cost_fallback_prices_models_outside_local_table():
     # The interceptor's small _PRICING table predates models like o3 / grok /
-    # gemini-2.5; out-loop cost must NOT silently read $0 for them — the
-    # providers_pricing fallback returns a conservative non-zero estimate.
+    # gemini-2.5: a model the canonical table can place is priced from it.
+    # (One it cannot place is left unpriced; see tests/test_interceptor.py.)
     for m in ("o3", "grok-2", "gemini-2.5-pro", "gpt-5"):
         c = I._estimate_cost(m, 1000, 500)
         assert c and c > 0, (m, c)
