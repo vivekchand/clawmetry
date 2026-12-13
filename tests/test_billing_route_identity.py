@@ -85,3 +85,13 @@ def test_selected_oauth_is_not_overridden_by_unused_coding_route(monkeypatch, tm
 def test_absent_route_keeps_metered_auth_and_unknown_without_auth(monkeypatch, tmp_path):
     assert detect(monkeypatch, tmp_path, {"security": {"auth": {"selectedType": "openai"}}})["mode"] == "metered"
     assert detect(monkeypatch, tmp_path, {})["mode"] == "unknown"
+
+
+@pytest.mark.parametrize("value", [None, False, 0, [], {}, ""])
+@pytest.mark.parametrize("field", ["security", "auth", "selectedType"])
+def test_declared_auth_shape_preserves_true_headless_absence(monkeypatch, tmp_path, value, field):
+    settings = ({"security": value} if field == "security" else
+                {"security": {"auth": value}} if field == "auth" else
+                {"security": {"auth": {"selectedType": value}}})
+    expected = "subscription" if field in ("security", "auth") and type(value) is dict else "unknown"
+    assert detect(monkeypatch, tmp_path, settings, "https://coding.dashscope.aliyuncs.com/v1")["mode"] == expected
