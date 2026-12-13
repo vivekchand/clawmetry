@@ -8371,6 +8371,18 @@ def _check_auth():
         # that is not on the caller's own machine. It is a stricter gate
         # than this one, not a hole in it.
         return
+    from clawmetry import run_ingest_gate as _rig
+    if _rig.is_run_path(request.path):
+        # The custom run endpoints document two credentials of their own
+        # (the shared ingest token and a scoped ingest key). They are
+        # VERIFIED here, not waved through: a bad one is refused with its
+        # own sentence, and a request presenting neither falls to the
+        # standard rule below exactly as before.
+        _kind, _refusal = _rig.check(request)
+        if _refusal is not None:
+            return jsonify(_refusal[0]), _refusal[1]
+        if _kind:
+            return
     is_otlp = request.path.startswith("/v1/")
     if is_otlp:
         from clawmetry import ingest_auth as _ia
