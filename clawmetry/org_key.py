@@ -47,6 +47,35 @@ CONFIG_FIELD = "org_encryption_key"
 FINGERPRINT_CHARS = 16
 
 
+def accept_imported_key(key: str) -> str:
+    """Validate new encoded AES key imports without deriving a passphrase.
+
+    Keep the accepted form unchanged: historical fingerprints distinguish
+    padded and unpadded strings even when they decode to the same AES bytes.
+    Legacy configuration reads still use normalize for ciphertext compatibility.
+    """
+    import base64
+    import binascii
+    import re
+
+    message = "Use an encoded organisation key created by ClawMetry."
+    if not isinstance(key, str) or len(key) > 128:
+        raise ValueError(message)
+    key = key.strip()
+    if not key or len(key) > 44 or re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", key) is None:
+        raise ValueError(message)
+    try:
+        raw = base64.b64decode(key + "=" * (-len(key) % 4), altchars=b"-_", validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError(message) from None
+    if len(raw) not in (16, 24, 32):
+        raise ValueError(message)
+    canonical = base64.urlsafe_b64encode(raw).decode("ascii")
+    if key not in (canonical, canonical.rstrip("=")):
+        raise ValueError(message)
+    return key
+
+
 def generate() -> str:
     """Return a fresh 256-bit organisation key, base64url, no padding.
 
@@ -59,11 +88,12 @@ def generate() -> str:
 
 
 def normalize(key: str) -> str:
-    """Coerce whatever a human pasted into the key the cipher wants.
+    """Read historical key/passphrase formats without changing ciphertext.
 
     Delegates to the node key's normaliser so a passphrase is derived the same
     way in both cases. Two normalisers would eventually disagree, and the
-    symptom of disagreement is data that will not open.
+    symptom of disagreement is data that will not open. New CLI imports must
+    instead pass accept_imported_key before reaching this compatibility path.
     """
     from clawmetry.sync import _normalize_encryption_key
 
