@@ -337,7 +337,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/proxy.py` | large | ClawMetry Proxy — opt-in enforcement layer between OpenClaw and LLM providers. |
 | `clawmetry/published_benchmarks.py` | small | Published (harness, model) benchmark pairs for the Harness Engineering tab. |
 | `clawmetry/quality.py` | medium | the Quality tab's plain-English layer. |
-| `clawmetry/quality_signals.py` | medium | evidence-bearing quality signals. |
+| `clawmetry/quality_signals.py` | large | evidence-bearing quality signals. |
 | `clawmetry/quality_thresholds.py` | small | per-runtime threshold calibration. |
 | `clawmetry/query_contract.py` | medium | the declared q/1 query contract registry. |
 | `clawmetry/question_sets.py` | medium | Question-set approvals — decisions beyond yes/no (WO-52, phase 1). |

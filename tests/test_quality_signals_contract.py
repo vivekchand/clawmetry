@@ -36,12 +36,17 @@ from clawmetry.quality_signals import (
 
 def _family_tool_call(ts, tool, inp, runtime="claude_code"):
     """The shape every family adapter writes (claude_code, codex, cursor, …)."""
+    # These authored serial fixtures use integer call/result timestamps one
+    # second apart. Give each invocation its own coherent reference.
+    invocation = {"name": tool, "input": inp}
+    if type(ts) is int:
+        invocation["id"] = f"t:{ts}"
     return {
         "event_type": "tool_call",
         "ts": ts,
         "data": {
             "role": "assistant", "content": "", "_runtime": runtime,
-            "tool_calls": [{"id": "t", "name": tool, "input": inp}],
+            "tool_calls": [invocation],
             "tool_name": tool,
         },
     }
@@ -52,6 +57,8 @@ def _family_tool_result(ts, text="ok", is_error=False, benign=False):
         "role": "user", "content": text, "_runtime": "claude_code",
         "extra": {"isError": bool(is_error)},
     }
+    if type(ts) is int:
+        d["tool_call_id"] = f"t:{ts - 1}"
     if benign:
         d["benign_error"] = True
     return {"event_type": "tool_result", "ts": ts, "data": d}
