@@ -1024,8 +1024,8 @@ jobs:
       - name: The sync cycle isolates every ingest call
         run: python3 -m pytest tests/test_sync_cycle_fault_isolation.py -q
 
-      - name: Billing detection honors CLAUDE_CONFIG_DIR and exact export prefixes
-        run: python3 -m pytest tests/test_billing_detection.py -q
+      - name: Billing route identity and device diagnostics preserve source boundaries
+        run: python3 -m pytest tests/test_billing_detection.py tests/test_billing_route_identity.py tests/test_device_pairing_privacy.py -q
 
       - name: Portable system uptime, memory, and CPU helpers
         run: python3 -m pytest tests/test_uptime_portable.py -q

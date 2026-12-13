@@ -13,6 +13,13 @@ import pytest
 from clawmetry import sync
 
 
+@pytest.fixture(autouse=True)
+def current_sync_module(monkeypatch):
+    # Bind fixtures to the live module after earlier suites reimport it.
+    import importlib
+    monkeypatch.setitem(globals(), "sync", importlib.import_module("clawmetry.sync"))
+
+
 @pytest.fixture
 def context(tmp_path, monkeypatch):
     root = tmp_path / "observed"
