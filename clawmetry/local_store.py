@@ -3925,11 +3925,22 @@ def invalidate_aggregate_cache() -> None:
 _READ_CACHE: dict = {}
 _READ_CACHE_MAX = 32
 _READ_CACHE_HITS = {"hit": 0, "miss": 0}
+_PRUNE_CACHE_GENERATION = 0
 
 
 def invalidate_read_cache() -> None:
     with _AGG_CACHE_LOCK:
         _READ_CACHE.clear()
+
+
+def _invalidate_pruned_event_caches() -> None:
+    """Discard event views after a committed deletion, including late fills."""
+    global _PRUNE_CACHE_GENERATION
+    with _AGG_CACHE_LOCK:
+        _PRUNE_CACHE_GENERATION += 1
+        _AGG_CACHE.clear()
+        _READ_CACHE.clear()
+        _SPEND_FLOW_CACHE.clear()
 
 
 def _bucket_iso(value: Any, secs: float) -> Any:
@@ -14164,6 +14175,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         _ck = ("spend_flow", days_i, rt_key)
         if _SPEND_FLOW_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
+                prune_generation = _PRUNE_CACHE_GENERATION
                 hit = _SPEND_FLOW_CACHE.get(_ck)
                 if hit is not None and (time.monotonic() - hit[0]) < _SPEND_FLOW_CACHE_TTL:
                     return hit[1]
@@ -14212,7 +14224,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
             out = build_spend_flow_slice([], days=days_i)
         if _SPEND_FLOW_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
-                _SPEND_FLOW_CACHE[_ck] = (time.monotonic(), out)
+                if prune_generation == _PRUNE_CACHE_GENERATION:
+                    _SPEND_FLOW_CACHE[_ck] = (time.monotonic(), out)
         return out
 
     def query_rollup_runtime_daily(
@@ -20541,6 +20554,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         _ck = (agent_id, since, until, runtime)
         if _AGG_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
+                prune_generation = _PRUNE_CACHE_GENERATION
                 _hit = _AGG_CACHE.get(_ck)
                 if _hit is not None and (time.monotonic() - _hit[0]) < _AGG_CACHE_TTL:
                     return _hit[1]
@@ -20619,7 +20633,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                  for r in self._fetch(sql, params)]
         if _AGG_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
-                _AGG_CACHE[_ck] = (time.monotonic(), _rows)
+                if prune_generation == _PRUNE_CACHE_GENERATION:
+                    _AGG_CACHE[_ck] = (time.monotonic(), _rows)
         return _rows
 
     def activity_heatmap(
@@ -20845,6 +20860,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         key = _read_cache_key(method, kw)
         now = time.monotonic()
         with _AGG_CACHE_LOCK:
+            prune_generation = _PRUNE_CACHE_GENERATION
             hit = _READ_CACHE.get(key)
             if hit is not None and (now - hit[0]) < _AGG_CACHE_TTL:
                 _READ_CACHE_HITS["hit"] += 1
@@ -20852,6 +20868,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         rows = compute()
         with _AGG_CACHE_LOCK:
             _READ_CACHE_HITS["miss"] += 1
+            if prune_generation != _PRUNE_CACHE_GENERATION:
+                return rows
             if len(_READ_CACHE) >= _READ_CACHE_MAX:
                 for k in [k for k, v in _READ_CACHE.items() if (now - v[0]) >= _AGG_CACHE_TTL]:
                     _READ_CACHE.pop(k, None)
@@ -21039,6 +21057,9 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                                 """,
                                 [rows_to_drop],
                             )
+                            # The native Count is only for cache visibility;
+                            # preserve the existing public rowcount fallback.
+                            actual_deleted = cur.fetchone()[0]
                             # DuckDB returns rowcount=-1 for DELETE in some
                             # versions; if so, trust our planned count.
                             try:
@@ -21048,6 +21069,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                             deleted = rc if rc is not None and rc >= 0 else rows_to_drop
                             if deleted:
                                 self._invalidate_activity_locked()
+                        if actual_deleted:
+                            _invalidate_pruned_event_caches()
         # CHECKPOINT forces DuckDB to merge WAL → main file, reclaiming space
         # similarly to SQLite VACUUM. Cheaper than full VACUUM on large DBs.
         with self._write_lock:
@@ -21079,13 +21102,16 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         et = (event_type or "").strip()
         if not et:
             raise ValueError("event_type is required")
-        with self._write_lock, _txn(self._conn):
-            before = self._conn.execute(
-                "SELECT COUNT(*) FROM events WHERE event_type = ?", [et]
-            ).fetchone()[0]
-            self._conn.execute("DELETE FROM events WHERE event_type = ?", [et])
+        with self._write_lock:
+            with _txn(self._conn):
+                before = self._conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE event_type = ?", [et]
+                ).fetchone()[0]
+                self._conn.execute("DELETE FROM events WHERE event_type = ?", [et])
+                if before:
+                    self._invalidate_activity_locked()
             if before:
-                self._invalidate_activity_locked()
+                _invalidate_pruned_event_caches()
         return {"deleted_rows": int(before), "event_type": et}
 
     def delete_security_events_by_id_prefix(self, prefix: str) -> dict[str, Any]:
@@ -21173,6 +21199,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                 if deleted:
                     self._invalidate_activity_locked()
                 self._prune_incidents_locked(cutoff_ms)
+            if deleted:
+                _invalidate_pruned_event_caches()
             # Best-effort CHECKPOINT so the on-disk file reflects the
             # delete; mirrors the post-DELETE pattern in ``_vacuum_locked``.
             try:
