@@ -22,12 +22,13 @@ _EPOCH = datetime(1970, 1, 1)
 
 _ISO = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}(?::\d{2})?)"
-    r"(?:[.,](\d{1,9}))?\s*([Zz]|[+-]\d{2}:?\d{2})?$"
+    r"(?:[.,](\d{1,9}))?\s*([Zz]|[+-]\d{2}(?::?\d{2})?)?$"
 )
 _NUMBER = re.compile(r"^\d{1,25}(?:\.\d{1,18})?$")
 
-# An epoch below 1e11 is seconds until the year 5138; the next two bands
-# are the same span in milliseconds and microseconds.
+# The unit of a numeric epoch, by magnitude: below 1e11 is seconds, then
+# milliseconds, microseconds and nanoseconds. Results past int64
+# nanoseconds (the year 2262) are rejected below.
 _UNIT_NS = ((10 ** 11, _NS), (10 ** 14, 1_000_000), (10 ** 17, 1_000), (10 ** 20, 1))
 
 
@@ -53,7 +54,7 @@ def _from_iso(text: str) -> Optional[int]:
     delta = moment - _EPOCH
     seconds = delta.days * 86400 + delta.seconds
     if zone and zone not in ("Z", "z"):
-        hours, minutes = int(zone[1:3]), int(zone[-2:])
+        hours, minutes = int(zone[1:3]), int(zone[-2:]) if len(zone) > 3 else 0
         if hours > 23 or minutes > 59:
             return None
         offset = hours * 3600 + minutes * 60
