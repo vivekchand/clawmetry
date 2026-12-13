@@ -308,20 +308,22 @@ def _try_local_store_heartbeat(interval, now):
         # yet" — don't fall through to the legacy scanner; surface "never"
         # via the populated shell so the UI knows to show no-data state.
         return {
-            "status":            "never",
-            "interval_seconds":  interval,
-            "last_heartbeat_ts": 0,
-            "age_seconds":       None,
-            "last_outcome":      None,
-            "expected_beats":    max(1, 86400 // interval) if interval > 0 else 48,
-            "actual_beats":      0,
-            "on_time_ratio":     0.0,
-            "beats_24h":         0,
-            "ok_count":          0,
-            "action_count":      0,
-            "ok_ratio":          1.0,
-            "recent_beats":      [],
-            "_source":           "local_store",
+            "status":                    "never",
+            "last_heartbeat_ts":         0,
+            "last_heartbeat_age_seconds": None,
+            "expected_interval_seconds": interval,
+            "cadence_24h": {
+                "expected_beats": max(1, 86400 // interval) if interval > 0 else 48,
+                "actual_beats":   0,
+                "on_time_ratio":  0.0,
+            },
+            "ok_vs_action_24h": {
+                "heartbeat_ok_count": 0,
+                "action_taken_count": 0,
+                "ok_ratio":           1.0,
+            },
+            "recent_beats": [],
+            "_source":      "local_store",
         }
 
     cutoff_24h = now - 86400
