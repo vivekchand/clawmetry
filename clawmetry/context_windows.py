@@ -60,7 +60,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 # The fallback when nothing matches. 200K is the modal agent context window
 # in 2026 and is what the pre-table code assumed for everything; keeping it
@@ -219,18 +219,63 @@ def _env_override(model: str) -> int:
     return val if 0 < val <= MAX_CONTEXT_WINDOW else 0
 
 
+def _pattern_matches(pattern: str, m: str) -> bool:
+    """Match ``pattern`` in normalised model string ``m`` with token boundaries
+    so short or digit-ending patterns (``o1``, ``o3``, ``gpt-4-1``, ``llama-3``,
+    ``claude-2``) never false-match inside unrelated words or longer numbers.
+    """
+    if not pattern or not m:
+        return False
+    plen = len(pattern)
+    mlen = len(m)
+    ends_digit = pattern[-1].isdigit()
+    short_pat = plen <= 2
+    start = 0
+    while True:
+        idx = m.find(pattern, start)
+        if idx < 0:
+            return False
+        left_ok = idx == 0 or not m[idx - 1].isalnum()
+        end = idx + plen
+        if end >= mlen:
+            right_ok = True
+        elif short_pat:
+            right_ok = not m[end].isalnum()
+        elif ends_digit:
+            right_ok = not m[end].isdigit()
+        else:
+            right_ok = True
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def _parse_observed(observed_tokens: Any) -> int:
+    """Coerce ``observed_tokens`` to a non-negative int; 0 on bool/non-finite/junk."""
+    if observed_tokens is None or isinstance(observed_tokens, bool):
+        return 0
+    if isinstance(observed_tokens, float) and not math.isfinite(observed_tokens):
+        return 0
+    try:
+        obs = int(observed_tokens)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return obs if obs > 0 else 0
+
+
 def _snap_to_tier(observed: int, family: str = "") -> int:
     """Smallest rung the vendor actually ships that still fits ``observed``.
 
     Falls back to the generic ladder for families we have no published rung
-    list for, and to whole millions above the largest known rung.
+    list for, and to whole multiples of the top rung above the largest tier.
+    Uses exact integer division to avoid float precision loss or overflow.
     """
     ladder = _FAMILY_TIERS.get(family) or _TIERS_GENERIC
     for tier in ladder:
         if observed <= tier:
             return tier
     top = max(ladder[-1], _TIERS_GENERIC[-1])
-    return int(math.ceil(observed / top) * top)
+    return ((observed + top - 1) // top) * top
 
 
 def resolve_context_window(
@@ -248,18 +293,17 @@ def resolve_context_window(
     ``source='default'`` so callers can badge it as an estimate.
     """
     m = _normalise(model)
-    obs = 0
-    try:
-        obs = max(0, int(observed_tokens or 0))
-    except (TypeError, ValueError):
-        obs = 0
+    obs = _parse_observed(observed_tokens)
 
-    # Family is resolved independently of the window, so an explicit marker
-    # or an env pin still snaps on the right vendor ladder.
+    # Resolve the table hit once so family is always available for vendor-rung
+    # snapping even when an env pin or explicit 1M marker overrides the base.
+    table_tokens = DEFAULT_CONTEXT_WINDOW
+    table_label = ""
     family = ""
-    for pattern, _tokens, _label, fam in MODEL_CONTEXT_WINDOWS:
-        if pattern in m:
-            family = fam
+    table_hit = False
+    for pattern, tokens, label, fam in MODEL_CONTEXT_WINDOWS:
+        if _pattern_matches(pattern, m):
+            table_tokens, table_label, family, table_hit = tokens, label, fam, True
             break
 
     pinned = _env_override(model)
@@ -269,21 +313,19 @@ def resolve_context_window(
         )
     elif _has_1m_marker(m):
         # The operator spelled the window out in the model string. Trust it
-        # over the table — this is how the 1M betas are surfaced before the
+        # over the table: this is how the 1M betas are surfaced before the
         # model id itself changes.
         base, source, confidence, matched = (
             1_000_000, "explicit_marker", "exact", "1m",
+        )
+    elif table_hit:
+        base, source, confidence, matched = (
+            table_tokens, "model_table", "inferred", table_label,
         )
     else:
         base, source, confidence, matched = (
             DEFAULT_CONTEXT_WINDOW, "default", "fallback", "",
         )
-        for pattern, tokens, label, _fam in MODEL_CONTEXT_WINDOWS:
-            if pattern in m:
-                base, source, confidence, matched = (
-                    tokens, "model_table", "inferred", label,
-                )
-                break
 
     if obs > base:
         # Ground truth beats the table. Snap up to a rung the vendor ships,
