@@ -3,6 +3,7 @@
 AC-PROM-046.1: source-level regressions only. Released native/UI acceptance
 remains separately required by the private closure ledger.
 """
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -106,3 +107,91 @@ def test_lookup_and_command_keep_one_root_when_process_environment_changes(conte
     monkeypatch.setattr(sync, "_openclaw_task_lookup", lookup)
     assert sync._openclaw_cancel_task("owned-task")["ok"] is True
     assert Path(calls[0][1]["OPENCLAW_STATE_DIR"]) == root.resolve()
+
+
+@pytest.mark.parametrize("operation", ["cancel", "cron"])
+@pytest.mark.parametrize("failure", ["context", "exception", "stderr", "scope", "success"])
+def test_native_control_copies_never_expose_inert_diagnostic_canary(
+        context, monkeypatch, caplog, operation, failure):
+    from clawmetry import openclaw_control_context as native
+    # Manufactured credential-shaped bytes, never an actual credential.
+    canary = "ghp_" + "A" * 40
+    monkeypatch.setattr(sync, "_openclaw_task_lookup", lambda *a, **k: "owned-task")
+    if failure == "context":
+        def refuse(*a, **k):
+            raise native.UnqualifiedControlContext(canary)
+        monkeypatch.setattr(native, "native_control_context", refuse)
+    else:
+        def run(*a, **k):
+            if failure == "exception":
+                raise OSError(canary)
+            return SimpleNamespace(returncode=0 if failure == "success" else 1,
+                                   stdout=json.dumps({"jobs": [], "note": canary}),
+                                   stderr=("pairing required " if failure == "scope" else "") + canary)
+        monkeypatch.setattr(sync.subprocess, "run", run)
+    result = (sync._openclaw_cancel_task("owned-task") if operation == "cancel"
+              else sync.run_openclaw_cron("list", ["--all"]))
+    assert canary not in json.dumps(result)
+    assert canary not in caplog.text
+    assert result["ok"] is (failure == "success")
+    assert result["scope_pending"] is (failure == "scope")
+    if failure == "scope":
+        assert "openclaw devices approve" in result["error"]
+    if operation == "cron" and failure == "success":
+        assert result["result"]["jobs"] == []
+
+
+def test_cron_error_canary_does_not_reach_actual_http_response(context, monkeypatch):
+    from flask import Flask
+
+    import dashboard
+    from routes import crons
+    canary = "ghp_" + "B" * 40
+    monkeypatch.setattr(dashboard, "_budget_paused", False)
+    monkeypatch.setattr(crons, "_ls_call", lambda *a, **k:
+                        [{"cron_id": "owned", "agent_type": "openclaw"}])
+    monkeypatch.setattr(sync.subprocess, "run", lambda *a, **k:
+                        SimpleNamespace(returncode=1, stdout="", stderr=canary))
+    app = Flask(__name__)
+    app.register_blueprint(crons.bp_crons)
+    response = app.test_client().post("/api/cron/run", json={"runtime": "openclaw", "jobId": "owned"})
+    assert response.status_code == 502
+    assert canary not in response.get_data(as_text=True)
+
+
+def test_cancel_error_canary_does_not_reach_actual_guard_trace(context, monkeypatch):
+    from clawmetry.guard_actuator import guard_actuate
+    canary = "ghp_" + "C" * 40
+    monkeypatch.setattr(sync, "_hitl_set_pause", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "_openclaw_task_lookup", lambda *a, **k: "owned-task")
+    monkeypatch.setattr(sync.subprocess, "run", lambda *a, **k:
+                        SimpleNamespace(returncode=1, stdout="", stderr=canary))
+    result = guard_actuate("openclaw", "owned-task", "", "stop")
+    assert result["ok"] is False
+    assert canary not in json.dumps(result)
+
+
+def test_successful_command_keeps_success_when_scanner_fails(context, monkeypatch, caplog):
+    from clawmetry import redaction
+    def fail(*a, **k):
+        raise RuntimeError("owned scanner failure")
+    monkeypatch.setattr(redaction, "scrub_payload", fail)
+    result = sync.run_openclaw_cron("list", ["--all"])
+    assert result["ok"] is True
+    assert result["result"] is None
+    assert result["result_content_withheld"] is True
+    assert result["raw"] == ""
+    assert "owned scanner failure" not in caplog.text
+
+
+@pytest.mark.parametrize("stdout,expected", [
+    ("0", 0), ("false", False), ('{"jobs": []}', {"jobs": []}),
+    ('Native status\n{"jobs": []}\nDone', {"jobs": []}),
+])
+def test_safe_cli_json_result_semantics_survive(context, monkeypatch, stdout, expected):
+    monkeypatch.setattr(sync.subprocess, "run", lambda *a, **k:
+                        SimpleNamespace(returncode=0, stdout=stdout, stderr=""))
+    result = sync.run_openclaw_cron("list", ["--all"])
+    assert result["ok"] is True
+    assert result["result"] == expected
+    assert result["result_content_withheld"] is False

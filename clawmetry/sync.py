@@ -11590,11 +11590,11 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     hatch as ``run_openclaw_cron``). Returns
     ``{ok, scope_pending, error, raw}``; classifies a pairing/scope rejection as
     ``scope_pending`` so the caller can show an actionable approval hint."""
-    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext
+    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext, REFUSAL_MESSAGE
     try:
         source_root, env = native_control_context(_get_openclaw_dir())
-    except UnqualifiedControlContext as exc:
-        return {"ok": False, "scope_pending": False, "error": str(exc), "raw": ""}
+    except UnqualifiedControlContext:
+        return {"ok": False, "scope_pending": False, "error": REFUSAL_MESSAGE, "raw": ""}
     lookup = _openclaw_task_lookup(lookup, source_root=source_root)
     if lookup is None:
         return {"ok": False, "scope_pending": False,
@@ -11613,10 +11613,8 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     except subprocess.TimeoutExpired:
         return {"ok": False, "scope_pending": False,
                 "error": "openclaw tasks cancel timed out", "raw": ""}
-    except Exception as e:  # noqa: BLE001
-        # The exception text stays in the log; the result dict can reach an
-        # HTTP response, so it carries a fixed token instead.
-        log.warning("openclaw tasks cancel could not run: %s", e)
+    except Exception:  # noqa: BLE001
+        log.warning("OpenClaw task cancellation could not start")
         return {"ok": False, "scope_pending": False,
                 "error": "openclaw_cli_error", "raw": ""}
     blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -11624,14 +11622,14 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     scope_pending = ("pairing required" in low or "scope upgrade" in low
                      or "more scopes than currently approved" in low)
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "exit %d" % proc.returncode).strip()
+        err = "OpenClaw task cancellation failed. Check the native gateway on this machine."
         if scope_pending:
             err = ("Stopping an OpenClaw run needs a one-time gateway approval. "
                    "On the host run `openclaw devices list` then "
                    "`openclaw devices approve <id>`, then retry.")
         return {"ok": False, "scope_pending": scope_pending,
-                "error": err[:500], "raw": blob[:1000]}
-    return {"ok": True, "scope_pending": False, "error": "", "raw": blob[:1000]}
+                "error": err, "raw": ""}
+    return {"ok": True, "scope_pending": False, "error": "", "raw": ""}
 
 
 def _proc_control_cwd_backfill(runtime: str, session_id: str) -> str:
@@ -19405,12 +19403,12 @@ def run_openclaw_cron(subcmd, extra_args=None, timeout=40):
     ``scope upgrade pending approval``) — the caller surfaces an actionable
     "approve the device pairing" message instead of a generic failure.
     """
-    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext
+    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext, REFUSAL_MESSAGE, public_cli_result
     try:
         _, env = native_control_context(_get_openclaw_dir())
-    except UnqualifiedControlContext as exc:
+    except UnqualifiedControlContext:
         return {"ok": False, "result": None, "scope_pending": False,
-                "error": str(exc), "raw": ""}
+                "error": REFUSAL_MESSAGE, "raw": ""}
     binp = _resolve_openclaw_bin()
     if not binp:
         return {"ok": False, "result": None, "scope_pending": False,
@@ -19436,9 +19434,10 @@ def run_openclaw_cron(subcmd, extra_args=None, timeout=40):
     except subprocess.TimeoutExpired:
         return {"ok": False, "result": None, "scope_pending": False,
                 "error": "openclaw cron %s timed out" % subcmd, "raw": ""}
-    except Exception as e:
+    except Exception:
+        log.warning("OpenClaw cron command could not start")
         return {"ok": False, "result": None, "scope_pending": False,
-                "error": str(e)[:400], "raw": ""}
+                "error": "OpenClaw cron command could not start. Check the native CLI on this machine.", "raw": ""}
 
     blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
     low = blob.lower()
@@ -19448,28 +19447,18 @@ def run_openclaw_cron(subcmd, extra_args=None, timeout=40):
         or "more scopes than currently approved" in low
     )
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "exit %d" % proc.returncode).strip()
+        err = "OpenClaw cron command failed. Check the native gateway on this machine."
         if scope_pending:
             err = ("Cron write needs a one-time gateway approval. On the host "
                    "run `openclaw devices list` then `openclaw devices approve "
                    "<id>` (or approve the pairing prompt), then retry.")
         return {"ok": False, "result": None, "scope_pending": scope_pending,
-                "error": err[:500], "raw": blob[:1000]}
+                "error": err, "raw": ""}
     # Success: parse the JSON the CLI emitted (best-effort — some subcommands
     # print a human line before/after the JSON object).
-    parsed = None
-    try:
-        parsed = json.loads(proc.stdout.strip())
-    except Exception:
-        import re as _re
-        m = _re.search(r"(\{.*\}|\[.*\])", proc.stdout, _re.DOTALL)
-        if m:
-            try:
-                parsed = json.loads(m.group(1))
-            except Exception:
-                parsed = None
+    parsed, withheld = public_cli_result(proc.stdout)
     return {"ok": True, "result": parsed, "scope_pending": False,
-            "error": "", "raw": blob[:1000]}
+            "error": "", "raw": "", "result_content_withheld": withheld}
 
 
 def _selfevolve_build_context(workspace=None):
