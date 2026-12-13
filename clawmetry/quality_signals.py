@@ -688,6 +688,17 @@ def _nonneg_float(v: Any, default: float) -> float:
     return f if math.isfinite(f) and f >= 0 else default
 
 
+def _effective_session_scope(events, session_id="") -> Callable[[NormalizedEvent], str | None]:
+    """Use one ownership rule for outcome joins and repeated-input groups."""
+    scopes = {e.session_id for e in events if e.session_id}
+    fallback = session_id if not scopes or scopes == {session_id} else None
+
+    def scope(e):
+        return e.session_id or fallback
+
+    return scope
+
+
 def _tool_outcomes_by_call(events, *, session_id="") -> dict[int, NormalizedEvent]:
     """Unique session-scoped outcomes; uncertainty cannot establish failure.
 
@@ -695,11 +706,7 @@ def _tool_outcomes_by_call(events, *, session_id="") -> dict[int, NormalizedEven
     Explicit references never fall back to temporal inference. Legacy inference
     requires a unique outstanding call and consumes each result once.
     """
-    scopes = {e.session_id for e in events if e.session_id}
-    fallback = session_id if not scopes or scopes == {session_id} else None
-
-    def scope(e):
-        return e.session_id or fallback
+    scope = _effective_session_scope(events, session_id)
 
     def reported(e):
         return e.tool_call_id_reported or bool(e.tool_call_id)
@@ -823,10 +830,13 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
     limit = _pos_int(thresholds.get("thrash_repeats", 4), 4)
 
     outcomes = _tool_outcomes_by_call(events, session_id=session_id)
+    scope = _effective_session_scope(events, session_id)
 
-    by_digest: dict[str, list[NormalizedEvent]] = {}
+    by_digest: dict[tuple[str, str], list[NormalizedEvent]] = {}
     for c in calls:
-        by_digest.setdefault(c.input_digest, []).append(c)
+        owner = scope(c)
+        if owner is not None:
+            by_digest.setdefault((owner, c.input_digest), []).append(c)
 
     # Check every candidate group >= limit so a benign high-count polling loop
     # never masks a genuinely failing thrash loop on another digest.
@@ -837,7 +847,7 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
         return None
     candidates.sort(key=lambda item: -len(item[1]))
 
-    best: tuple[int, int, str, list[NormalizedEvent], list[dict[str, Any]]] | None = None
+    best: tuple[int, int, tuple[str, str], list[NormalizedEvent], list[dict[str, Any]]] | None = None
     for k, group in candidates:
         failing = 0
         failures: list[dict[str, Any]] = []
@@ -865,7 +875,7 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
             best = cand
     if best is None:
         return None
-    _, failing, worst_key, worst, exhibits = best
+    _, failing, (worst_scope, worst_key), worst, exhibits = best
     return Verdict(
         name="tool_thrash",
         runtime=runtime,
@@ -878,7 +888,7 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
                    "source": thresholds.get("_source", "cold-start default")},
         window={"events_examined": len(events), "tool_calls": len(calls)},
         exhibits=exhibits,
-        session_id=session_id,
+        session_id=worst_scope or session_id,
     )
 
 

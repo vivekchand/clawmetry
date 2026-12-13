@@ -101,7 +101,8 @@ def test_same_native_id_is_scoped_to_its_session():
             rows.extend([call(1000 + 10 * i, identity=str(i), session=session),
                          result(1001 + 10 * i, str(i), error=error, session=session)])
     verdict, = thrash(rows)
-    assert verdict.observed["identical_calls"] == 10
+    assert verdict.session_id == "b"
+    assert verdict.observed["identical_calls"] == 5
     assert verdict.observed["failed"] == 5
 
 
@@ -350,3 +351,70 @@ def test_unordered_legacy_receipt_cannot_clear_an_outstanding_call():
     for i in range(5):
         rows.extend([call(1010 + i * 10), result(1011 + i * 10, name="")])
     assert not thrash(rows)
+
+
+def test_separate_one_call_sessions_cannot_form_a_repeat_group():
+    rows = []
+    for i in range(5):
+        rows.extend([call(1000 + 10 * i, identity=str(i), session="session-" + str(i)),
+                     result(1001 + 10 * i, str(i), session="session-" + str(i))])
+    assert not thrash(rows)
+
+
+def test_repeated_failing_session_is_not_combined_with_unrelated_sessions():
+    rows = []
+    for i in range(5):
+        rows.extend([call(1000 + 10 * i, identity="a" + str(i), session="repeated"),
+                     result(1001 + 10 * i, "a" + str(i), session="repeated"),
+                     call(1002 + 10 * i, identity="b" + str(i), session="other-" + str(i)),
+                     result(1003 + 10 * i, "b" + str(i), session="other-" + str(i))])
+    verdict, = thrash(rows)
+    assert verdict.session_id == "repeated"
+    assert verdict.observed["identical_calls"] == 5
+    assert verdict.observed["failed"] == 5
+    assert len(verdict.exhibits) == 5
+
+
+def test_ambiguous_anonymous_calls_cannot_inflate_a_proven_session_group():
+    rows = []
+    for i in range(5):
+        rows.extend([call(1000 + 10 * i, identity=str(i), session="owned"),
+                     result(1001 + 10 * i, str(i), session="owned")])
+    for i in range(5):
+        rows.extend([call(1100 + 10 * i), result(1101 + 10 * i)])
+    verdict, = thrash(rows)
+    assert verdict.session_id == "owned"
+    assert verdict.observed["identical_calls"] == 5
+    assert verdict.observed["failed"] == 5
+
+
+def test_explicit_assessment_owner_is_the_shared_unambiguous_scope():
+    rows = []
+    for i in range(5):
+        owner = "owned" if i % 2 else ""
+        rows.extend([call(1000 + 10 * i, identity=str(i), session=owner),
+                     result(1001 + 10 * i, str(i), session=owner)])
+    assessment = assess_session(rows, runtime="claude_code", session_id="owned",
+                                thresholds={"tool_error_pct": 100, "thrash_repeats": 4})
+    verdict, = [v for v in assessment.verdicts if v.name == "tool_thrash"]
+    assert verdict.session_id == "owned"
+    assert verdict.observed["identical_calls"] == 5
+    assert verdict.observed["failed"] == 5
+
+
+@pytest.mark.parametrize("include_owner", [False, True])
+def test_assessment_cannot_relabel_a_proven_repeat_group(include_owner):
+    rows = []
+    for i in range(5):
+        rows.extend([call(1000 + 10 * i, identity=str(i), session="foreign"),
+                     result(1001 + 10 * i, str(i), session="foreign")])
+    if include_owner:
+        rows.extend([call(1100, identity="one", session="owned"),
+                     result(1101, "one", session="owned")])
+    assessment = assess_session(rows, runtime="claude_code", session_id="owned",
+                                thresholds={"tool_error_pct": 100, "thrash_repeats": 4})
+    verdict, = [v for v in assessment.verdicts if v.name == "tool_thrash"]
+    assert assessment.session_id == "owned"
+    assert verdict.session_id == "foreign"
+    assert verdict.observed["identical_calls"] == 5
+    assert verdict.observed["failed"] == 5
