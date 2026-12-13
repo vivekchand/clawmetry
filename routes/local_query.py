@@ -614,6 +614,29 @@ def http_sessions():
         return jsonify({"error": str(e)[:300]}), 500
 
 
+def _http_rollup(shape: str):
+    """GET for one of the daily rollup shapes of the query contract."""
+    try:
+        args = _coerce_args(shape, request.args.to_dict())
+        return jsonify(_dispatch(shape, args))
+    except Exception as e:
+        return jsonify({"error": str(e)[:300]}), 500
+
+
+@bp_local_query.route("/api/local/runtimes", methods=["GET"])
+def http_runtimes():
+    """Per-runtime daily activity and cost (the contract's ``runtimes`` shape).
+    The docs have always shown this URL; only ``POST /api/local/query``
+    served the shape, so the documented call returned the 404 page."""
+    return _http_rollup("runtimes")
+
+
+@bp_local_query.route("/api/local/models", methods=["GET"])
+def http_models():
+    """Per-model daily tokens and cost (the contract's ``models`` shape)."""
+    return _http_rollup("models")
+
+
 @bp_local_query.route("/api/local/aggregates", methods=["GET"])
 def http_aggregates():
     try:
