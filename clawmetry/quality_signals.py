@@ -704,6 +704,13 @@ def _tool_outcomes_by_call(events, *, session_id="") -> dict[int, NormalizedEven
     def reported(e):
         return e.tool_call_id_reported or bool(e.tool_call_id)
 
+    # Stable input order within one timestamp is not native execution order.
+    # See the entire cohort before assigning an anonymous result, including a
+    # call listed after that result at the same instant.
+    cohort_calls = {}
+    for e in events:
+        if e.kind == "tool_call" and scope(e) is not None:
+            cohort_calls.setdefault((scope(e), e.ts), []).append(e)
     calls, results = {}, {}
     for e in events:
         if e.kind not in ("tool_call", "tool_result") or scope(e) is None:
@@ -733,8 +740,14 @@ def _tool_outcomes_by_call(events, *, session_id="") -> dict[int, NormalizedEven
         if owner is None or e.kind not in ("tool_call", "tool_result"):
             continue
         active = pending.setdefault(owner, {})
+        # Introduce every call in this timestamp cohort before ANY result in
+        # it. An exact retirement earlier in the row order cannot establish
+        # that a same-time anonymous invocation started afterward.
+        for call in cohort_calls.pop((owner, e.ts), ()):
+            if active:
+                ambiguous.add(owner)
+            active[id(call)] = call
         if e.kind == "tool_call":
-            active[id(e)] = e
             continue
         exact_call = result_calls.get(id(e))
         if exact_call is not None:
@@ -752,7 +765,9 @@ def _tool_outcomes_by_call(events, *, session_id="") -> dict[int, NormalizedEven
                     continue
                 if call.ts is not None and e.ts is not None and e.ts > call.ts:
                     matches[id(call)] = e
-                active.clear()
+                    active.clear()
+                else:
+                    ambiguous.add(owner)
             else:
                 ambiguous.add(owner)
     return matches

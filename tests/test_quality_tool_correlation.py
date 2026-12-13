@@ -298,3 +298,55 @@ def test_unique_native_references_do_not_invent_or_require_a_timestamp():
     verdict, = thrash(rows)
     assert verdict.observed["failed"] == 5
     assert all(e["ts"] is None for e in verdict.exhibits)
+
+
+@pytest.mark.parametrize("result_first", [False, True])
+def test_same_timestamp_call_result_boundary_cannot_prove_legacy_ownership(result_first):
+    rows = []
+    for i in range(5):
+        t = 1000 + 10 * i
+        boundary = [result(t + 1, name=""), call(t + 1, "Bash", str(i))]
+        if not result_first:
+            boundary.reverse()
+        rows.extend([call(t), *boundary, result(t + 2, error=False, name="")])
+    assert not thrash(rows)
+
+
+def test_later_exact_outcome_cannot_retroactively_prove_legacy_ownership():
+    rows = []
+    for i in range(5):
+        t = 1000 + 10 * i
+        rows.extend([call(t), call(t + .1, "Bash", str(i), str(i)),
+                     result(t + 1, str(i), error=False, name="Bash"),
+                     result(t + 2, name="")])
+    assert not thrash(rows)
+
+
+def test_exact_outcomes_remain_valid_at_same_timestamp_boundary():
+    rows = []
+    for i in range(5):
+        t = 1000 + 10 * i
+        rows.extend([call(t, identity="r" + str(i)),
+                     result(t + 1, "r" + str(i)),
+                     call(t + 1, "Bash", str(i), "b" + str(i)),
+                     result(t + 2, "b" + str(i), error=False, name="Bash")])
+    verdict, = thrash(rows)
+    assert verdict.observed["tool"] == "Read"
+    assert verdict.observed["failed"] == 5
+
+
+def test_same_timestamp_exact_retirement_cannot_order_a_new_legacy_call():
+    rows = []
+    for i in range(5):
+        t = 1000 + 10 * i
+        rows.extend([call(t, "Bash", str(i), str(i)),
+                     result(t + 1, str(i), error=False, name="Bash"),
+                     call(t + 1), result(t + 2, name="")])
+    assert not thrash(rows)
+
+
+def test_unordered_legacy_receipt_cannot_clear_an_outstanding_call():
+    rows = [call(1000), result(1000, name="")]
+    for i in range(5):
+        rows.extend([call(1010 + i * 10), result(1011 + i * 10, name="")])
+    assert not thrash(rows)
