@@ -39,8 +39,11 @@ NEVER raises — any unexpected failure yields the honest empty shape.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import logging
+import math
+import re
 from typing import Any
 
 from clawmetry import cost_basis_surfaces as _cost_labels
@@ -72,17 +75,51 @@ _KEYS_CACHE_WRITE = (
 )
 
 
+_FRAC_SEC_RE = re.compile(r"(\.\d+)")
+
+
+def _parse_days(v: Any, default: int = 7) -> int:
+    """Parse a positive integer window length; fall back to ``default``."""
+    if isinstance(v, bool):
+        return default
+    if isinstance(v, float) and not math.isfinite(v):
+        return default
+    try:
+        iv = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return iv if iv > 0 else default
+
+
+def _parse_data(raw: Any) -> Any:
+    """Decode JSON-string event ``data`` blobs into dicts; pass other values through."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+            except (TypeError, ValueError):
+                return raw
+            if isinstance(parsed, dict):
+                return parsed
+    return raw
+
+
 def _read_int(d: Any, keys: tuple) -> int:
     """First parseable non-negative int across ``keys``; 0 on every failure."""
     if not isinstance(d, dict):
         return 0
     for k in keys:
         v = d.get(k)
-        if v is None:
+        if v is None or isinstance(v, bool):
+            continue
+        if isinstance(v, float) and not math.isfinite(v):
             continue
         try:
             iv = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if iv > 0:
             return iv
@@ -93,6 +130,7 @@ def _usage_from(data: Any) -> dict[str, int] | None:
     """Extract ``{input, output, cache_read, cache_write}`` from an event
     data blob, walking every envelope shape we ingest. ``None`` when the
     event carries no usage (i.e. it is not a model-call boundary)."""
+    data = _parse_data(data)
     if not isinstance(data, dict):
         return None
     candidates: list[Any] = []
@@ -106,21 +144,23 @@ def _usage_from(data: Any) -> dict[str, int] | None:
     am = data.get("assistantMessage")
     if isinstance(am, dict):
         candidates.append(am.get("usage"))
-    # Family adapters (claude_code / codex / …) stash the call usage flat
-    # inside ``extra`` — the "data.extra $0" class of bug lives exactly here.
+    # Family adapters (claude_code / codex / ...) stash the call usage flat
+    # inside ``extra``: the "data.extra $0" class of bug lives here.
     candidates.append(data.get("extra"))
     for u in candidates:
         if not isinstance(u, dict):
             continue
         inp = _read_int(u, _KEYS_INPUT)
         out = _read_int(u, _KEYS_OUTPUT)
-        if inp <= 0 and out <= 0:
+        cache_read = _read_int(u, _KEYS_CACHE_READ)
+        cache_write = _read_int(u, _KEYS_CACHE_WRITE)
+        if inp <= 0 and out <= 0 and cache_read <= 0 and cache_write <= 0:
             continue
         return {
             "input": inp,
             "output": out,
-            "cache_read": _read_int(u, _KEYS_CACHE_READ),
-            "cache_write": _read_int(u, _KEYS_CACHE_WRITE),
+            "cache_read": cache_read,
+            "cache_write": cache_write,
         }
     return None
 
@@ -177,6 +217,22 @@ def _measure_blocks(content: Any, m: dict[str, int]) -> None:
             m["tool_result"] += _json_len_tokens(block.get("content"))
 
 
+def _measure_tool_call_item(item: Any, fallback_name: Any, m: dict[str, int]) -> None:
+    """Classify a single tool_call entry into MCP vs built-in token buckets."""
+    name = None
+    if isinstance(item, dict):
+        fn = item.get("function")
+        fn_name = fn.get("name") if isinstance(fn, dict) else None
+        name = item.get("name") or item.get("tool_name") or fn_name
+    if not name:
+        name = fallback_name
+    tok = _json_len_tokens(item)
+    if _is_mcp_tool(name):
+        m["tool_call_mcp"] += tok
+    else:
+        m["tool_call_builtin"] += tok
+
+
 def _measure_event(event_type: str, data: Any) -> dict[str, int]:
     """Measure one event's content into token-estimate buckets.
 
@@ -187,23 +243,40 @@ def _measure_event(event_type: str, data: Any) -> dict[str, int]:
         "user": 0, "asst_text": 0, "thinking": 0,
         "tool_call_builtin": 0, "tool_call_mcp": 0, "tool_result": 0,
     }
+    data = _parse_data(data)
     if not isinstance(data, dict):
         return m
-    et = (event_type or "").lower()
-    role = str(data.get("role") or "").lower()
+    et = (event_type or "").strip().lower()
+    msg = data.get("message") if isinstance(data.get("message"), dict) else None
+    role = str(
+        data.get("role")
+        or (msg.get("role") if msg is not None else "")
+        or ""
+    ).strip().lower()
     content = data.get("content")
-    if content is None and isinstance(data.get("message"), dict):
-        content = data["message"].get("content")
+    if content is None and msg is not None:
+        content = msg.get("content")
 
     if "result" in et or role == "tool":
         m["tool_result"] += _json_len_tokens(content)
         return m
     if et in ("tool_call", "tool_use", "tool.call", "toolcall"):
-        tok = _json_len_tokens(data.get("tool_calls")) or _json_len_tokens(content)
-        if _is_mcp_tool(data.get("tool_name")):
-            m["tool_call_mcp"] += tok
+        tcalls = data.get("tool_calls")
+        fallback_name = data.get("tool_name") or data.get("name")
+        if isinstance(tcalls, list) and tcalls:
+            for item in tcalls:
+                _measure_tool_call_item(item, fallback_name, m)
         else:
-            m["tool_call_builtin"] += tok
+            tok = (
+                _json_len_tokens(tcalls)
+                or _json_len_tokens(data.get("input"))
+                or _json_len_tokens(data.get("arguments"))
+                or _json_len_tokens(content)
+            )
+            if _is_mcp_tool(fallback_name):
+                m["tool_call_mcp"] += tok
+            else:
+                m["tool_call_builtin"] += tok
         return m
     if et == "thinking":
         m["thinking"] += _est_tokens(content if isinstance(content, str) else None) \
@@ -230,15 +303,51 @@ def _measure_event(event_type: str, data: Any) -> dict[str, int]:
     return m
 
 
-def _ts_second(ts: Any) -> str:
-    """Coarse per-second bucket key for the assistant/model.completed dedupe
-    (same shape as query_aggregates' EPOCH-seconds bucketing)."""
-    s = str(ts or "")
-    return s[:19]
+def _ts_epoch(ts: Any) -> float | None:
+    """Parse an ISO-8601 timestamp or numeric epoch (s or ms) to UTC seconds."""
+    if ts is None or isinstance(ts, bool):
+        return None
+    if isinstance(ts, (int, float)):
+        f = float(ts)
+        if not math.isfinite(f):
+            return None
+        return f / 1000.0 if abs(f) >= 1e11 else f
+    if not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if not s:
+        return None
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    iso = _FRAC_SEC_RE.sub(lambda m: (m.group(1) + "000000")[:7], iso, count=1)
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    try:
+        f = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(f):
+        return None
+    return f / 1000.0 if abs(f) >= 1e11 else f
+
+
+def _ts_second(ts: Any) -> int | str | None:
+    """Coarse per-second UTC bucket key for assistant/model.completed dedupe
+    (same semantics as query_aggregates' EPOCH-seconds bucketing). Returns
+    ``None`` when ``ts`` is absent so missing timestamps never collide."""
+    ep = _ts_epoch(ts)
+    if ep is not None:
+        return int(math.floor(ep))
+    s = str(ts or "").strip()
+    return s[:19] if s else None
 
 
 def _envelope_rank(event_type: str) -> int:
-    et = (event_type or "").lower()
+    et = (event_type or "").strip().lower()
     if et in ("assistant", "message"):
         return 2
     if et == "model.completed":
@@ -247,13 +356,24 @@ def _envelope_rank(event_type: str) -> int:
 
 
 def _num(v: Any) -> float:
+    if isinstance(v, bool):
+        return 0.0
     try:
         f = float(v)
     except (TypeError, ValueError):
         return 0.0
-    if f != f or f in (float("inf"), float("-inf")) or f < 0:
+    if not math.isfinite(f) or f < 0:
         return 0.0
     return f
+
+
+def _basis_for(thinking_bases: set[str]) -> dict[str, str]:
+    basis_out = dict(_BASIS_OUTPUT)
+    if thinking_bases == {"residual"}:
+        basis_out["thinking"] = "residual"
+    elif len(thinking_bases) > 1:
+        basis_out["thinking"] = "mixed"
+    return basis_out
 
 
 def _new_agg() -> dict[str, Any]:
@@ -375,14 +495,16 @@ def spend_actions(slice_: Any) -> list[dict]:
     try:
         if not isinstance(slice_, dict) or slice_.get("insufficient_data"):
             return []
-        try:
-            days = max(1, int(slice_.get("window_days") or 7))
-        except (TypeError, ValueError):
-            days = 7
-        totals = slice_.get("totals") or {}
+        days = _parse_days(slice_.get("window_days"), default=7)
+        totals = slice_.get("totals")
+        if not isinstance(totals, dict):
+            return []
         out_cost = _num(totals.get("output_cost_usd"))
+        out_cats = slice_.get("output_categories")
+        if not isinstance(out_cats, list):
+            return []
         think = next(
-            (c for c in (slice_.get("output_categories") or [])
+            (c for c in out_cats
              if isinstance(c, dict) and c.get("id") == "thinking"),
             None,
         )
@@ -423,16 +545,21 @@ def merge_spend_actions(eff: Any, spend_slice: Any) -> Any:
         def _extend(scope_eff: dict, acts: list[dict]) -> None:
             if not acts:
                 return
-            existing = scope_eff.setdefault("actions", [])
+            existing = scope_eff.get("actions")
+            if not isinstance(existing, list):
+                existing = []
+                scope_eff["actions"] = existing
             have = {a.get("id") for a in existing if isinstance(a, dict)}
             existing.extend(a for a in acts if a["id"] not in have)
             existing.sort(key=lambda a: -_num(a.get("savings_monthly_usd")))
         _extend(eff, spend_actions(spend_slice))
-        by_rt = spend_slice.get("byRuntime") or {}
-        for rt, scope in by_rt.items():
-            entry = (eff.get("byRuntime") or {}).get(rt)
-            if isinstance(entry, dict):
-                _extend(entry, spend_actions(scope))
+        by_rt = spend_slice.get("byRuntime")
+        eff_by_rt = eff.get("byRuntime")
+        if isinstance(by_rt, dict) and isinstance(eff_by_rt, dict):
+            for rt, scope in by_rt.items():
+                entry = eff_by_rt.get(rt)
+                if isinstance(entry, dict):
+                    _extend(entry, spend_actions(scope))
         return eff
     except Exception:  # pragma: no cover - defensive, never-crash rule
         return eff
@@ -455,12 +582,7 @@ def build_spend_flow_slice(events: list[dict], days: int = 7) -> dict:
     Pure; never raises. Bad events are skipped; empty input returns the
     honest ``insufficient_data`` shape.
     """
-    try:
-        days_i = int(days)
-    except (TypeError, ValueError):
-        days_i = 7
-    if days_i <= 0:
-        days_i = 7
+    days_i = _parse_days(days, default=7)
     try:
         return _build(events or [], days_i)
     except Exception as exc:  # pragma: no cover - defensive, never-crash rule
@@ -468,8 +590,32 @@ def build_spend_flow_slice(events: list[dict], days: int = 7) -> dict:
         return _empty_slice(days_i)
 
 
+def _event_sort_key(ev: dict) -> tuple[int, float | str, str]:
+    ep = _ts_epoch(ev.get("ts"))
+    eid = str(ev.get("id") or "")
+    if ep is not None:
+        return (0, ep, eid)
+    return (1, str(ev.get("ts") or ""), eid)
+
+
+def _model_from(ev: dict, data: Any) -> str:
+    raw = str(ev.get("model") or "").strip()
+    if raw:
+        return raw
+    if isinstance(data, dict):
+        d_model = str(data.get("model") or "").strip()
+        if d_model:
+            return d_model
+        msg = data.get("message")
+        if isinstance(msg, dict):
+            m_model = str(msg.get("model") or "").strip()
+            if m_model:
+                return m_model
+    return ""
+
+
 def _build(events: list[dict], days: int) -> dict[str, Any]:
-    # ── group by session, order by (ts, id) ──────────────────────────────
+    # Group by session and order chronologically by UTC epoch then id.
     sessions: dict[str, list[dict]] = {}
     for ev in events:
         if not isinstance(ev, dict):
@@ -479,19 +625,19 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
             continue
         sessions.setdefault(sid, []).append(ev)
     for rows in sessions.values():
-        rows.sort(key=lambda e: (str(e.get("ts") or ""), str(e.get("id") or "")))
+        rows.sort(key=_event_sort_key)
 
     per_runtime: dict[str, dict[str, Any]] = {}
-    thinking_bases: set[str] = set()
+    thinking_bases_by_rt: dict[str, set[str]] = {}
 
-    def _finalize_call(agg: dict[str, Any], call: dict[str, Any]) -> None:
+    def _finalize_call(agg: dict[str, Any], call: dict[str, Any], rt_name: str) -> None:
         """Allocate one call's output tokens/dollars across the output
         categories from the content measured for that call (the usage
         event's own assistant content plus its sibling events up to the
         next call). Family adapters strip thinking text at ingest, so when
         the call demonstrably contained a thinking block but no thinking
         was measured, thinking gets the RESIDUAL (output_tokens minus the
-        measured text/tool-arg components) — never a hardcoded fraction.
+        measured text/tool-arg components), never a hardcoded fraction.
         """
         o_tok = call["o_tok"]
         output_cost = call["output_cost"]
@@ -501,11 +647,11 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
         others = acc["asst_text"] + acc["tool_call_builtin"] + acc["tool_call_mcp"]
         think = acc["thinking"]
         if think > 0:
-            thinking_bases.add("measured")
+            thinking_bases_by_rt.setdefault(rt_name, set()).add("measured")
         elif call["has_thinking"]:
             think = max(0.0, o_tok - others)
             if think > 0:
-                thinking_bases.add("residual")
+                thinking_bases_by_rt.setdefault(rt_name, set()).add("residual")
         total_m = think + others
         if total_m <= 0:
             agg["output"]["assistant_text"]["tokens"] += o_tok
@@ -529,27 +675,34 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
 
     for sid, rows in sessions.items():
         # v3 dedupe: drop the slim model.completed sibling when an
-        # assistant/message row shares its (session, second) bucket.
-        rank2_seconds = {
-            _ts_second(e.get("ts")) for e in rows
-            if _envelope_rank(str(e.get("event_type") or "")) == 2
-            and _usage_from(e.get("data")) is not None
-        }
+        # assistant/message row shares its (session, UTC second) bucket.
+        rank2_seconds = set()
+        for e in rows:
+            if (
+                _envelope_rank(str(e.get("event_type") or "")) == 2
+                and _usage_from(e.get("data")) is not None
+            ):
+                sec = _ts_second(e.get("ts"))
+                if sec is not None:
+                    rank2_seconds.add(sec)
 
         run_user = run_asst = run_tool = 0.0
         rt = ""
         cur_call: dict[str, Any] | None = None
         cur_agg: dict[str, Any] | None = None
+        cur_rt = ""
 
         for ev in rows:
             et = str(ev.get("event_type") or "")
-            data = ev.get("data")
+            et_l = et.strip().lower()
+            data = _parse_data(ev.get("data"))
             if not rt:
-                rt = str(
-                    ev.get("runtime")
-                    or (data.get("_runtime") if isinstance(data, dict) else "")
-                    or "openclaw"
+                ev_rt = str(ev.get("runtime") or "").strip()
+                data_rt = (
+                    str(data.get("_runtime") or "").strip()
+                    if isinstance(data, dict) else ""
                 )
+                rt = ev_rt or data_rt or "openclaw"
 
             m = _measure_event(et, data)
             # Prompt-side content precedes the next call by definition.
@@ -557,14 +710,16 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
             run_tool += m["tool_result"]
 
             usage = _usage_from(data)
+            ts_sec = _ts_second(ev.get("ts"))
             if usage is not None and not (
                 _envelope_rank(et) == 1
-                and _ts_second(ev.get("ts")) in rank2_seconds
+                and ts_sec is not None
+                and ts_sec in rank2_seconds
             ):
-                # ── a model-call boundary ───────────────────────────────
+                # Model-call boundary.
                 if cur_call is not None and cur_agg is not None:
-                    _finalize_call(cur_agg, cur_call)
-                model = str(ev.get("model") or "")
+                    _finalize_call(cur_agg, cur_call, cur_rt)
+                model = _model_from(ev, data)
                 p_tok = usage["input"] + usage["cache_read"] + usage["cache_write"]
                 o_tok = usage["output"]
                 in_price = estimate_event_cost_usd(
@@ -586,7 +741,8 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
                     input_cost = 0.0
                 output_cost = call_cost - input_cost
 
-                agg = per_runtime.setdefault(rt or "openclaw", _new_agg())
+                rt_key = rt or "openclaw"
+                agg = per_runtime.setdefault(rt_key, _new_agg())
                 agg["calls"] += 1
                 agg["cost_usd"] += call_cost
                 agg["input_cost_usd"] += input_cost
@@ -594,9 +750,8 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
                 agg["prompt_tokens"] += p_tok
                 agg["output_tokens"] += o_tok
 
-                # ── input-side attribution (context replayed so far;
-                # excludes this call's own response, which is added to the
-                # running totals below) ─────────────────────────────────
+                # Input-side attribution: context replayed so far, excluding
+                # this call's own response added to the running totals below.
                 measured = run_user + run_asst + run_tool
                 if p_tok > 0:
                     if measured <= p_tok:
@@ -627,14 +782,15 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
                 cur_call = {
                     "o_tok": o_tok,
                     "output_cost": output_cost,
-                    "has_thinking": et == "thinking" or m["thinking"] > 0,
+                    "has_thinking": et_l == "thinking" or m["thinking"] > 0,
                     "acc": _new_call_acc(),
                 }
                 cur_agg = agg
+                cur_rt = rt_key
             elif cur_call is not None:
                 # Sibling assistant events belong to the current call's
                 # response (family adapters emit one event per block).
-                if et == "thinking" and m["thinking"] <= 0:
+                if et_l == "thinking" and m["thinking"] <= 0:
                     cur_call["has_thinking"] = True
 
             if cur_call is not None:
@@ -648,20 +804,19 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
             run_asst += m["asst_text"] + m["tool_call_builtin"] + m["tool_call_mcp"]
 
         if cur_call is not None and cur_agg is not None:
-            _finalize_call(cur_agg, cur_call)
+            _finalize_call(cur_agg, cur_call, cur_rt)
 
-    # ── node scope + per-runtime scopes + links ─────────────────────────
+    # Node scope + per-runtime scopes + links.
     node = _new_agg()
     for agg in per_runtime.values():
         _merge_agg(node, agg)
 
-    basis_out = dict(_BASIS_OUTPUT)
-    if thinking_bases == {"residual"}:
-        basis_out["thinking"] = "residual"
-    elif len(thinking_bases) > 1:
-        basis_out["thinking"] = "mixed"
+    node_thinking_bases: set[str] = set()
+    for bases in thinking_bases_by_rt.values():
+        node_thinking_bases.update(bases)
+    node_basis_out = _basis_for(node_thinking_bases)
 
-    out = _scope_payload(node, days, basis_out)
+    out = _scope_payload(node, days, node_basis_out)
     out["runtimes"] = sorted(
         (
             {
@@ -695,6 +850,7 @@ def _build(events: list[dict], days: int) -> dict[str, Any]:
                 })
     out["links"] = links
     out["byRuntime"] = {
-        rt: _scope_payload(a, days, basis_out) for rt, a in per_runtime.items()
+        rt: _scope_payload(a, days, _basis_for(thinking_bases_by_rt.get(rt, set())))
+        for rt, a in per_runtime.items()
     }
     return out
