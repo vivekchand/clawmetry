@@ -5,7 +5,7 @@
 - Apply configured redaction to session titles, metadata and evaluation details before persistence and to legacy query projections. Repair older stored content through bounded daemon maintenance while preserving identifiers and explicit raw capture settings.
 - Keep Cursor per-turn model observations and native session identities. Recheck process identity after native binding; refuse unqualified control protocols, ambiguous ownership, shared editor conversations and reused processes.
 - Preserve the fresh empty-store heartbeat contract and include DuckDB in the locked API test environments. Add a reusable bounded JSONL reader with strict cursor validation; runtime activation and full long-history qualification require separate changes.
-- Verified targeted baseline failures, repaired regressions, independent source review, cross-repository compatibility and required CI on Linux, macOS and Windows. Replay copies and other pending privacy work remain outside this slice. No complete native-control, long-history or hosted qualification is claimed by this release note.
+- Verified targeted baseline failures, repaired regressions, independent source review, cross-repository compatibility and required CI on Linux, macOS and Windows. This slice covers session content and process binding. Runtime activation, long-history and hosted qualification remain separate delivery steps.
 
 ### Fixed: use persisted runtime observations in the local Agents roster (#6885)
 
