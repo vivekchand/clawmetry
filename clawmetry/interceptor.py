@@ -187,6 +187,15 @@ def _estimate_cost_with_cache(
     try:
         from clawmetry.providers_pricing import estimate_event_cost_usd as _pp_cost
         priced_as = provider if provider in ("anthropic", "openai", "azure-openai") else ""
+        if provider == "openrouter":
+            # OpenRouter reports the OpenAI shape for every model: cached
+            # tokens are inside the prompt count. The table prices an
+            # Anthropic model with cache counts on top of input, so take
+            # them out of input first or they are charged twice.
+            from clawmetry.providers_pricing import provider_for_model
+            if (provider_for_model(model) or "").strip().lower() == "anthropic":
+                input_tokens = max(
+                    int(input_tokens) - int(cache_read_tokens) - int(cache_write_tokens), 0)
         c = _pp_cost(model, input_tokens, output_tokens,
                      cache_read_tokens, cache_write_tokens, provider=priced_as)
         return round(c, 8) if c and c > 0 else None
@@ -411,6 +420,13 @@ def _extract_model_from_response(body_bytes: bytes, provider: str) -> str | None
 
 def _write_event(event: dict[str, Any]) -> None:
     """Thread-safely append an event to the JSONL output file."""
+    try:
+        # Streams nobody finished are parked by the garbage collector and
+        # written here, on an ordinary call path, never from a finalizer.
+        from clawmetry import interceptor_stream as _taps
+        _taps.drain_abandoned()
+    except Exception:
+        pass
     try:
         out_file = _get_output_file()
         out_file.parent.mkdir(parents=True, exist_ok=True)

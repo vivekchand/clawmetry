@@ -140,7 +140,7 @@ class StreamUsage:
         self.provider = provider
         self.model: Optional[str] = None
         self._usage = empty()
-        self._partial = b""
+        self._partial = bytearray()
         self._skipping = False  # inside a line that exceeded MAX_LINE_BYTES
 
     def feed(self, chunk: Any) -> None:
@@ -157,22 +157,22 @@ class StreamUsage:
                 piece = data[start:end]
                 if self._skipping:
                     self._skipping = False
-                    self._partial = b""
+                    self._partial = bytearray()
                 else:
-                    self._line(self._partial + piece)
-                    self._partial = b""
+                    self._line(bytes(self._partial) + piece)
+                    self._partial = bytearray()
                 start = end + 1
         except Exception:
-            self._partial = b""
+            self._partial = bytearray()
 
     def _keep(self, tail: bytes) -> None:
         if self._skipping:
             return
         if len(self._partial) + len(tail) > MAX_LINE_BYTES:
-            self._partial = b""
+            self._partial = bytearray()
             self._skipping = True
             return
-        self._partial += tail
+        self._partial += tail  # bytearray: amortised, not a copy per chunk
 
     def _line(self, line: bytes) -> None:
         if len(line) > MAX_LINE_BYTES:

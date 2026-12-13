@@ -255,3 +255,101 @@ def test_stats_count_cache_tokens_and_unreported_calls(events):
     stats = interceptor_stats.snapshot()
     assert stats["calls"] == 2 and stats["cache_read_tokens"] == 4000
     assert stats["usage_unreported_calls"] == 1 and stats["unpriced_calls"] == 1
+
+
+# ── abandoned streams and the raw object (independent review of 27415ae869) ──
+def test_a_finalizer_never_writes_it_parks_the_call_for_the_next_write():
+    """A finalizer can run inside any allocation, including one made while
+    the writer holds its lock; writing from it deadlocked the process."""
+    import gc
+    from clawmetry import interceptor_stream as taps
+    taps.drain_abandoned()
+    seen = []
+    recorder = taps.Recorder("openai", lambda usage, model, complete: seen.append(complete))
+    recorder.feed(CHAT_STREAM)
+    del recorder
+    gc.collect()
+    assert seen == []  # nothing ran inside the collector
+    assert taps.drain_abandoned() == 1
+    assert seen == [False]
+    assert taps.drain_abandoned() == 0
+
+
+def test_a_dropped_stream_is_recorded_by_the_next_call_not_lost(events):
+    import gc
+    response = _post(_requests_session(ANTHROPIC_STREAM), ANTHROPIC, stream=True)
+    del response
+    gc.collect()
+    assert events() == []
+    _post(_requests_session(json.dumps({
+        "model": "gpt-4o-mini", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()), OPENAI)
+    rows = events()
+    assert len(rows) == 2
+    assert [r for r in rows if r.get("streamed")][0]["stream_complete"] is False
+
+
+def test_concurrent_dropped_streams_do_not_stop_the_process(events):
+    import threading
+    done = []
+
+    def work():
+        for _ in range(150):
+            _post(_requests_session(CHAT_STREAM), OPENAI, stream=True)
+            _post(_requests_session(b"{}"), OPENAI)
+        done.append(1)
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert len(done) == 6, "a thread never finished: the writer lock is stuck"
+
+
+def test_setting_decode_content_on_raw_reaches_the_real_object(events):
+    import gzip
+    import io
+    import shutil
+    response = _post(_requests_session(
+        gzip.compress(CHAT_STREAM), {"Content-Encoding": "gzip"}), OPENAI, stream=True)
+    response.raw.decode_content = True
+    out = io.BytesIO()
+    shutil.copyfileobj(response.raw, out)
+    assert out.getvalue() == CHAT_STREAM
+    (event,) = events()
+    assert event["input_tokens"] == 120 and event["streamed"] is True and "stream_complete" not in event
+
+
+def test_raw_works_as_a_context_manager_and_an_iterator(events):
+    response = _post(_requests_session(CHAT_STREAM), OPENAI, stream=True)
+    with response.raw as raw:
+        first = next(raw)
+        rest = b"".join(raw)
+    assert first + rest == CHAT_STREAM
+    (event,) = events()
+    assert event["input_tokens"] == 120 and event["streamed"] is True and "stream_complete" not in event
+
+
+def test_one_read_of_everything_is_a_complete_stream(events):
+    response = _post(_requests_session(CHAT_STREAM), OPENAI, stream=True)
+    assert response.raw.read() == CHAT_STREAM
+    (event,) = events()
+    assert event["input_tokens"] == 120 and event["streamed"] is True and "stream_complete" not in event
+
+
+def test_a_reply_tapped_by_a_redirect_hop_is_recorded_once(events):
+    from clawmetry import interceptor_stream as taps
+    response = _post(_requests_session(CHAT_STREAM), OPENAI, stream=True)
+    again = []
+    taps.tap_requests(response, taps.Recorder("openai", lambda *a: again.append(a)))
+    assert b"".join(response.iter_content(64)) == CHAT_STREAM
+    assert again == [] and len(events()) == 1
+
+
+def test_openrouter_cached_tokens_are_not_charged_twice_for_a_claude_model():
+    from clawmetry import interceptor
+    args = ("anthropic/claude-sonnet-4.5", 1_000_000, 100_000, 500_000, 0)
+    routed = interceptor._estimate_cost_with_cache(args[0], "openrouter", *args[1:])
+    plain = interceptor._estimate_cost_with_cache(args[0], "openrouter", 1_000_000, 100_000, 0, 0)
+    assert routed is not None and plain is not None
+    assert routed < plain  # half the prompt was read from cache, so it costs less

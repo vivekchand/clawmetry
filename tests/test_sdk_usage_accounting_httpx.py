@@ -100,6 +100,24 @@ class HttpxUsage(unittest.TestCase):
             rows = [json.loads(line) for line in handle if line.strip()]
         return [row for row in rows if row.get("type") == "llm_call"]
 
+    def test_a_body_read_by_a_hook_is_recorded_at_once_and_complete(self):
+        """A response hook that reads the body leaves no stream to watch. The
+        call used to appear only after a collector pass, or never."""
+        client = httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(
+                200, stream=_Sync(pieces(CHAT_STREAM, 17)))),
+            event_hooks={"response": [lambda response: response.read()]})
+        with client.stream("POST", OPENAI, json={"model": "gpt-4o-mini", "stream": True}) as response:
+            self.assertEqual(response.read(), CHAT_STREAM)
+        (event,) = self.events()
+        self.assertEqual((event["input_tokens"], event["output_tokens"]), (120, 30))
+        self.assertTrue(event["streamed"])
+        self.assertNotIn("stream_complete", event)
+
+    def test_tap_classes_are_built_once(self):
+        from clawmetry import interceptor_stream as taps
+        self.assertIs(taps._httpx_taps()["sync"], taps._httpx_taps()["sync"])
+
     def test_stream_is_untouched_and_accounted(self):
         for url, stream, expect in (
             (OPENAI, CHAT_STREAM, (120, 30)),
