@@ -39,6 +39,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
+from clawmetry import otel_export_cursor as _cursor
 from clawmetry import url_guard as _url_guard
 
 _EXPORT_ENDPOINT_ENV = "CLAWMETRY_OTEL_EXPORT_ENDPOINT"
@@ -65,10 +66,20 @@ _stats: dict[str, Any] = {
     "last_flush_at": None,
     "spans_sent": 0,
     "last_error": None,
+    "events_exported": 0,
+    "backlog_pending": False,
+    "cursor_created_at": None,
+    "cursor_saved": None,
+    "pages_rejected": 0,
+    "events_rejected": 0,
+    "last_rejection": None,
 }
 _stats_lock = threading.Lock()
-# ISO-8601 watermark — only sessions updated after this are exported on each flush.
-_last_watermark: str | None = None
+# Last accepted (created_at, id) per destination, mirrored to disk by
+# clawmetry/otel_export_cursor.py so a restart continues from it.
+_positions: dict[str, tuple] = {}
+# Consecutive permanent refusals of the page at the cursor, per destination.
+_refusals: dict[str, int] = {}
 _watermark_lock = threading.Lock()
 
 
@@ -242,13 +253,120 @@ def _build_payload(spans: list[dict]) -> bytes:
 
 # ── Flush logic ─────────────────────────────────────────────────────────────
 
-def _flush_once(endpoint: str, headers: dict) -> int:
-    """Query DuckDB, build spans for new sessions, POST to endpoint.
+_PAGE_SIZE = 500
+_MAX_PAGES_ENV = "CLAWMETRY_OTEL_EXPORT_MAX_PAGES"
+_DEFAULT_MAX_PAGES = 20
+_SETTLE_MS = 2000
+_BACKFILL_ENV = "CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS"
+_DEFAULT_BACKFILL_HOURS = 24.0
+# A page the collector refuses with one of these will be refused again.
+_PERMANENT_HTTP = (400, 413, 422)
+_REJECT_AFTER = 3
+
+
+class _PageRefused(RuntimeError):
+    """The collector answered a page with a status that will not change."""
+
+
+def _cursor_key(scope: str, endpoint: str) -> str:
+    """One position per destination per store file (a sample store or another
+    ``CLAWMETRY_LOCAL_STORE_PATH`` must not move the real store's cursor)."""
+    from clawmetry import local_store as _ls
+    return _cursor.key(scope, endpoint, str(getattr(_ls, "DB_PATH", "")))
+
+
+def _first_position() -> tuple:
+    """Where a destination with no saved position starts.
+
+    The last ``CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS`` (default 24) of ingest,
+    or everything retained when that is ``all``. Starting at the oldest
+    event by default would send a collector that bills per span the whole
+    history the first time this version runs.
+    """
+    raw = str(os.environ.get(_BACKFILL_ENV, "")).strip().lower()
+    if raw == "all":
+        return _cursor.START
+    try:
+        hours = float(raw) if raw else _DEFAULT_BACKFILL_HOURS
+    except ValueError:
+        hours = _DEFAULT_BACKFILL_HOURS
+    if not (0 <= hours < 1e6):
+        hours = _DEFAULT_BACKFILL_HOURS
+    return (max(int((time.time() - hours * 3600) * 1000), 0), "")
+
+
+def _max_pages() -> int:
+    try:
+        return max(1, min(int(os.environ.get(_MAX_PAGES_ENV, _DEFAULT_MAX_PAGES)), 1000))
+    except (TypeError, ValueError):
+        return _DEFAULT_MAX_PAGES
+
+
+def _post(endpoint: str, headers: dict, spans: list[dict]) -> None:
+    """POST one payload; raises on an HTTP or connection error."""
+    req = urllib.request.Request(
+        endpoint,
+        data=_build_payload(spans),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "clawmetry-otel-exporter/1.0",
+            **headers,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - url_guard.is_http_url
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        kind = _PageRefused if exc.code in _PERMANENT_HTTP else RuntimeError
+        raise kind(f"OTLP HTTP {exc.code}: {exc.reason}") from exc
+
+
+def _page_spans(store, events: list[dict]) -> list[dict]:
+    """Spans for one page: each touched session in full, then its tool calls."""
+    session_ids = sorted({str(e.get("session_id")) for e in events if e.get("session_id")})
+    spans: list[dict] = []
+    if session_ids:
+        # Whole-session rows: a ``since`` window here made the span carry only
+        # the tokens and cost of the events after the watermark.
+        rows = store.query_sessions(session_ids=session_ids, limit=len(session_ids)) or []
+        if not rows:
+            # Events exist for these sessions, so an empty answer is a failed
+            # read (the dashboard's proxy turns a daemon timeout into []).
+            # Retry the page; sending it without its session spans would
+            # leave the tool spans without a parent for good.
+            raise RuntimeError("session rows unavailable for an export page")
+        # The session row carries no agent type; take it from the session's
+        # own events so the span is not labelled with the default system.
+        systems = {str(e.get("session_id")): e.get("agent_type") for e in events if e.get("agent_type")}
+        for row in rows:
+            if not row.get("agent_type") and systems.get(str(row.get("session_id"))):
+                row["agent_type"] = systems[str(row.get("session_id"))]
+        spans.extend(s for s in (_session_to_span(r) for r in rows) if s is not None)
+    for ev in events:
+        try:
+            spans.extend(_tool_event_to_span(ev))
+        except Exception:
+            continue
+    return spans
+
+
+def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
+    """Export every stored event the collector has not accepted yet.
+
+    Pages through the store in ingest order, oldest first, from a durable
+    cursor (``clawmetry/otel_export_cursor.py``). The cursor moves only after
+    the collector accepted a page, so a failed POST is retried from the same
+    place and a restart continues instead of starting again. A destination
+    with no saved position starts ``CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS``
+    back (default 24, ``all`` for everything retained). A page the collector
+    refuses with 400, 413 or 422 on three ticks running is given up and
+    counted in ``pages_rejected`` / ``events_rejected``. At most
+    ``CLAWMETRY_OTEL_EXPORT_MAX_PAGES`` pages per call keep a tick bounded;
+    ``backlog_pending`` says when a tick stopped on that budget.
 
     Returns number of spans sent; raises on HTTP / connection errors.
     """
-    global _last_watermark
-
     # The endpoint is operator configuration, not a literal: start_exporter()
     # reads it from CLAWMETRY_OTEL_EXPORT_ENDPOINT or from the `otlp_endpoint`
     # key in ~/.clawmetry/config.json. `urlopen` also speaks file:// and
@@ -262,71 +380,84 @@ def _flush_once(endpoint: str, headers: dict) -> int:
         raise RuntimeError(
             "configured OTLP export endpoint is not an http(s) URL")
 
+    cursor_key = _cursor_key(scope, endpoint)
     with _watermark_lock:
-        since = _last_watermark
+        position = _positions.get(cursor_key)
+    if position is None:
+        position = _cursor.load(cursor_key) or _first_position()
 
     # Use get_store() — in the dashboard process this returns _ProxyStore which
-    # forwards query_sessions() to the daemon's local_server via HTTP, so we
-    # never hold a DuckDB writer lock here.
+    # forwards the read to the daemon's local_server via HTTP, so we never
+    # hold a DuckDB writer lock here.
     from clawmetry.local_store import get_store
     store = get_store(read_only=True)
-    sessions: list[dict] = store.query_sessions(since=since, limit=200) or []
 
-    spans = [s for s in (_session_to_span(r) for r in sessions) if s is not None]
-
-    # Child execute_tool spans for tool-call events in the same window.
-    events: list[dict] = []
-    try:
-        events = store.query_events(since=since, limit=500) or []
-    except Exception:
-        events = []
-    for ev in events:
+    sent = 0
+    pending = False
+    budget = _max_pages()
+    for page_no in range(budget):
+        events = store.query_events_ingest_page(
+            after_created_at=position[0], after_id=position[1],
+            limit=_PAGE_SIZE, settle_ms=_SETTLE_MS,
+        ) or []
+        if not events:
+            break
+        last = events[-1]
         try:
-            spans.extend(_tool_event_to_span(ev))
-        except Exception:
-            continue
-
-    if not spans:
-        return 0
-
-    body = _build_payload(spans)
-    req = urllib.request.Request(
-        endpoint,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "clawmetry-otel-exporter/1.0",
-            **headers,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - url_guard.is_http_url
-            resp.read()
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"OTLP HTTP {exc.code}: {exc.reason}") from exc
-
-    # Advance watermark to the most-recent timestamp we just exported.
-    newest = max(
-        (
-            *(r.get("updated_at") or r.get("started_at") or "" for r in sessions),
-            *(str(e.get("ts") or "") for e in events),
-        ),
-        default="",
-    )
-    if newest:
+            following = (int(last["created_at"]), str(last["id"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("store returned an export page without a cursor") from exc
+        if following <= position:
+            raise RuntimeError("store returned an export page that does not advance")
+        spans = _page_spans(store, events)
+        if spans:
+            try:
+                _post(endpoint, headers, spans)
+            except _PageRefused as exc:
+                # Retried on later ticks first: a misconfigured collector
+                # should not cost data. After that the page is given up, and
+                # counted, so one page cannot stop everything behind it.
+                with _watermark_lock:
+                    refusals = _refusals.get(cursor_key, 0) + 1
+                    _refusals[cursor_key] = refusals
+                if refusals < _REJECT_AFTER:
+                    with _stats_lock:
+                        _stats["backlog_pending"] = True
+                    raise
+                with _stats_lock:
+                    _stats["pages_rejected"] += 1
+                    _stats["events_rejected"] += len(events)
+                    _stats["last_rejection"] = str(exc)
+                spans = []
+            except Exception:
+                with _stats_lock:
+                    _stats["backlog_pending"] = True
+                raise
+            sent += len(spans)
         with _watermark_lock:
-            _last_watermark = newest
-
-    return len(spans)
+            _refusals.pop(cursor_key, None)
+        position = following
+        with _watermark_lock:
+            _positions[cursor_key] = position
+        saved = _cursor.save(cursor_key, position)
+        with _stats_lock:
+            _stats["events_exported"] += len(events)
+            _stats["cursor_created_at"] = position[0]
+            _stats["cursor_saved"] = saved
+        if len(events) < _PAGE_SIZE:
+            break
+        pending = page_no == budget - 1
+    with _stats_lock:
+        _stats["backlog_pending"] = pending
+    return sent
 
 
 # ── Background loop ─────────────────────────────────────────────────────────
 
-def _export_loop(endpoint: str, headers: dict, interval_s: int) -> None:
+def _export_loop(endpoint: str, headers: dict, interval_s: int, scope: str = "env") -> None:
     while True:
         try:
-            count = _flush_once(endpoint, headers)
+            count = _flush_once(endpoint, headers, scope)
             with _stats_lock:
                 _stats["last_flush_at"] = datetime.now(timezone.utc).isoformat()
                 _stats["spans_sent"] += count
@@ -382,7 +513,7 @@ def start_exporter(scope: str = "env") -> bool:
 
     t = threading.Thread(
         target=_export_loop,
-        args=(endpoint, headers, interval_s),
+        args=(endpoint, headers, interval_s, scope),
         daemon=True,
         name="otel-exporter",
     )

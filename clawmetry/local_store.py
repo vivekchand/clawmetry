@@ -49,6 +49,7 @@ from clawmetry import ccr as _ccr  # reversible event-payload compression (#2843
 from clawmetry import event_shape as _event_shape  # v15 typed event columns
 from clawmetry import nonsecret_hash as _nsh
 from clawmetry.trail_store import TrailStoreMixin  # intent / back-fill / git join
+from clawmetry.otel_export_store import OtelExportStoreMixin  # ingest-ordered export paging (P-021)
 from clawmetry.local_store_agent_meta import AgentMetaMixin  # agent meta label surface (short module for Drift Bot)
 from clawmetry.local_store_projects import ProjectsMixin  # project attribution + budgets (REQ-OBS-PRJ-001)
 from clawmetry.activity_store import ActivityStoreMixin, ACTIVITY_DDL
@@ -4445,7 +4446,7 @@ def _runtime_of_session_id(session_id: str, fallback: str = "openclaw") -> str:
     return fallback or "openclaw"
 
 
-class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
+class LocalStore(OtelExportStoreMixin, SessionContentMixin, ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
     """Thread-safe local event store with a background batched flusher.
 
     `read_only=True` opens the DuckDB in RO mode — read paths work the same,
@@ -13754,6 +13755,14 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         (OR IGNORE stays as a belt-and-braces guard only)."""
         if not rows16:
             return
+        # ``created_at`` is the commit-order stamp readers page on
+        # (clawmetry/otel_export_store.py). ``_event_to_row`` fills it before
+        # the write lock is taken, and a flush can then wait seconds for that
+        # lock while a direct insert commits with a later stamp, which would
+        # put this batch behind a cursor that has already passed it. Stamped
+        # again here, under the lock, so stamps follow commit order.
+        committed_at = int(time.time() * 1000)
+        rows16 = [r[:12] + (committed_at,) + r[13:] for r in rows16]
         ncols = self._EVENT_INSERT_NCOLS
         row_ph = "(" + ",".join("?" * ncols) + ")"
         chunk_rows = 200  # 4000 bind params per statement, well within limits
@@ -15440,11 +15449,19 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         since: str | None = None,
         until: str | None = None,
         limit: int = 100,
+        session_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """One row per distinct session_id seen, with start/end timestamps,
-        event count, and total cost."""
+        event count, and total cost. ``session_ids`` narrows to those
+        sessions (an empty list matches none)."""
         clauses: list[str] = ["session_id IS NOT NULL"]
         params: list[Any] = []
+        if session_ids is not None:
+            wanted = [str(s) for s in session_ids if s][:2000]
+            if not wanted:
+                return []
+            clauses.append("session_id IN (" + ",".join("?" * len(wanted)) + ")")
+            params.extend(wanted)
         if agent_id:
             clauses.append("agent_id = ?")
             params.append(agent_id)
