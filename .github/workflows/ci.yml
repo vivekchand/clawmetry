@@ -1350,6 +1350,7 @@ jobs:
             tests/test_transcript_local_store.py \
             tests/test_interceptor_daemon_tail.py \
             tests/test_sdk_activation_and_stats.py \
+            tests/test_sdk_usage_accounting.py \
             tests/test_snapshot_transcripts_runtime_fair.py \
             tests/test_moat_perf_benchmark.py \
             tests/test_runtime_detection_snapshot.py \
@@ -2547,6 +2548,10 @@ jobs:
           # `-e .` stays unpinned -- it is this repo's working tree, the code
           # under test. See that file's header for the boundary.
           pip install -e .
+      # Runs here, and with unittest, because this is the job that installs
+      # httpx and it has no pytest. Before the kill-switch: it needs no key.
+      - name: SDK capture accounts streamed usage through httpx
+        run: python -m unittest discover -s tests -p test_sdk_usage_accounting_httpx.py -v
       - name: Check kill-switch
         id: gate
         env:

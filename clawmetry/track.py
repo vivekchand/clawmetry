@@ -34,7 +34,9 @@ def get_stats() -> dict:
     ``reasoning_tokens``, ``cost_usd`` (the sum of every recorded cost, model
     and speech calls), ``priced_calls`` and ``unpriced_calls`` (model calls
     with and without a recorded cost; the second is never counted as zero),
-    ``tts_calls``, ``external_calls``, ``dropped`` and ``since``.
+    ``cache_read_tokens``, ``cache_write_tokens``, ``usage_unreported_calls``
+    (calls whose provider sent no usage, a stream that was not asked for it
+    included), ``tts_calls``, ``external_calls``, ``dropped`` and ``since``.
 
     Reading the counters never activates interception: with
     ``CLAWMETRY_NO_INTERCEPT=1`` this stays at zero and patches nothing.
