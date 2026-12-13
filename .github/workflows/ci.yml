@@ -423,6 +423,9 @@ jobs:
       - name: /api/runtime-summary reads the deduped uncapped rollup
         run: python3 -m pytest tests/test_runtime_summary_uncapped_dedup.py -q
 
+      - name: Bounded native JSONL page and restart boundaries
+        run: python3 -m pytest tests/test_native_pages.py -q
+
       # Guards that e2e-nightly.yml exports the gateway token via the
       # setup-openclaw action, not a hardcoded literal. The user's 2026-05-17
       # report ("other screens blank") traced to this missing export: without it
