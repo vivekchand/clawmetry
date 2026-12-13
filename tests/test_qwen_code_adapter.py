@@ -724,3 +724,51 @@ def test_the_cost_sum_never_raises_on_bad_rows():
     assert qwen_mod._sum_call_costs([]) is None
     assert qwen_mod._sum_call_costs([["gpt-5", "x", None, 0]]) is None
     assert qwen_mod._sum_call_costs([["gpt-5"]]) is None
+
+
+def test_a_cache_only_call_is_billable(tmp_path):
+    """A call that reports only cached input is still a priced call (the
+    table values it at zero for this vendor), not a missing cost."""
+    s = _one_session(tmp_path, [_assistant("2026-05-25T10:00:00Z", "gpt-5", 0, 0, cached=500000)])
+    assert s.cost_usd is not None
+    assert s.cost_status == "derived"
+    assert s.cache_read_tokens == 500000
+
+
+def test_the_sum_is_rounded_like_each_call(tmp_path):
+    s = _one_session(tmp_path, [
+        _assistant(f"2026-05-25T10:{i:02d}:00Z", "gpt-5", 1237 + i, 311 + i) for i in range(40)
+    ])
+    assert s.cost_usd == round(s.cost_usd, 8)
+
+
+def test_a_generic_rate_estimate_is_not_offered_as_known_spend(tmp_path):
+    """A model with no known rate is valued at the table's generic default.
+    The figure is still shown as before, but the session stays flagged so a
+    reader that sums spend does not count it."""
+    import clawmetry.adapters.qwen_code as qwen_mod
+
+    assert qwen_mod._is_generic_rate("acme-private-7") is True
+    assert qwen_mod._is_generic_rate("gpt-5") is False
+    unknown = _one_session(tmp_path / "a", [_assistant("2026-05-25T10:00:00Z", "acme-private-7", 100000, 100000)])
+    assert unknown.cost_usd and unknown.cost_status == "derived"
+    assert unknown.extra["costUsdUnavailable"] is True
+    mixed = _one_session(tmp_path / "b", [
+        _assistant("2026-05-25T10:00:00Z", "gpt-5", 100000, 100000),
+        _assistant("2026-05-25T10:01:00Z", "acme-private-7", 100000, 100000),
+    ])
+    assert mixed.extra["costUsdUnavailable"] is True
+    known = _one_session(tmp_path / "c", [_assistant("2026-05-25T10:00:00Z", "gpt-5", 100000, 100000)])
+    assert known.extra["costUsdUnavailable"] is False
+
+
+def test_an_unreadable_rate_basis_counts_as_generic(monkeypatch):
+    import clawmetry.adapters.qwen_code as qwen_mod
+    import clawmetry.providers_pricing as pricing
+
+    def boom(*a, **kw):
+        raise RuntimeError("no basis")
+
+    assert qwen_mod._is_generic_rate("gpt-5") is False
+    monkeypatch.setattr(pricing, "rate_basis", boom)
+    assert qwen_mod._is_generic_rate("gpt-5") is True

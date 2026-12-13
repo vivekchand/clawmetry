@@ -50,8 +50,9 @@ Tokens ARE on disk. Assistant records carry ``usageMetadata`` with
 ``promptTokenCount`` / ``candidatesTokenCount`` / ``thoughtsTokenCount`` /
 ``totalTokenCount`` / ``cachedContentTokenCount``. We surface real token
 counts and advertise the COST capability. Cost in USD is NOT recorded (the
-endpoint may be a free local Ollama), so ``cost_usd`` stays ``None`` and is
-left for downstream pricing — we never fabricate a dollar figure.
+endpoint may be a free local Ollama). It is derived per call from that
+call's model and token counts and summed; it is ``None`` when no model or no
+usage is recorded.
 
 ``type:"system"`` records (``attribution_snapshot`` / ``ui_telemetry``) are
 control/telemetry, not conversation, and are skipped for events.
@@ -246,6 +247,19 @@ def _first_user_last_assistant(path: str) -> tuple[str, str]:
     return prompt, reply
 
 
+def _is_generic_rate(model: str) -> bool:
+    """True when no published rate backs ``model`` and the pricing table
+    would fall back to its generic default. Unreadable basis counts as
+    generic. Never raises."""
+    try:
+        from clawmetry.providers_pricing import provider_for_model, rate_basis
+
+        prov = (provider_for_model(model) or "").strip().lower()
+        return rate_basis(prov, model)[2] == "unknown_default"
+    except Exception:
+        return True
+
+
 def _sum_call_costs(calls: list[list[Any]]) -> float | None:
     """Session cost as the sum of each call priced at its own model.
 
@@ -255,28 +269,44 @@ def _sum_call_costs(calls: list[list[Any]]) -> float | None:
     any billable call cannot be priced: a partial sum is not a total.
     Never raises.
     """
+    return _sum_call_costs_with_basis(calls)[0]
+
+
+def _sum_call_costs_with_basis(calls: list[list[Any]]) -> tuple[float | None, bool]:
+    """``(cost, generic)``: the summed cost, and whether any billable call
+    was valued at the pricing table's generic default rather than a rate
+    known for its model. Never raises."""
     try:
-        later = ""
-        for call in reversed(calls):
-            if call[0]:
-                later = call[0]
-            elif later:
-                call[0] = later
-        total = 0.0
-        billable = False
-        for call_model, call_in, call_out, call_cache in calls:
-            if not (call_in or call_out or call_cache):
-                continue
-            billable = True
-            if not call_model:
-                return None
-            cost = derive_cost_usd(call_model, call_in, call_out, call_cache, 0)
-            if cost is None:
-                return None
-            total += float(cost)
-        return total if billable else None
+        return _sum_calls(calls)
     except Exception:
-        return None
+        return None, False
+
+
+def _sum_calls(calls: list[list[Any]]) -> tuple[float | None, bool]:
+    generic = False
+    later = ""
+    for call in reversed(calls):
+        if call[0]:
+            later = call[0]
+        elif later:
+            call[0] = later
+    total = 0.0
+    billable = False
+    for call_model, call_in, call_out, call_cache in calls:
+        if not (call_in or call_out or call_cache):
+            continue
+        billable = True
+        if not call_model:
+            return None, False
+        cost = derive_cost_usd(call_model, call_in, call_out, call_cache, 0)
+        if cost is None:
+            return None, False
+        total += float(cost)
+        if cost and not generic:
+            generic = _is_generic_rate(call_model)
+    # The pricing path rounds each call to 8 places; keep the sum there
+    # too so float noise does not rewrite a stored figure.
+    return (round(total, 8), generic) if billable else (None, False)
 
 
 def _session_from_file(
@@ -365,7 +395,7 @@ def _session_from_file(
     if not first_ts and ended_at:
         first_ts = ended_at
 
-    cost_usd = _sum_call_costs(calls)
+    cost_usd, generic_rate = _sum_call_costs_with_basis(calls)
     cost_status = "derived" if cost_usd is not None else "tokens_only"
 
     return Session(
@@ -391,7 +421,10 @@ def _session_from_file(
         # Base flag + the read-only settings.json summary (active provider,
         # enabled model set, telemetry target). settings_extra is {} when the
         # file is absent/garbled, so this is always safe.
-        extra={"costUsdUnavailable": cost_usd is None,
+        # Unavailable means "no dollar figure a reader may count as spend":
+        # no cost at all, or one valued at the generic default because the
+        # model has no known rate. Readers that sum spend skip those.
+        extra={"costUsdUnavailable": cost_usd is None or generic_rate,
                **({"cwd": cwd} if cwd else {}),
                **(settings_extra or {})},
         **_cwd_kwargs(cwd),
@@ -1416,8 +1449,8 @@ class QwenCodeAdapter(AgentAdapter):
     def _base_capabilities(self) -> set[Capability]:
         # SESSIONS + EVENTS + COST. Unlike PicoClaw, Qwen Code records real
         # usageMetadata token counts on every assistant record, so COST is
-        # honestly claimed (the UI may price tokens). The USD figure itself is
-        # not on disk and is left as None.
+        # honestly claimed. The USD figure itself is not on disk; it is
+        # derived per call (see _sum_call_costs).
         # SUBAGENTS: agent-tool children (qwen >= ~0.17 per-agent transcript
         # + meta sidecars) are emitted with parent_id + kind + prompt/reply.
         # INPUTS is partial: no system prompt is persisted (type:"system"
