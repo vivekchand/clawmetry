@@ -117,7 +117,17 @@ def fingerprint(key: str) -> str:
         # A key we cannot normalise still deserves a stable fingerprint --
         # better to report a mismatch than to report nothing at all.
         pass
-    return hashlib.sha256(k.encode("utf-8")).hexdigest()[:FINGERPRINT_CHARS]
+    return _key_identifier(k)
+
+
+def _key_identifier(normalized_key: str) -> str:
+    """Public key identity only; this does not derive an encryption key."""
+    return hashlib.sha256(normalized_key.encode("utf-8")).hexdigest()[:FINGERPRINT_CHARS]
+
+
+def fingerprint_imported_key(key: str) -> str:
+    """Identify a newly admitted AES key without historical passphrase logic."""
+    return _key_identifier(accept_imported_key(key))
 
 
 def get(config: Optional[dict] = None) -> str:

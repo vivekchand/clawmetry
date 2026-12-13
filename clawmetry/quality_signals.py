@@ -46,10 +46,13 @@ Public surface:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
+
+_FRAC_SEC_RE = re.compile(r"(\.\d+)")
 
 # ── event-type dialects ────────────────────────────────────────────────────
 #
@@ -132,18 +135,22 @@ class NormalizedEvent:
 
 
 def _epoch(ts: Any) -> float | None:
-    """ISO / epoch-ms / epoch-s → epoch seconds. None when unparseable."""
-    if ts is None:
+    """ISO / epoch-ms / epoch-s -> epoch seconds. None when unparseable."""
+    if ts is None or isinstance(ts, bool):
         return None
     if isinstance(ts, (int, float)):
         v = float(ts)
+        if not math.isfinite(v):
+            return None
         # Heuristic: anything past year ~2001 in ms is a millisecond stamp.
-        return v / 1000.0 if v > 1e11 else v
+        return v / 1000.0 if abs(v) >= 1e11 else v
     s = str(ts).strip()
     if not s:
         return None
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    iso = _FRAC_SEC_RE.sub(lambda m: (m.group(1) + "000000")[:7], iso, count=1)
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(iso)
         # A naive stamp is UTC by convention everywhere in the store; without
         # this the epoch shifts by the local offset and every duration is wrong.
         if dt.tzinfo is None:
@@ -152,9 +159,12 @@ def _epoch(ts: Any) -> float | None:
     except (ValueError, TypeError):
         pass
     try:
-        return float(s)
+        v = float(s)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(v):
+        return None
+    return v / 1000.0 if abs(v) >= 1e11 else v
 
 
 def _text_of(data: dict[str, Any]) -> str:
@@ -255,41 +265,73 @@ def _tool_calls_of(data: dict[str, Any]) -> list[tuple[str, dict]]:
     if isinstance(name, str) and name:
         return [(name.strip(), _input_of(data))]
 
-    # family scalar fallback
+    # family scalar fallback (preserve any input/arguments on data)
     tn = data.get("tool_name")
-    if isinstance(tn, str) and tn:
-        return [(tn.strip(), {})]
+    if isinstance(tn, str) and tn.strip():
+        return [(tn.strip(), _input_of(data))]
 
-    # Anthropic block list
+    # Anthropic block list (nested under message.content or top-level content)
+    block_lists: list[Any] = []
     msg = data.get("message")
     if isinstance(msg, dict) and isinstance(msg.get("content"), list):
-        for blk in msg["content"]:
-            if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                ipt = blk.get("input")
-                out.append((str(blk.get("name") or "").strip(),
-                            ipt if isinstance(ipt, dict) else {}))
+        block_lists.append(msg["content"])
+    if isinstance(data.get("content"), list):
+        block_lists.append(data["content"])
+    for blocks in block_lists:
+        for blk in blocks:
+            if isinstance(blk, dict) and blk.get("type") in ("tool_use", "tool_call"):
+                out.append((str(blk.get("name") or "").strip(), _input_of(blk)))
+        if out:
+            break
     return out
+
+
+def _opt_bool(v: Any) -> bool | None:
+    """Parse an optional boolean flag; ``None`` means unreported."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        if not math.isfinite(float(v)):
+            return None
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "1", "yes"):
+            return True
+        if s in ("false", "0", "no"):
+            return False
+        return None
+    return None
 
 
 def _error_of(data: dict[str, Any]) -> tuple[bool | None, bool]:
     """(is_error, benign) from either dialect.
 
-    Returns ``(None, ...)`` when the runtime reported NOTHING about success —
+    Returns ``(None, ...)`` when the runtime reported NOTHING about success,
     which is materially different from "reported success". Signals must not
     treat silence as a pass; that distinction is what makes
     ``not_measurable`` possible instead of a false clean bill of health.
     """
     if not isinstance(data, dict):
         return (None, False)
-    benign = bool(data.get("benign_error"))
     extra = data.get("extra")
-    if isinstance(extra, dict):
-        for k in ("isError", "is_error"):
-            if k in extra:
-                return (bool(extra[k]), benign)
+    extra_d = extra if isinstance(extra, dict) else {}
+    benign = bool(
+        _opt_bool(data.get("benign_error"))
+        or _opt_bool(extra_d.get("benign_error"))
+    )
+    for k in ("isError", "is_error"):
+        if k in extra_d:
+            parsed = _opt_bool(extra_d[k])
+            if parsed is not None:
+                return (parsed, benign)
     for k in ("is_error", "isError"):
         if k in data:
-            return (bool(data[k]), benign)
+            parsed = _opt_bool(data[k])
+            if parsed is not None:
+                return (parsed, benign)
     return (None, benign)
 
 
@@ -334,24 +376,50 @@ def normalize_events(rows: Iterable[dict[str, Any]] | None) -> list[NormalizedEv
         calls: list[tuple[str, dict]] = []
         if kind in ("tool_call", "message"):
             calls = _tool_calls_of(data)
-            if calls and calls[0][0] and kind == "message":
+            if any(c[0] for c in calls) and kind == "message":
                 kind = "tool_call"
-        name, ipt = calls[0] if calls else ("", {})
-        if kind == "tool_result" and not name:
-            name = str(data.get("tool_name") or "").strip()
 
-        out.append(NormalizedEvent(
-            kind=kind,
-            ts=_epoch(r.get("ts")),
-            role=str(data.get("role") or "").strip().lower(),
-            text=_text_of(data),
-            tool_name=name,
-            tool_input=ipt,
-            is_error=is_err,
-            benign_error=benign,
-            raw_type=raw_type,
-            session_id=str(r.get("session_id") or ""),
-        ))
+        msg = data.get("message") if isinstance(data.get("message"), dict) else None
+        role = str(
+            data.get("role")
+            or (msg.get("role") if msg is not None else "")
+            or ""
+        ).strip().lower()
+        ts = _epoch(r.get("ts"))
+        text = _text_of(data)
+        sid = str(r.get("session_id") or "")
+
+        if kind == "tool_call" and len(calls) > 1:
+            named_calls = [c for c in calls if c[0]] or calls
+            for idx, (name, ipt) in enumerate(named_calls):
+                out.append(NormalizedEvent(
+                    kind=kind,
+                    ts=ts,
+                    role=role,
+                    text=text if idx == 0 else "",
+                    tool_name=name,
+                    tool_input=ipt,
+                    is_error=is_err,
+                    benign_error=benign,
+                    raw_type=raw_type,
+                    session_id=sid,
+                ))
+        else:
+            name, ipt = calls[0] if calls else ("", {})
+            if kind == "tool_result" and not name:
+                name = str(data.get("tool_name") or data.get("name") or "").strip()
+            out.append(NormalizedEvent(
+                kind=kind,
+                ts=ts,
+                role=role,
+                text=text,
+                tool_name=name,
+                tool_input=ipt,
+                is_error=is_err,
+                benign_error=benign,
+                raw_type=raw_type,
+                session_id=sid,
+            ))
     out.sort(key=lambda e: (e.ts is None, e.ts or 0.0))
     return out
 
@@ -451,7 +519,16 @@ class Verdict:
                 f"verdict {self.name!r} has no exhibits; "
                 "a claim without evidence must not exist"
             )
-        self.confidence = max(0.0, min(1.0, float(self.confidence)))
+        if isinstance(self.confidence, bool):
+            c = 0.0
+        else:
+            try:
+                c = float(self.confidence)
+            except (TypeError, ValueError):
+                c = 0.0
+            if not math.isfinite(c):
+                c = 0.0
+        self.confidence = max(0.0, min(1.0, c))
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -509,10 +586,32 @@ class Signal:
     min_sample: int = 5
 
 
+def _pos_int(v: Any, default: int) -> int:
+    if isinstance(v, bool):
+        return default
+    if isinstance(v, float) and not math.isfinite(v):
+        return default
+    try:
+        iv = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return iv if iv > 0 else default
+
+
+def _nonneg_float(v: Any, default: float) -> float:
+    if isinstance(v, bool):
+        return default
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) and f >= 0 else default
+
+
 def _sig_tool_error_rate(events, *, runtime, thresholds, session_id) -> Verdict | None:
     """Real (non-benign) tool failure rate above this runtime's own normal.
 
-    The signal the old classifier ignored while guessing from message text —
+    The signal the old classifier ignored while guessing from message text:
     ``extra.isError`` is ground truth the runtime itself reported.
     """
     results = [e for e in events if e.kind == "tool_result" and e.is_error is not None]
@@ -520,7 +619,7 @@ def _sig_tool_error_rate(events, *, runtime, thresholds, session_id) -> Verdict 
         return None
     errors = [e for e in results if e.is_error and not e.benign_error]
     pct = 100.0 * len(errors) / len(results)
-    limit = float(thresholds.get("tool_error_pct", 8.0))
+    limit = _nonneg_float(thresholds.get("tool_error_pct", 8.0), 8.0)
     if pct <= limit:
         return None
     exhibits = [{
@@ -556,7 +655,7 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
     calls = [e for e in events if e.kind == "tool_call" and e.tool_name]
     if len(calls) < 3:
         return None
-    limit = int(thresholds.get("thrash_repeats", 4))
+    limit = _pos_int(thresholds.get("thrash_repeats", 4), 4)
 
     # Pair each call with the result that follows it, so "repeated AND failing"
     # is provable rather than assumed. Binary search over the sorted result
@@ -576,36 +675,41 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
     for c in calls:
         by_digest.setdefault(c.input_digest, []).append(c)
 
-    worst_key, worst = "", []
-    for k, group in by_digest.items():
-        if len(group) > len(worst):
-            worst_key, worst = k, group
-    if len(worst) < limit:
+    # Check every candidate group >= limit so a benign high-count polling loop
+    # never masks a genuinely failing thrash loop on another digest.
+    candidates = [
+        (k, g) for k, g in by_digest.items() if len(g) >= limit
+    ]
+    if not candidates:
         return None
+    candidates.sort(key=lambda item: -len(item[1]))
 
-    # Count failures across EVERY repeat, but build exhibits from the first
-    # dozen. Counting only the exhibit slice would put `failed` and
-    # `identical_calls` on different denominators inside one evidence block —
-    # and the whole point of this surface is that its numbers survive being
-    # looked at.
-    failing = 0
-    exhibits: list[dict[str, Any]] = []
-    for i, c in enumerate(worst):
-        res = _next_result(c.ts)
-        errored = bool(res and res.is_error and not res.benign_error)
-        if errored:
-            failing += 1
-        if i < 12:
-            exhibits.append({
-                "ts":      c.ts,
-                "tool":    c.tool_name,
-                "file":    c.file_path,
-                "errored": errored,
-            })
-    # Identical repeats that all SUCCEED are not thrash (a poll loop, a
-    # formatter run). Require that the repetition is actually going wrong.
-    if failing < 2:
+    best: tuple[int, int, str, list[NormalizedEvent], list[dict[str, Any]]] | None = None
+    for k, group in candidates:
+        failing = 0
+        exhibits: list[dict[str, Any]] = []
+        for i, c in enumerate(group):
+            res = _next_result(c.ts)
+            errored = bool(res and res.is_error and not res.benign_error)
+            if errored:
+                failing += 1
+            if i < 12:
+                exhibits.append({
+                    "ts":      c.ts,
+                    "tool":    c.tool_name,
+                    "file":    c.file_path,
+                    "errored": errored,
+                })
+        # Identical repeats that all SUCCEED are not thrash (a poll loop, a
+        # formatter run). Require that the repetition is actually going wrong.
+        if failing < 2:
+            continue
+        cand = (len(group), failing, k, group, exhibits)
+        if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+            best = cand
+    if best is None:
         return None
+    _, failing, worst_key, worst, exhibits = best
     return Verdict(
         name="tool_thrash",
         runtime=runtime,
@@ -630,43 +734,53 @@ def _sig_no_forward_progress(events, *, runtime, thresholds, session_id) -> Verd
     prose rhymed. Runtimes that do not expose file paths cannot produce this
     verdict at all.
     """
-    edits = [e for e in events
+    edits = [(idx, e) for idx, e in enumerate(events)
              if e.kind == "tool_call" and e.file_path
              and any(w in e.tool_name.lower()
                      for w in ("edit", "write", "replace", "patch", "apply"))]
     if len(edits) < 3:
         return None
-    limit = int(thresholds.get("edit_repeats", 5))
+    limit = _pos_int(thresholds.get("edit_repeats", 5), 5)
 
     verify_words = ("test", "bash", "run", "exec", "shell", "lint",
                     "check", "pytest", "build", "compile")
-    by_file: dict[str, list[NormalizedEvent]] = {}
-    for e in edits:
-        by_file.setdefault(e.file_path, []).append(e)
+    by_file: dict[str, list[tuple[int, NormalizedEvent]]] = {}
+    for idx, e in edits:
+        by_file.setdefault(e.file_path, []).append((idx, e))
 
-    target, group = "", []
-    for f, g in by_file.items():
-        if len(g) > len(group):
-            target, group = f, g
-    if len(group) < limit:
+    # Check every file exceeding the edit limit (most edits first) so a
+    # verified file never masks another file edited repeatedly without checks.
+    candidates = [
+        (f, g) for f, g in by_file.items() if len(g) >= limit
+    ]
+    if not candidates:
         return None
+    candidates.sort(key=lambda item: -len(item[1]))
 
-    # Was anything verified from the first edit onward — INCLUDING after the
-    # last one? "Edit a dozen times, then run the tests once" is a completely
-    # normal way to work. Only looking between the first and last edit would
-    # flag it, which is precisely the false-positive class this rebuild
-    # exists to remove; the pathological case is editing and never checking
-    # AT ALL.
-    lo = min((e.ts for e in group if e.ts is not None), default=None)
-    verified = 0
-    if lo is not None:
-        for e in events:
-            if (e.kind == "tool_call" and e.ts is not None
-                    and e.ts >= lo
-                    and any(w in e.tool_name.lower() for w in verify_words)):
-                verified += 1
-    if verified > 0:
-        # It edited, then checked its work. That is a normal iteration cycle.
+    verify_events = [
+        (idx, e) for idx, e in enumerate(events)
+        if e.kind == "tool_call"
+        and any(w in e.tool_name.lower() for w in verify_words)
+    ]
+
+    target, group, verified = "", [], 0
+    for f, indexed_group in candidates:
+        g = [e for _, e in indexed_group]
+        lo = min((e.ts for e in g if e.ts is not None), default=None)
+        first_idx = indexed_group[0][0]
+        v_count = 0
+        if lo is not None:
+            for _, ve in verify_events:
+                if ve.ts is not None and ve.ts >= lo:
+                    v_count += 1
+        else:
+            for v_idx, _ in verify_events:
+                if v_idx >= first_idx:
+                    v_count += 1
+        if v_count == 0:
+            target, group, verified = f, g, v_count
+            break
+    if not group:
         return None
     exhibits = [{"ts": e.ts, "tool": e.tool_name, "file": e.file_path}
                 for e in group[:12]]
