@@ -8987,10 +8987,17 @@ def _detect_billing_qwen(home: Path) -> dict:
     s = _bm_read_json(qdir / "settings.json")
     sel = ""
     if isinstance(s, dict):
-        try:
-            sel = str(((s.get("security") or {}).get("auth") or {}).get("selectedType") or "").lower()
-        except Exception:
-            sel = ""
+        security = s.get("security", {})
+        if not isinstance(security, dict):
+            return _bm("unknown")
+        auth = security.get("auth", {})
+        if not isinstance(auth, dict):
+            return _bm("unknown")
+        if "selectedType" in auth:
+            selected = auth["selectedType"]
+            if not isinstance(selected, str) or not selected:
+                return _bm("unknown")
+            sel = selected.lower()
     if sel == "qwen-oauth":
         return _bm("subscription", tier_key="default_qwen_oauth")
     from clawmetry.billing_route_identity import qwen_configured_route
