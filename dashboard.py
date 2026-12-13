@@ -13974,7 +13974,10 @@ def _run_server(args):
             # for its lifetime. Older 8-thread default got exhausted after 2-3
             # tab reloads, leaving new requests stuck pending. 32 gives ~10 tabs
             # of headroom before queuing.
-            serve(app, host=args.host, port=args.port, threads=32, channel_timeout=120)
+            from clawmetry.request_security import WAITRESS_PROXY_OPTIONS
+
+            serve(app, host=args.host, port=args.port, threads=32,
+                  channel_timeout=120, **WAITRESS_PROXY_OPTIONS)
         except ImportError:
             # Waitress not installed -- fall back to Flask dev server.
             # On Windows with redirected stdout (e.g. Start-Process),

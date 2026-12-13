@@ -1316,6 +1316,7 @@ jobs:
             tests/test_otel_export_sessions_shape.py \
             tests/test_custom_run_contract.py \
             tests/test_run_ingest_credentials.py \
+            tests/test_proxied_loopback_under_waitress.py \
             tests/test_documented_api_examples.py \
             tests/test_otel_exporter_backlog.py \
             tests/test_otel_exporter_spans.py \
