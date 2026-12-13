@@ -11987,7 +11987,20 @@ def cron_schedule_to_cli_args(schedule):
         if schedule.get("tz"):
             args += ["--tz", str(schedule["tz"])]
         return args, ""
-    return [], "unsupported schedule kind: %r" % kind
+    return [], "unsupported schedule kind"
+
+
+def _require_relay_cron_owner(action, job_id=None):
+    """Use the same runtime and exact owner authority as the local HTTP API."""
+    from clawmetry.openclaw_schedule_identity import ScheduleActionRefused, check_schedule_owner
+    from clawmetry import local_store
+
+    refusal = check_schedule_owner(
+        job_id, action.get("runtime", ""),
+        lambda **kw: local_store.get_store().query_crons(**kw),
+        lambda: run_openclaw_cron("list", ["--all"], timeout=20))
+    if refusal:
+        raise ScheduleActionRefused
 
 
 def _action_cron_create(config: dict, action: dict) -> None:
@@ -12005,8 +12018,10 @@ def _action_cron_create(config: dict, action: dict) -> None:
         {type:"cron_create", id, cache_key, name, schedule,
          enabled, prompt?, channel?, model?, description?}
     """
+    from clawmetry.openclaw_schedule_identity import ACTION_REFUSED, ScheduleActionRefused
     cache_key = action.get("cache_key")
-    name = (action.get("name") or "").strip()
+    raw_name = action.get("name")
+    name = raw_name.strip() if isinstance(raw_name, str) else ""
     schedule = action.get("schedule")
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
@@ -12015,7 +12030,8 @@ def _action_cron_create(config: dict, action: dict) -> None:
         return
     aid = action.get("id")
     enabled = action.get("enabled", True)
-    prompt = (action.get("prompt") or action.get("message") or "").strip()
+    raw_prompt = action.get("prompt") or action.get("message")
+    prompt = raw_prompt.strip() if isinstance(raw_prompt, str) else ""
     channel = action.get("channel")
     model = action.get("model")
     description = action.get("description")
@@ -12023,6 +12039,7 @@ def _action_cron_create(config: dict, action: dict) -> None:
     def _run():
         status, message, scope_pending = "error", "", False
         try:
+            _require_relay_cron_owner(action)
             sched_args, sched_err = cron_schedule_to_cli_args(schedule)
             if sched_err:
                 message = sched_err
@@ -12045,8 +12062,10 @@ def _action_cron_create(config: dict, action: dict) -> None:
                     message = 'Job "%s" created' % name
                 else:
                     message = res.get("error") or "cron add failed"
-        except Exception as e:  # never raise from the worker thread
-            message = str(e)[:400]
+        except ScheduleActionRefused:
+            message = ACTION_REFUSED
+        except Exception:  # never raise or expose diagnostics from the worker
+            message = "The schedule operation could not complete."
         try:
             blob = encrypt_payload(
                 {"status": status, "message": message,
@@ -12065,8 +12084,8 @@ def _action_cron_create(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_create cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron creation result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -12166,13 +12185,16 @@ def _action_cron_op(config: dict, action: dict) -> None:
         {type:"cron_action", id, cache_key, action, jobId, enabled?, patch?}
       action ∈ {delete, toggle, run, update}
     """
+    from clawmetry.openclaw_schedule_identity import ACTION_REFUSED, ScheduleActionRefused
     cache_key = action.get("cache_key")
-    op = (action.get("action") or "").strip()
-    job_id = (action.get("jobId") or "").strip()
+    raw_op = action.get("action")
+    op = raw_op.strip() if isinstance(raw_op, str) else ""
+    raw_job_id = action.get("jobId")
+    job_id = raw_job_id if isinstance(raw_job_id, str) else ""
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
-    if not (cache_key and op and job_id and enc_key and api_key):
+    if not (cache_key and op and enc_key and api_key):
         return
     aid = action.get("id")
     enabled = action.get("enabled", True)
@@ -12181,6 +12203,9 @@ def _action_cron_op(config: dict, action: dict) -> None:
     def _run():
         status, message, scope_pending = "error", "", False
         try:
+            if op not in {"delete", "run", "toggle", "update"}:
+                raise ScheduleActionRefused
+            _require_relay_cron_owner(action, job_id)
             if op == "delete":
                 res = run_openclaw_cron("rm", [job_id], timeout=40)
                 ok_msg = "Job deleted"
@@ -12221,8 +12246,10 @@ def _action_cron_op(config: dict, action: dict) -> None:
                 status, message = "done", ok_msg
             else:
                 message = res.get("error") or ("cron %s failed" % op)
-        except Exception as e:  # never raise from the worker thread
-            message = str(e)[:400]
+        except ScheduleActionRefused:
+            message = ACTION_REFUSED
+        except Exception:  # never raise or expose diagnostics from the worker
+            message = "The schedule operation could not complete."
         try:
             blob = encrypt_payload(
                 {"status": status, "message": message,
@@ -12241,8 +12268,8 @@ def _action_cron_op(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_action cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron action result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -12253,6 +12280,9 @@ def _action_cron_killall(config: dict, action: dict) -> None:
     each via `openclaw cron disable <id>` in a daemon thread. Posts an
     E2E-encrypted summary {status,disabled,errors,_shape:"cron_killall"} so
     the browser can show a real count, not just "queued"."""
+    from clawmetry.openclaw_schedule_identity import (
+        ACTION_REFUSED, CATALOGUE_UNAVAILABLE, ScheduleActionRefused, native_cron_jobs,
+    )
     cache_key = action.get("cache_key")
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
@@ -12264,19 +12294,18 @@ def _action_cron_killall(config: dict, action: dict) -> None:
     def _run():
         status, disabled, errors, scope_pending = "done", 0, [], False
         try:
+            _require_relay_cron_owner(action)
             # Read the LIVE job list from the gateway via the CLI (not
             # DuckDB). DuckDB lags the gateway and stale ids would either
             # surface "unknown cron job id" errors or silently target jobs
             # the user already deleted. The CLI is the gateway's own ground
             # truth.
             listed = run_openclaw_cron("list", ["--all"], timeout=20)
-            jobs = []
-            if listed.get("ok"):
-                lr = listed.get("result")
-                if isinstance(lr, list):
-                    jobs = lr
-                elif isinstance(lr, dict):
-                    jobs = lr.get("jobs") or lr.get("crons") or []
+            jobs = native_cron_jobs(listed)
+            if jobs is None:
+                status = "error"
+                errors.append({"error": CATALOGUE_UNAVAILABLE})
+                jobs = []
             for j in jobs:
                 if not isinstance(j, dict) or not j.get("enabled", True):
                     continue
@@ -12291,15 +12320,20 @@ def _action_cron_killall(config: dict, action: dict) -> None:
                         scope_pending = True
                     errors.append({"jobId": jid,
                                    "error": (res.get("error") or "")[:200]})
-            if scope_pending and disabled == 0:
+            if errors:
                 status = "error"
-        except Exception as e:
-            status = "error"; errors.append({"error": str(e)[:300]})
+        except ScheduleActionRefused:
+            status = "error"
+            errors.append({"error": ACTION_REFUSED})
+        except Exception:
+            status = "error"
+            errors.append({"error": "The schedule operation could not complete."})
         try:
             blob = encrypt_payload(
                 {"status": status, "disabled": disabled,
                  "errors": errors, "scope_pending": scope_pending,
-                 "message": ("Emergency stop: %d job(s) disabled." % disabled),
+                 "message": ("Emergency stop: %d job(s) disabled." % disabled if status == "done"
+                             else "The schedule operation did not complete."),
                  "_shape": "cron_killall"},
                 enc_key,
             )
@@ -12309,8 +12343,8 @@ def _action_cron_killall(config: dict, action: dict) -> None:
                  "blob": blob, "shape": "cron_killall", "ttl": 3600},
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_killall cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron bulk action result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -12321,22 +12355,29 @@ def _action_cron_fix(config: dict, action: dict) -> None:
     agent's output lands in its own session, surfaced live in Brain. Posts a
     short "dispatched" status blob so the cloud UI shows a real
     acknowledgement instead of a stub."""
+    from clawmetry.openclaw_schedule_identity import ACTION_REFUSED, ScheduleActionRefused
+    from clawmetry.openclaw_control_context import REFUSAL_MESSAGE, UnqualifiedControlContext, native_control_context
     cache_key = action.get("cache_key")
-    job_id = (action.get("jobId") or "").strip()
-    name = (action.get("name") or job_id).strip()
-    last_err = (action.get("lastError") or "").strip()
+    raw_job_id = action.get("jobId")
+    job_id = raw_job_id if isinstance(raw_job_id, str) else ""
+    raw_name = action.get("name") or job_id
+    name = raw_name.strip() if isinstance(raw_name, str) else job_id
+    raw_error = action.get("lastError")
+    last_err = raw_error.strip() if isinstance(raw_error, str) else ""
     schedule = action.get("schedule") or {}
     consecutive = action.get("consecutiveFailures") or 0
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
-    if not (cache_key and job_id and enc_key and api_key):
+    if not (cache_key and enc_key and api_key):
         return
     aid = action.get("id")
 
     def _run():
         status, message = "error", ""
         try:
+            _require_relay_cron_owner(action, job_id)
+            _, env = native_control_context(_get_openclaw_dir())
             binp = _resolve_openclaw_bin()
             if not binp:
                 message = "openclaw CLI not found on this machine"
@@ -12353,7 +12394,6 @@ def _action_cron_fix(config: dict, action: dict) -> None:
                     "End with a one-line summary that starts with 'DONE:' "
                     "describing exactly what you changed."
                 )
-                env = dict(os.environ)
                 node_dirs = [
                     os.path.dirname(binp),
                     "/opt/homebrew/bin",
@@ -12373,8 +12413,12 @@ def _action_cron_fix(config: dict, action: dict) -> None:
                 status = "done"
                 message = ('Fix dispatched. Agent is working on "%s" — '
                            "watch the Brain feed for progress." % name)
-        except Exception as e:
-            message = str(e)[:400]
+        except ScheduleActionRefused:
+            message = ACTION_REFUSED
+        except UnqualifiedControlContext:
+            message = REFUSAL_MESSAGE
+        except Exception:
+            message = "The native schedule repair could not start."
         try:
             blob = encrypt_payload(
                 {"status": status, "message": message,
@@ -12387,8 +12431,8 @@ def _action_cron_fix(config: dict, action: dict) -> None:
                  "blob": blob, "shape": "cron_fix", "ttl": 3600},
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_fix cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron repair result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 

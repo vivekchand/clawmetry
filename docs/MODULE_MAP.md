@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-377 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+378 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -304,6 +304,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/openclaw_control_context.py` | small | Bind existing native control commands to the observed OpenClaw state. |
 | `clawmetry/openclaw_mirror_privacy.py` | medium | Strict scrub at the native mirror persistence boundary. |
 | `clawmetry/openclaw_replay_progress.py` | medium | Durable bounded native replay continuation; never read by request handlers. |
+| `clawmetry/openclaw_schedule_identity.py` | small | One read-side schedule authority check for HTTP and daemon actions. |
 | `clawmetry/openclaw_sources.py` | small | Native OpenClaw sources and reversible per-agent storage identities. |
 | `clawmetry/openclaw_sqlite.py` | medium | OpenClaw 2026.9.x SQLite transcript store -> JSONL mirror. |
 | `clawmetry/org_key.py` | small | The organisation key: one secret, shared by the people in one organisation. |
