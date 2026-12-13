@@ -1108,6 +1108,13 @@ jobs:
           tests/test_quality_signals_contract.py tests/test_quality_tool_correlation.py
           -q --tb=short
 
+      - name: Pairing audit write retries (owned store)
+        timeout-minutes: 2
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_device_pairing_retry.py
+          -q --tb=short
+
       - name: Assistant Windows process-tree cancellation
         if: runner.os == 'Windows'
         timeout-minutes: 3
