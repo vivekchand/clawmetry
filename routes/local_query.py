@@ -825,6 +825,12 @@ _DAEMON_METHODS = frozenset({
     "query_cohort_sessions",
     "query_similar_sessions",
     "query_events",
+    # Custom runtime ingest (clawmetry/custom_runs.py): the writes and the
+    # read-back behind /api/v1/runs/*, each answered from what is stored.
+    "custom_run_start",
+    "custom_run_append",
+    "custom_run_end",
+    "custom_run_get",
     # Periodic OTLP exporter: ingest-ordered page, oldest first (P-021).
     "query_events_ingest_page",
     "query_improve_candidates",
@@ -1428,7 +1434,11 @@ def http_local_method(method: str):
     # added there but not here was served without the daemon's private token.
     # A prefix fails closed: a new trace operation is gated the day it exists.
     if method in {"query_node_activity", "query_node_activity_live", "set_node_activity_preferences", "review_node_activity_event",
-                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events"} or (
+                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events",
+                  # Custom run writes: the ingest routes own authentication
+                  # and the entitlement gate, so this RPC must not be a way
+                  # around them from the dashboard port.
+                  "custom_run_start", "custom_run_append", "custom_run_end", "custom_run_get"} or (
             method == "robotics_query" and (operation.startswith("trace_")
                 or operation in {"guard_ack", "set_observation_only", "control_plane"})):
         # This Blueprint also exists on the dashboard. Its internal RPC route
