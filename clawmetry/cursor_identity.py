@@ -7,6 +7,7 @@ live descriptor lifecycle has not been independently qualified.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import struct
@@ -227,26 +228,116 @@ def owned_process(pid):
         if pc._IS_LINUX:
             return os.stat("/proc/" + str(int(pid))).st_uid == os.geteuid()
         if pc._IS_MACOS:
-            value = pc._run(["ps", "-o", "uid=", "-p", str(int(pid))], timeout=5)
-            return (
-                value is not None
-                and value.strip().isdigit()
-                and int(value.strip()) == os.geteuid()
+            info = _darwin_proc_info(pid)
+            return bool(
+                info and info["uid"] == os.geteuid() and info["ruid"] == os.getuid()
             )
     except Exception:
         return False
     return False
 
 
+def _darwin_proc_info(pid):
+    """Fixed PROC_PIDTBSDINFO ABI: PID, owner and microsecond birth time."""
+    import ctypes
+
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    call = library.proc_pidinfo
+    call.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    call.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(136)
+    if call(int(pid), 3, 0, buffer, len(buffer)) != len(buffer):
+        return None
+    raw = buffer.raw
+    if struct.unpack_from("=I", raw, 12)[0] != int(pid):
+        return None
+    seconds, microseconds = struct.unpack_from("=QQ", raw, 120)
+    return {
+        "uid": struct.unpack_from("=I", raw, 20)[0],
+        "ruid": struct.unpack_from("=I", raw, 28)[0],
+        "birth": f"darwin:{seconds}:{microseconds}",
+    }
+
+
+def actual_executable(pid):
+    """Use the OS executable path, never a caller-controlled argv[0]."""
+    from clawmetry import process_control as pc
+
+    try:
+        if pc._psutil is not None:
+            path = pc._psutil.Process(int(pid)).exe()
+        elif pc._IS_LINUX:
+            path = os.readlink("/proc/" + str(int(pid)) + "/exe")
+        elif pc._IS_MACOS:
+            import ctypes
+
+            library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            call = library.proc_pidpath
+            call.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            call.restype = ctypes.c_int
+            buffer = ctypes.create_string_buffer(4096)
+            if call(int(pid), buffer, len(buffer)) <= 0:
+                return None
+            path = os.fsdecode(buffer.value)
+        else:
+            return None
+        return os.path.realpath(path) if path else None
+    except Exception:
+        return None
+
+
+def process_birth_token(pid):
+    """Preserve native start precision instead of rounding to one second."""
+    from clawmetry import process_control as pc
+
+    try:
+        if pc._psutil is not None or pc._IS_WINDOWS:
+            epoch = pc._proc_start_epoch(pid)
+            return (
+                "epoch-exact:" + repr(epoch)
+                if epoch is not None and math.isfinite(epoch) and epoch > 0
+                else None
+            )
+        if pc._IS_LINUX:
+            with open("/proc/" + str(int(pid)) + "/stat") as stream:
+                value = stream.read(65536)
+            fields = value[value.rfind(")") + 2 :].split()
+            return (
+                "linux-ticks:" + fields[19]
+                if len(fields) > 19 and fields[19].isdigit()
+                else None
+            )
+        if pc._IS_MACOS:
+            info = _darwin_proc_info(pid)
+            return info["birth"] if info else None
+    except Exception:
+        return None
+    return None
+
+
 def qualified_process(pid):
     if not owned_process(pid):
         return False
     argv = exact_argv(pid)
-    entry = _entry(argv)
+    executable = actual_executable(pid)
+    if (
+        not executable
+        or not argv
+        or not os.path.isabs(argv[0])
+        or os.path.normcase(os.path.realpath(argv[0])) != os.path.normcase(executable)
+    ):
+        return False
+    entry = _entry([executable] + argv[1:])
     return bool(
         entry
         and entry[1] is not None
-        and agent_execution(argv)
+        and agent_execution([executable] + argv[1:])
         and (sys.platform, entry[1]) in QUALIFIED_PROTOCOLS
     )
 

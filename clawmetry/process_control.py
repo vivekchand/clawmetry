@@ -153,6 +153,24 @@ def _guarded(
             reason=code,
             session_id=session_id,
         )
+    if (runtime or "").strip().lower() == "cursor":
+        # The native binding probe can outlive a process. Recheck both the
+        # shared guard and precise birth identity after it, before the callback.
+        ok, reason = verify_pid(pid, info.get("recorded_start"))
+        if not ok:
+            return _result(
+                False, action_name, pid, runtime, f"pid_guard_refused:{reason}",
+                session_id=session_id,
+            )
+        if (
+            info.get("recorded_identity") is None
+            or _cursor_process_identity(pid) != info["recorded_identity"]
+        ):
+            code = "cursor_cli_session_identity_changed"
+            return _result(
+                False, action_name, pid, runtime, _SPLIT_SUPPORT_REASONS[code],
+                reason=code, session_id=session_id,
+            )
     res = fn(pid)
     res.setdefault("session_id", session_id)
     res["guard"] = reason
@@ -2399,6 +2417,11 @@ def _cursor_process_qualified(pid):
     return qualified_process(pid)
 
 
+def _cursor_process_identity(pid):
+    from clawmetry.cursor_identity import process_birth_token
+    return process_birth_token(pid)
+
+
 def _cursor_native_id(session_id):
     sid = native_session_id("cursor", session_id)
     return sid[len("agent:") :] if sid.startswith("agent:") else sid
@@ -2436,12 +2459,15 @@ def resolve_cursor(session_id: str, cwd: str) -> Dict[str, Any]:
         }
     bound = []
     starts = {}
+    identities = {}
     for pid in candidates:
-        if _cursor_binding_matches(pid, cli_id):
+        identity = _cursor_process_identity(pid)
+        if identity is not None and _cursor_binding_matches(pid, cli_id):
             start = _proc_start_token(pid)
-            if start is not None:
+            if start is not None and _cursor_process_identity(pid) == identity:
                 bound.append(pid)
                 starts[pid] = start
+                identities[pid] = identity
     pid = _pick_session_pid(bound)
     if pid is not None:
         return {
@@ -2449,6 +2475,7 @@ def resolve_cursor(session_id: str, cwd: str) -> Dict[str, Any]:
             "runtime": "cursor",
             "pid": pid,
             "recorded_start": starts[pid],
+            "recorded_identity": identities[pid],
             "cwd": _proc_cwd(pid),
             "session_id": session_id,
             "binding": "native_store_descriptor",

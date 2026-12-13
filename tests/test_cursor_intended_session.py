@@ -29,6 +29,7 @@ def test_stale_session_cannot_resolve_another_live_chat_in_same_cwd(
     )
     monkeypatch.setattr(pc, "_cursor_process_qualified", lambda pid: True)
     monkeypatch.setattr(pc, "_proc_start_token", lambda pid: "epoch:1000")
+    monkeypatch.setattr(pc, "_cursor_process_identity", lambda pid: "fixture-birth")
     support = pc.runtime_control_support(
         "cursor", "cursor:agent:native-A", "/owned-project"
     )
@@ -46,6 +47,7 @@ def test_qualified_inert_binding_can_resolve_the_requested_session(
     monkeypatch.setattr(pc, "_cursor_process_qualified", lambda pid: True)
     monkeypatch.setattr(pc, "_cursor_live_session_ids", lambda pid: {"native-A"})
     monkeypatch.setattr(pc, "_proc_start_token", lambda pid: "epoch:1000")
+    monkeypatch.setattr(pc, "_cursor_process_identity", lambda pid: "fixture-birth")
     monkeypatch.setattr(pc, "_proc_cwd", lambda pid: "/actual-project")
     result = pc.resolve_cursor("cursor:agent:native-A", "/untrusted-stale-hint")
     assert result["ok"] is True and result["pid"] == 4242
@@ -59,6 +61,7 @@ def test_multiple_open_sessions_and_unqualified_sdk_are_refused(tmp_path, monkey
     monkeypatch.setenv("CLAWMETRY_CURSOR_CHATS_ROOT", str(root))
     monkeypatch.setattr(pc, "_cursor_candidate_pids", lambda: [4242])
     monkeypatch.setattr(pc, "_proc_start_token", lambda pid: "epoch:1000")
+    monkeypatch.setattr(pc, "_cursor_process_identity", lambda pid: "fixture-birth")
     monkeypatch.setattr(pc, "_cursor_process_qualified", lambda pid: True)
     monkeypatch.setattr(
         pc, "_cursor_live_session_ids", lambda pid: {"native-A", "native-B"}
@@ -203,6 +206,7 @@ def test_fixture_qualification_does_not_change_default_unqualified_protocol(
     ]
     monkeypatch.setattr(identity, "owned_process", lambda pid: True)
     monkeypatch.setattr(identity, "exact_argv", lambda pid: argv)
+    monkeypatch.setattr(identity, "actual_executable", lambda pid: argv[0])
     assert identity.qualified_process(4242) is False
     monkeypatch.setattr(
         identity, "QUALIFIED_PROTOCOLS", frozenset({(sys.platform, "fixture")})
@@ -220,8 +224,91 @@ def test_two_unrelated_bound_processes_and_missing_start_identity_are_refused(
     monkeypatch.setattr(pc, "_cursor_process_qualified", lambda pid: True)
     monkeypatch.setattr(pc, "_cursor_live_session_ids", lambda pid: {"native-A"})
     monkeypatch.setattr(pc, "_proc_start_token", lambda pid: "epoch:1000")
+    monkeypatch.setattr(pc, "_cursor_process_identity", lambda pid: "fixture-birth")
     monkeypatch.setattr(pc, "descendant_pids", lambda pid: [])
     assert pc.resolve_cursor("agent:native-A", "/project")["ok"] is False
     monkeypatch.setattr(pc, "_cursor_candidate_pids", lambda: [4242])
     monkeypatch.setattr(pc, "_proc_start_token", lambda pid: None)
     assert pc.resolve_cursor("agent:native-A", "/project")["ok"] is False
+
+
+def test_process_recycled_during_binding_probe_is_refused_before_callback(monkeypatch):
+    seen = []
+    live = {"start": "epoch:1000"}
+    monkeypatch.setattr(pc, "_CONTROLLABLE_PLATFORM", True)
+    monkeypatch.setattr(
+        pc,
+        "resolve_session",
+        lambda *args: {"ok": True, "pid": 4242, "recorded_start": "epoch:1000"},
+    )
+    monkeypatch.setattr(pc, "is_alive", lambda pid: True)
+    monkeypatch.setattr(pc, "_proc_start_token", lambda pid: live["start"])
+
+    def probe(*args):
+        live["start"] = "epoch:2000"
+        return True
+
+    monkeypatch.setattr(pc, "_cursor_binding_matches", probe)
+    result = pc._guarded(
+        "pause",
+        "cursor",
+        "agent:native-A",
+        "/project",
+        lambda pid: seen.append(pid) or {"ok": True},
+    )
+    assert result["ok"] is False
+    assert seen == []
+
+
+def test_spoofed_argv_runtime_path_cannot_qualify_another_executable(monkeypatch):
+    import sys
+    from clawmetry import cursor_identity as identity
+
+    argv = [
+        "/opt/cursor-agent/versions/fixture/node",
+        "/opt/cursor-agent/versions/fixture/index.js",
+    ]
+    monkeypatch.setattr(identity, "owned_process", lambda pid: True)
+    monkeypatch.setattr(identity, "exact_argv", lambda pid: argv)
+    monkeypatch.setattr(
+        identity, "QUALIFIED_PROTOCOLS", frozenset({(sys.platform, "fixture")})
+    )
+    monkeypatch.setattr(
+        identity, "actual_executable", lambda pid: "/usr/bin/python3", raising=False
+    )
+    assert identity.qualified_process(4242) is False
+
+
+def test_precise_birth_identity_refuses_reuse_inside_same_rounded_second(monkeypatch):
+    called = []
+    live = {"birth": "birth:1000.1"}
+    monkeypatch.setattr(pc, "_CONTROLLABLE_PLATFORM", True)
+    monkeypatch.setattr(
+        pc,
+        "resolve_session",
+        lambda *args: {
+            "ok": True,
+            "pid": 4242,
+            "recorded_start": "epoch:1000",
+            "recorded_identity": "birth:1000.1",
+        },
+    )
+    monkeypatch.setattr(pc, "verify_pid", lambda *args: (True, "verified"))
+    monkeypatch.setattr(
+        pc, "_cursor_process_identity", lambda pid: live["birth"], raising=False
+    )
+
+    def probe(*args):
+        live["birth"] = "birth:1000.2"
+        return True
+
+    monkeypatch.setattr(pc, "_cursor_binding_matches", probe)
+    result = pc._guarded(
+        "pause",
+        "cursor",
+        "agent:native-A",
+        "/project",
+        lambda pid: called.append(pid) or {"ok": True},
+    )
+    assert result["ok"] is False
+    assert called == []

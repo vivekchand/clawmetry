@@ -27,6 +27,7 @@ def cli(monkeypatch, tmp_path):
     monkeypatch.setattr(pc, "_cursor_process_qualified", lambda pid: True)
     monkeypatch.setattr(pc, "_cursor_live_session_ids", bindings)
     monkeypatch.setattr(pc, "_proc_start_token", lambda pid: "epoch:1000")
+    monkeypatch.setattr(pc, "_cursor_process_identity", lambda pid: "fixture-birth")
     monkeypatch.setattr(pc, "_proc_cwd", lambda pid: "/audit-project")
     monkeypatch.setattr(pc, "platform_support", lambda: {"controllable": True})
     return calls
