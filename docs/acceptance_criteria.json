@@ -3401,6 +3401,30 @@
       "doc": "Promise repair",
       "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
       "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Preserve per-response model, provider, usage and cache semantics; value each call and reconcile event/model/hour/session totals. Include thinking-only turns, replay, unknown rates and historical repair provenance."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.1",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "After a successful nonempty type, age or size event deletion returns, subsequent event-list, on-demand event aggregate and spend-flow reads shall reflect the remaining committed events without waiting for cache expiry. Surviving runtime/session scopes shall remain correct."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.2",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "A read computation that began before deletion shall not repopulate any of those caches with pre-deletion data after the deletion commits. An already-running read may return its own earlier snapshot; later reads shall not inherit it from cache."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.3",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "A deletion transaction that rolls back shall preserve stored events and usable preexisting cache results. An empty deletion shall not discard valid event-query caches unnecessarily."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.4",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "After fresh post-deletion results populate caches, repeated reads shall reuse them under the existing TTLs. The repair shall add no database scan, polling loop, dependency, persistent schema or raw-source read."
     }
   ]
 }
