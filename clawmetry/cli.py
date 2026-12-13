@@ -6304,8 +6304,9 @@ def _cmd_team(args) -> None:
             _emit({"action": "set", "ok": False, "error": message},
                   [message, "Ask your administrator for the key from clawmetry team key create."])
             raise SystemExit(1) from None
+        fp = _ok.fingerprint_imported_key(key)
         prev = _ok.get(cfg)
-        if prev and _ok.fingerprint(prev) != _ok.fingerprint(key) \
+        if prev and _ok.fingerprint(prev) != fp \
                 and not getattr(args, "force", False):
             print("This machine already holds a DIFFERENT organisation key "
                   f"(fingerprint {_ok.fingerprint(prev)}).")
@@ -6314,7 +6315,6 @@ def _cmd_team(args) -> None:
             raise SystemExit(1)
         cfg[_ok.CONFIG_FIELD] = key
         save_config(cfg)
-        fp = _ok.fingerprint(key)
         _emit({"action": "set", "ok": True, "fingerprint": fp},
               [f"Organisation key accepted (fingerprint {fp}).",
                "Check it matches the fingerprint your colleague read out. If "

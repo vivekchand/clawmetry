@@ -117,3 +117,58 @@ def test_legacy_passphrase_fingerprint_and_ciphertext_are_still_readable():
     nonce, clear = bytes(range(12)), b"owned historical encrypted fixture"
     sealed = sync._get_aesgcm(old_key).encrypt(nonce, clear, None)
     assert sync._get_aesgcm(phrase).decrypt(nonce, sealed, None) == clear
+
+
+@pytest.mark.parametrize("size", [16, 24, 32])
+@pytest.mark.parametrize("padded", [False, True])
+def test_imported_fingerprint_has_no_legacy_normalizer_dependency(monkeypatch, size, padded):
+    import hashlib
+    org_key = importlib.import_module("clawmetry.org_key")
+    key = owned_key(size, padded)
+    expected = org_key.fingerprint(key)
+    assert expected == hashlib.sha256(key.encode()).hexdigest()[:org_key.FINGERPRINT_CHARS]
+
+    def forbidden(*args):
+        raise AssertionError("validated imported keys must not enter legacy derivation")
+
+    monkeypatch.setattr(org_key, "normalize", forbidden)
+    assert org_key.fingerprint_imported_key("\n" + key + "\n") == expected
+
+
+def test_actual_new_prompt_never_calls_legacy_fingerprint_or_normalizer(command, monkeypatch, capsys):
+    import getpass
+    import json
+    import sys
+    cli, _, writes = command
+    org_key = importlib.import_module("clawmetry.org_key")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(getpass, "getpass", lambda prompt: owned_key())
+
+    def forbidden(*args):
+        raise AssertionError("new imports must not enter a historical key reader")
+
+    monkeypatch.setattr(org_key, "fingerprint", forbidden)
+    monkeypatch.setattr(org_key, "normalize", forbidden)
+    cli._cmd_team(SimpleNamespace(team_action="set", as_json=True, force=False, file=None))
+    assert len(writes) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_old_config_keeps_historical_fingerprint_but_new_prompt_does_not_derive(command, monkeypatch, capsys):
+    import sys
+    cli, config, writes = command
+    org_key = importlib.import_module("clawmetry.org_key")
+    config["org_encryption_key"] = "correct horse battery staple"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(owned_key()))
+    seen = []
+    original = org_key.normalize
+
+    def observe(value):
+        seen.append(value == config["org_encryption_key"])
+        return original(value)
+
+    monkeypatch.setattr(org_key, "normalize", observe)
+    cli._cmd_team(SimpleNamespace(team_action="set", as_json=True, force=True, file=None))
+    assert seen == [True]
+    assert len(writes) == 1 and writes[0]["org_encryption_key"] == owned_key()
+    assert "correct horse battery staple" not in capsys.readouterr().out

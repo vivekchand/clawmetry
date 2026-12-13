@@ -547,3 +547,185 @@ def test_edit_and_never_verify_is_still_flagged():
     a = assess_session(events, runtime="claude_code", session_id="neververify",
                        thresholds={"edit_repeats": 5, "tool_error_pct": 8.0})
     assert "no_forward_progress" in {v.name for v in a.verdicts}
+
+
+def test_normalize_events_preserves_all_parallel_tool_calls_and_scalar_inputs():
+    rows = [
+        {
+            "event_type": "tool_call",
+            "ts": 1_780_000_000,
+            "data": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"name": "Edit", "input": {"file_path": "/a.py"}},
+                    {"name": "Bash", "input": {"command": "pytest -q"}},
+                ],
+            },
+        },
+        {
+            "event_type": "message",
+            "ts": 1_780_000_010,
+            "data": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "name": "Read", "input": {"file_path": "/x.py"}},
+                        {"type": "tool_use", "name": "Edit", "arguments": '{"file_path": "/b.py"}'},
+                    ],
+                },
+            },
+        },
+        {
+            "event_type": "tool_call",
+            "ts": 1_780_000_020,
+            "data": {
+                "tool_name": "Edit",
+                "input": {"file_path": "/c.py"},
+            },
+        },
+    ]
+    evs = normalize_events(rows)
+    names_paths = [(e.tool_name, e.file_path) for e in evs if e.kind == "tool_call"]
+    assert names_paths == [
+        ("Edit", "/a.py"),
+        ("Bash", ""),
+        ("Read", "/x.py"),
+        ("Edit", "/b.py"),
+        ("Edit", "/c.py"),
+    ]
+    # Nested data.message.role must populate role / is_assistant.
+    msg_calls = [e for e in evs if e.ts == 1_780_000_010]
+    assert len(msg_calls) == 2 and all(e.is_assistant for e in msg_calls)
+
+
+def test_error_of_null_and_string_is_error_flags():
+    rows = [
+        {
+            "event_type": "tool_result",
+            "ts": 1_780_000_000,
+            "data": {"extra": {"isError": None}},
+        },
+        {
+            "event_type": "tool_result",
+            "ts": 1_780_000_001,
+            "data": {"extra": {"isError": "false"}},
+        },
+        {
+            "event_type": "tool_result",
+            "ts": 1_780_000_002,
+            "data": {"extra": {"isError": "true", "benign_error": True}},
+        },
+    ]
+    evs = normalize_events(rows)
+    assert evs[0].is_error is None
+    assert probe_capabilities([evs[0]], runtime="codex").has_error_flags is False
+    assert evs[1].is_error is False
+    assert evs[2].is_error is True
+    assert evs[2].benign_error is True
+
+
+def test_tool_thrash_not_masked_by_larger_successful_polling_loop():
+    events, t = [], 1_780_000_000
+    for _ in range(10):
+        events.append(_family_tool_call(t, "Read", {"file_path": "/status.txt"}))
+        events.append(_family_tool_result(t + 1, "running", is_error=False))
+        t += 10
+    for _ in range(5):
+        events.append(_family_tool_call(t, "Bash", {"command": "pytest -q"}))
+        events.append(_family_tool_result(t + 1, "exit 1", is_error=True))
+        t += 10
+    a = assess_session(events, runtime="claude_code", session_id="masked-thrash",
+                       thresholds={"thrash_repeats": 4, "tool_error_pct": 80.0})
+    thrash = [v for v in a.verdicts if v.name == "tool_thrash"]
+    assert len(thrash) == 1
+    assert thrash[0].observed["tool"] == "Bash"
+    assert thrash[0].observed["identical_calls"] == 5
+    assert thrash[0].observed["failed"] == 5
+
+
+def test_no_forward_progress_not_masked_by_verified_file_and_handles_timeless_order():
+    # File /a.py has 8 edits and is verified by pytest; /b.py then gets 6 edits
+    # with no verification after /b.py's first edit.
+    events, t = [], 1_780_000_000
+    for _ in range(8):
+        events.append(_family_tool_call(t, "Edit", {"file_path": "/a.py"}))
+        events.append(_family_tool_result(t + 1, "ok"))
+        t += 10
+    events.append(_family_tool_call(t, "Bash", {"command": "pytest -q"}))
+    events.append(_family_tool_result(t + 1, "ok"))
+    t += 10
+    for _ in range(6):
+        events.append(_family_tool_call(t, "Edit", {"file_path": "/b.py"}))
+        events.append(_family_tool_result(t + 1, "ok"))
+        t += 10
+    a = assess_session(events, runtime="claude_code", session_id="second-file-stall",
+                       thresholds={"edit_repeats": 5, "tool_error_pct": 8.0})
+    nfp = [v for v in a.verdicts if v.name == "no_forward_progress"]
+    assert len(nfp) == 1
+    assert nfp[0].observed["file"] == "/b.py"
+    assert nfp[0].observed["edits"] == 6
+
+    # Timeless session (ts=None): verifying AFTER edits in event order must NOT flag.
+    timeless = []
+    for _ in range(6):
+        timeless.append(_family_tool_call(None, "Edit", {"file_path": "/c.py"}))
+        timeless.append(_family_tool_result(None, "ok"))
+    timeless.append(_family_tool_call(None, "Bash", {"command": "pytest -q"}))
+    timeless.append(_family_tool_result(None, "ok"))
+    a_timeless = assess_session(timeless, runtime="claude_code", session_id="timeless-verify",
+                                thresholds={"edit_repeats": 5, "tool_error_pct": 8.0})
+    assert "no_forward_progress" not in {v.name for v in a_timeless.verdicts}
+
+
+def test_epoch_guards_bool_nonfinite_ms_strings_lowercase_z_and_odd_fractions():
+    from clawmetry.quality_signals import _epoch
+
+    assert _epoch(True) is None
+    assert _epoch(False) is None
+    assert _epoch(float("nan")) is None
+    assert _epoch(float("inf")) is None
+    assert _epoch(float("-inf")) is None
+    assert _epoch("1780000000000") == pytest.approx(1_780_000_000.0)
+    assert _epoch("2026-08-01T00:00:00.5z") == _epoch("2026-08-01T00:00:00.500000+00:00")
+
+    rows = [
+        {"event_type": "message", "ts": 1_780_000_020, "data": {"content": "later"}},
+        {"event_type": "message", "ts": float("nan"), "data": {"content": "bad"}},
+        {"event_type": "message", "ts": 1_780_000_010, "data": {"content": "earlier"}},
+    ]
+    evs = normalize_events(rows)
+    assert [e.text for e in evs] == ["earlier", "later", "bad"]
+    assert evs[-1].ts is None
+
+
+def test_verdict_nan_confidence_and_malformed_thresholds_fallback():
+    v_nan = Verdict(
+        name="tool_thrash",
+        runtime="claude_code",
+        confidence=float("nan"),
+        signal="tool_thrash",
+        observed={},
+        threshold={},
+        window={},
+        exhibits=[{"ts": 1.0}],
+    )
+    assert v_nan.confidence == 0.0
+
+    events, t = [], 1_780_000_000
+    for _ in range(5):
+        events.append(_family_tool_call(t, "Bash", {"command": "pytest -q"}))
+        events.append(_family_tool_result(t + 1, "exit 1", is_error=True))
+        t += 10
+    a = assess_session(
+        events,
+        runtime="claude_code",
+        session_id="bad-thresholds",
+        thresholds={
+            "tool_error_pct": None,
+            "thrash_repeats": False,
+            "edit_repeats": -1,
+        },
+    )
+    names = {v.name for v in a.verdicts}
+    assert "tool_thrash" in names
+    assert "tool_failures" in names
