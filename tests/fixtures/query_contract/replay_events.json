@@ -6,10 +6,12 @@
   "coverage": {
     "byte_limit": 4194304,
     "content_complete": true,
+    "mode_context_complete": true,
     "scope": "page",
     "withheld_rows": 0
   },
   "has_more": false,
+  "mode_before": null,
   "next_cursor": null,
   "rows": []
 }

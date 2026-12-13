@@ -1281,6 +1281,7 @@ jobs:
             tests/test_openclaw_control_context.py \
             tests/test_openclaw_replay_events.py \
             tests/test_replay_privacy_pages.py \
+            tests/test_replay_mode_context.py \
             tests/test_replay_page_render.py \
             tests/test_replay_tree_endpoint.py \
             tests/test_capability_gaps.py \

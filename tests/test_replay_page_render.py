@@ -29,6 +29,7 @@ const api=context.window._cmReplayTree;
 const button={dataset:{replayPage:'next'},disabled:false};
 const mount={innerHTML:'',contains:value=>value===button,querySelectorAll:()=>[button]};
 const page={session_id:'owned/session',runtime:'openclaw',row_count:1,turns:[],workflows:[],
+  mode:null,
   coverage:{content_complete:false},truncated:true,next_cursor:{after_ts:1,after_span_id:'owned&span'}};
 const click={target:{closest:()=>button},preventDefault:()=>{}};
 (async()=>{
@@ -44,11 +45,18 @@ const click={target:{closest:()=>button},preventDefault:()=>{}};
   assert(calls[0].includes('owned%2Fsession'));
   assert(calls[0].includes('after_span_id=owned%26span'));
   await mount.onclick(click);assert.equal(calls.length,1);
-  resolve({ok:true,json:async()=>({...page,coverage:{content_complete:true},truncated:false,next_cursor:null})});
+  resolve({ok:true,json:async()=>({...page,mode:{permission:'plan'},coverage:{content_complete:true},truncated:false,next_cursor:null})});
   await pending;
   assert(!mount.innerHTML.includes('data-note="content-partial"'));
   assert(mount.innerHTML.includes('Previous events'));
+  assert(mount.innerHTML.includes('>plan</div>'));
   button.disabled=false;button.dataset.replayPage='previous';
+  const previous=mount.onclick(click);
+  const earlier={...page};
+  resolve({ok:true,json:async()=>earlier});await previous;
+  assert.equal(earlier.mode,null);
+  assert(!mount.innerHTML.includes('>plan</div>'));
+  button.disabled=false;button.dataset.replayPage='next';
   const stale=mount.onclick(click);
   api.renderTree(null,mount);
   resolve({ok:true,json:async()=>page});await stale;

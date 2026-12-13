@@ -32476,7 +32476,7 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
     if (!mode || !mode.permission) return '';
     var isYolo = mode.permission === 'bypassPermissions' || mode.permission === 'yolo';
     return '<div class="replay-tree-mode-chip" data-yolo="' +
-           (isYolo ? '1' : '0') + '" title="sandbox: ' +
+           (isYolo ? '1' : '0') + '" title="Recorded mode at the end of this page. Sandbox: ' +
            _escape(mode.sandbox || 'unknown') + '">' +
            _escape(mode.permission) + '</div>';
   }
@@ -32993,7 +32993,6 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
       try {
         var next = await fetchReplayTree(tree.session_id, cursor);
         if (mountEl._cmReplayPageToken !== token || mountEl._cmReplayHome !== home) return;
-        next.mode = next.mode || tree.mode;
         next._pageHistory = history;
         next._pageCursor = cursor;
         renderTree(next, mountEl, view);
