@@ -1057,6 +1057,7 @@ _DDL = [
         PRIMARY KEY (agent_type, cron_id)
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_crons_identity ON crons(cron_id)",
     # Phase 3 of #1032 — alert rules. Authored in the cloud UI, relayed to the
     # local DuckDB via heartbeat-piggyback, then read by the in-process alert
     # evaluator. owner_hash binds each rule to the cm_ token that owns it
@@ -4589,6 +4590,9 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         self._session_redaction_pending = True
         self._session_redaction_at = 0.0
         self._session_redaction_cursor = None
+        self._replay_redaction_cursor = None
+        self._replay_redaction_pending = True
+        self._replay_redaction_at = 0.0
         self._last_oom_reopen_ts: float | None = None
         self._conn = _open_connection(read_only=read_only)
         if not read_only:
@@ -4600,6 +4604,12 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                     self._session_redaction_pending = result["pending"]
                 except Exception:
                     log.exception("local store: session content repair failed (will retry)")
+                try:
+                    result = self.repair_replay_content(limit=100)
+                    self._replay_redaction_cursor = result["cursor"]
+                    self._replay_redaction_pending = result["pending"]
+                except Exception:
+                    log.warning("Replay content repair failed; bounded maintenance will retry")
                 try:
                     self.initialize_application_history()
                     self._history_maintenance_done = self.backfill_span_conversations(limit=500) == 0
@@ -13355,6 +13365,11 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                     result = self.sweep_session_content(cursor=self._session_redaction_cursor, limit=200)
                     self._session_redaction_cursor = result["cursor"]
                     self._session_redaction_pending = result["pending"]
+                if self._replay_redaction_pending and time.monotonic() - self._replay_redaction_at >= 5:
+                    self._replay_redaction_at = time.monotonic()
+                    result = self.repair_replay_content(cursor=self._replay_redaction_cursor, limit=100)
+                    self._replay_redaction_cursor = result["cursor"]
+                    self._replay_redaction_pending = result["pending"]
                 if not self._history_maintenance_done and time.monotonic() - self._history_maintenance_at >= 5:
                     self._history_maintenance_at = time.monotonic()
                     self.initialize_application_history()
@@ -15928,6 +15943,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
     def query_crons(
         self,
         *,
+        cron_id: str | None = None,
         agent_type: str | None = None,
         agent_id: str | None = None,
         enabled_only: bool = False,
@@ -15936,6 +15952,9 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         """Cron jobs registered with the agent gateway."""
         clauses: list[str] = []
         params: list[Any] = []
+        if cron_id is not None:
+            clauses.append("cron_id = ?")
+            params.append(cron_id)
         if agent_type:
             clauses.append("agent_type = ?"); params.append(agent_type)
         if agent_id:
@@ -16940,170 +16959,32 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         return out
 
     def ingest_replay_events(self, rows: Iterable[dict[str, Any]]) -> int:
-        """Upsert canonical replay events (#4813) keyed on ``span_id``.
+        """Store bounded, sanitized derived replay copies through the daemon."""
+        from clawmetry.replay_store import ingest_replay_events
+        return ingest_replay_events(self, rows)
 
-        Rows come from an adapter ``iter_replay_events`` mapper through the
-        sync daemon. Each row is checked with ``replay_schema.validate``;
-        an invalid row is skipped and logged, never raised, so one bad
-        record cannot block a session's replay. Free-text payload fields
-        pass through the same secret redaction as events and spans before
-        they rest in DuckDB plaintext. A re-delivered span_id overwrites
-        its row (a mapper re-reading a grown transcript yields the same
-        ids) and keeps the original ``created_at``. Returns the number of
-        rows written."""
-        if self._read_only:
-            raise RuntimeError(
-                "local_store: ingest_replay_events() called on read-only store"
-            )
-        from clawmetry import replay_schema as _rs
-        redact = None
-        try:
-            from clawmetry import redaction as _redaction
-            if not _redaction._disabled():
-                redact = _redaction.redact_text
-        except Exception:
-            redact = None  # partial install: never block ingest
+    def query_replay_events(self, *, session_id: str, limit: int = 2000,
+                            after_ts=None, after_span_id=None, span_ids=None) -> list:
+        """Compatibility list for one bounded replay page; use page for continuation."""
+        return self.query_replay_page(session_id=session_id, limit=limit,
+            after_ts=after_ts, after_span_id=after_span_id, span_ids=span_ids)["rows"]
 
-        def _scrub(value: Any) -> Any:
-            if redact is None:
-                return value
-            if isinstance(value, str):
-                return redact(value)
-            if isinstance(value, dict):
-                return {k: _scrub(v) for k, v in value.items()}
-            if isinstance(value, list):
-                return [_scrub(v) for v in value]
-            return value
+    def query_replay_page(self, *, session_id: str, limit: int = 2000,
+                          after_ts=None, after_span_id=None, span_ids=None) -> dict:
+        """Byte-bounded canonical replay with explicit continuation and coverage."""
+        from clawmetry.replay_store import query_replay_page
+        return query_replay_page(self, session_id=session_id, limit=limit,
+            after_ts=after_ts, after_span_id=after_span_id, span_ids=span_ids)
 
-        now = int(time.time() * 1000)
-        params: list[list[Any]] = []
-        latest_mode: dict[str, tuple[float, dict[str, Any]]] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            errors = _rs.validate(row)
-            if errors:
-                log.debug("replay event %s skipped: %s",
-                          row.get("span_id"), "; ".join(errors))
-                continue
-            params.append([
-                str(row["span_id"]),
-                (str(row["parent_span_id"])
-                 if row.get("parent_span_id") else None),
-                str(row["session_id"]),
-                str(row["runtime"]),
-                str(row["kind"]),
-                float(row["ts"]),
-                _to_blob(_scrub(row.get("payload")) or {}),
-                _to_blob(row.get("mode")),
-                _to_blob(row.get("approval")),
-                now,
-            ])
-            if row["kind"] == _rs.KIND_MODE_CHANGED:
-                # Latest mode per session in this batch (#4814). ``>=`` so
-                # that of two events in the same second the later one in
-                # transcript order wins.
-                sid = str(row["session_id"])
-                ts = float(row["ts"])
-                if sid not in latest_mode or ts >= latest_mode[sid][0]:
-                    latest_mode[sid] = (ts, row.get("mode") or {})
-        if not params:
-            return 0
-        with self._write_lock:
-            self._conn.executemany("""
-                INSERT INTO replay_events (
-                    span_id, parent_span_id, session_id, runtime, kind, ts,
-                    payload, mode, approval, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (span_id) DO UPDATE SET
-                    parent_span_id = excluded.parent_span_id,
-                    session_id     = excluded.session_id,
-                    runtime        = excluded.runtime,
-                    kind           = excluded.kind,
-                    ts             = excluded.ts,
-                    payload        = excluded.payload,
-                    mode           = excluded.mode,
-                    approval       = excluded.approval
-            """, params)
-            for sid, (ts, mode) in latest_mode.items():
-                # Project the session's current mode onto its sessions row
-                # (#4814) so the list can show it without loading the tree.
-                # A missing row is a no-op; the mapper re-yields the same
-                # events on the next pass. Never moves backwards in time.
-                # The WHERE also skips an unchanged row: a re-read transcript
-                # must not rewrite the session row every daemon cycle.
-                perm = _clean_str(mode.get("permission"), 64)
-                sandbox = _clean_str(mode.get("sandbox"), 64)
-                collab = _clean_str(mode.get("collaboration"), 64)
-                try:
-                    self._conn.execute(
-                        "UPDATE sessions SET mode_permission = ?, "
-                        "mode_sandbox = ?, mode_collaboration = ?, "
-                        "mode_resolved_at = ? WHERE session_id = ? AND "
-                        "(mode_resolved_at IS NULL OR mode_resolved_at < ? "
-                        " OR (mode_resolved_at = ? AND ("
-                        "  mode_permission IS DISTINCT FROM ? OR "
-                        "  mode_sandbox IS DISTINCT FROM ? OR "
-                        "  mode_collaboration IS DISTINCT FROM ?)))",
-                        [perm, sandbox, collab, ts, sid, ts, ts,
-                         perm, sandbox, collab],
-                    )
-                except Exception:
-                    log.debug("local store: session mode update failed "
-                              "for %s", sid, exc_info=True)
-        return len(params)
+    def query_replay_presence(self, *, session_id: str, span_ids: list) -> list:
+        """Exact bounded identity lookup independent of replay body sizes."""
+        from clawmetry.replay_store import query_replay_presence
+        return query_replay_presence(self, session_id=session_id, span_ids=span_ids)
 
-    def query_replay_events(
-        self,
-        *,
-        session_id: str,
-        limit: int = 2000,
-    ) -> list[dict[str, Any]]:
-        """Read canonical replay-event rows for one session (#4813).
-
-        Returned rows are in ``ts`` ascending, then ``span_id`` ascending
-        order — replay is played forward, and the tie-break by span_id
-        gives a deterministic order when many events share the same
-        millisecond (adapter emissions in a tight loop).
-
-        BLOB columns (``payload``, ``mode``, ``approval``) are decoded
-        back to JSON dicts where valid so ``/api/replay-tree`` can hand
-        rows to the tree-builder without a second decode. The endpoint
-        layer (routes/sessions.py) then groups the flat list into
-        turns/delegations/workflows/approvals.
-
-        Empty list is the expected shape until adapter ``iter_replay_events``
-        implementations start writing (per-runtime issues #4815, #4816, +
-        13 Pro adapters). Not an error.
-        """
-        sql = """
-            SELECT span_id, parent_span_id, session_id, runtime, kind, ts,
-                   payload, mode, approval, created_at
-            FROM replay_events
-            WHERE session_id = ?
-            ORDER BY ts ASC, span_id ASC
-            LIMIT ?
-        """
-        cols = ["span_id", "parent_span_id", "session_id", "runtime", "kind",
-                "ts", "payload", "mode", "approval", "created_at"]
-        out: list[dict[str, Any]] = []
-        for r in self._fetch(sql, [session_id, int(limit)]):
-            d = dict(zip(cols, r))
-            for blob_col in ("payload", "mode", "approval"):
-                raw = d.get(blob_col)
-                if raw is None:
-                    continue
-                try:
-                    text = (raw.decode("utf-8")
-                            if isinstance(raw, (bytes, bytearray)) else raw)
-                    try:
-                        d[blob_col] = json.loads(text)
-                    except (ValueError, TypeError):
-                        d[blob_col] = text
-                except UnicodeDecodeError:
-                    d[blob_col] = None
-            out.append(d)
-        return out
+    def repair_replay_content(self, *, cursor=None, limit: int = 100) -> dict:
+        """Repair one daemon-owned bounded page without changing replay identity."""
+        from clawmetry.replay_store import repair_replay_content
+        return repair_replay_content(self, cursor=cursor, limit=limit)
 
     def query_approvals(
         self,

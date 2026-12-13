@@ -261,7 +261,7 @@ def test_trajectory_sidecar_reader(store, tmp_path):
     state: dict = {}
     n = _sync._sync_trajectory_context(str(sdir), state, "node-test")
     assert n == 1
-    assert state["trajectory_ctx_cursor"][f"{sid}.trajectory.jsonl"] == 3
+    assert state["trajectory_ctx_cursor"][str(sidecar.resolve())] == 3
     store._flush_now()
     rows = store.query_session_context(session_id=sid)
     assert {r["kind"] for r in rows} == {"system_prompt", "user_prompt", "tools_available", "runtime_meta"}

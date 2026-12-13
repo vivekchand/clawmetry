@@ -6,8 +6,14 @@ import re
 from clawmetry import redaction
 
 _CONTENT_COLUMN = re.compile(
-    r"(?:^|[.(])(?P<field>title|intent|intent_source|metadata|cwd|git_branch|eval_reason|eval_rubric|faithfulness_detail)(?:$|[)])"
+    r"(?:^|[.(])(?P<field>title|intent|intent_source|metadata|cwd|git_branch|eval_reason|eval_rubric|faithfulness_detail|mode_permission|mode_sandbox|mode_collaboration)(?:$|[)])"
 )
+_MODE_PROJECTION = ",".join(
+    "CASE WHEN " + key + " IS NULL OR octet_length(encode(" + key + ")) <= 1048576 THEN " + key +
+    " ELSE '[WITHHELD:too-large-to-scan]' END AS " + key
+    for key in ("mode_permission", "mode_sandbox", "mode_collaboration")
+)
+
 _QUERY_IDENTIFIERS = redaction._STRUCTURAL_KEYS | redaction._SPAN_STRUCTURAL_KEYS | {
     "runtime", "provider", "session_key", "native_session_id", "sid",
     "chain_hash", "chain_prev_hash", "content_hash", "data",
@@ -79,19 +85,21 @@ class SessionContentMixin:
         if not rows:
             return 0
         updates = []
-        for atype, sid, title, metadata, intent, cwd, branch, intent_source, reason, rubric, detail, version in rows:
+        for atype, sid, title, metadata, intent, cwd, branch, intent_source, reason, rubric, detail, permission, sandbox, collaboration, version in rows:
             safe = redaction.redact_session({
                 "title": title, "metadata": _from_blob(metadata),
                 "intent": intent, "cwd": cwd, "git_branch": branch,
                 "intent_source": intent_source,
                 "eval_reason": reason, "eval_rubric": rubric, "faithfulness_detail": detail,
+                "mode_permission": permission, "mode_sandbox": sandbox, "mode_collaboration": collaboration,
             })
             values = [
                 safe["title"], _to_blob(safe["metadata"]), safe["intent"],
                 safe["cwd"], safe["git_branch"], safe["intent_source"],
                 safe["eval_reason"], safe["eval_rubric"], safe["faithfulness_detail"],
+                safe["mode_permission"], safe["mode_sandbox"], safe["mode_collaboration"],
             ]
-            if (values != [title, metadata, intent, cwd, branch, intent_source, reason, rubric, detail]
+            if (values != [title, metadata, intent, cwd, branch, intent_source, reason, rubric, detail, permission, sandbox, collaboration]
                     or int(version or 0) < redaction.SESSION_REDACTION_VERSION):
                 updates.append(values + [redaction.SESSION_REDACTION_VERSION, atype, sid])
         with _txn(self._conn):
@@ -99,6 +107,7 @@ class SessionContentMixin:
                 self._conn.executemany(
                     "UPDATE sessions SET title=?,metadata=?,intent=?,cwd=?,git_branch=?,"
                     "intent_source=?,eval_reason=?,eval_rubric=?,faithfulness_detail=?,"
+                    "mode_permission=?,mode_sandbox=?,mode_collaboration=?,"
                     "redaction_version=?,content_hash=NULL "
                     "WHERE agent_type=? AND session_id=?", updates,
                 )
@@ -139,7 +148,8 @@ class SessionContentMixin:
                 condition = "WHERE (agent_type,session_id) > (?,?)" if after else ""
                 rows = self._conn.execute(
                     "SELECT agent_type,session_id,title,metadata,intent,cwd,git_branch,intent_source,"
-                    "eval_reason,eval_rubric,faithfulness_detail,redaction_version FROM sessions "
+                    "eval_reason,eval_rubric,faithfulness_detail,"
+                    + _MODE_PROJECTION + ",redaction_version FROM sessions "
                     f"{condition} ORDER BY agent_type,session_id LIMIT ?",  # nosec B608: literal clauses and bound values
                     (list(after) if after else []) + [limit + 1],
                 ).fetchall()
@@ -173,8 +183,10 @@ class SessionContentMixin:
         version = redaction.SESSION_REDACTION_VERSION
         with self._write_lock:
             rows = self._conn.execute(
-                "SELECT agent_type,session_id,title,metadata,intent,cwd,git_branch,intent_source,"
-                "eval_reason,eval_rubric,faithfulness_detail,redaction_version "
+                # The projection is a fixed module constant; values are bound.
+                "SELECT agent_type,session_id,title,metadata,intent,cwd,git_branch,intent_source,"  # nosec B608
+                "eval_reason,eval_rubric,faithfulness_detail,"
+                + _MODE_PROJECTION + ",redaction_version "
                 "FROM sessions WHERE COALESCE(redaction_version,0) < ? "
                 "ORDER BY agent_type,session_id LIMIT ?", [version, limit],
             ).fetchall()
@@ -208,7 +220,8 @@ class SessionContentMixin:
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 "SELECT agent_type,session_id,title,metadata,intent,cwd,git_branch,intent_source,"
-                "eval_reason,eval_rubric,faithfulness_detail,redaction_version "
+                "eval_reason,eval_rubric,faithfulness_detail,"
+                + _MODE_PROJECTION + ",redaction_version "
                 "FROM sessions WHERE COALESCE(redaction_version,0) < ? "
                 f"AND session_id IN ({placeholders})",  # nosec B608: values bind as parameters
                 [redaction.SESSION_REDACTION_VERSION] + chunk,
