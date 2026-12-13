@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any
 import re
 
+from clawmetry import interceptor_stats as _stats
+
 # ── Config ─────────────────────────────────────────────────────────────────────
 
 # LLM provider URL patterns to intercept
@@ -400,7 +402,9 @@ def _write_event(event: dict[str, Any]) -> None:
             with open(out_file, "a", encoding="utf-8") as f:
                 f.write(line)
     except Exception:
-        pass  # Never crash the host application
+        _stats.record_dropped()
+        return  # Never crash the host application
+    _stats.record(event)
 
 
 #: A module every LiteLLM proxy process has loaded, and a LiteLLM SDK call made
@@ -807,6 +811,16 @@ def activate() -> dict[str, bool]:
 def get_output_file() -> Path:
     """Return the path to the intercepted calls JSONL file."""
     return _get_output_file()
+
+
+def get_session_stats() -> dict[str, Any]:
+    """Calls, tokens and cost this process has captured and written."""
+    return _stats.snapshot()
+
+
+def reset_session_stats() -> None:
+    """Start the counters again from zero."""
+    _stats.reset()
 
 
 # ── Auto-activate on import ────────────────────────────────────────────────────
