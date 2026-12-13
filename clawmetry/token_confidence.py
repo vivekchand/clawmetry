@@ -68,14 +68,24 @@ def _band_for(prob: float) -> str:
     return "v"
 
 
+def _is_finite_logprob(lp: Any) -> bool:
+    return (
+        not isinstance(lp, bool)
+        and isinstance(lp, (int, float))
+        and math.isfinite(lp)
+    )
+
+
 def _logprob_to_prob(lp: float) -> float:
     """Convert a (typically negative) logprob to a probability in [0, 1]."""
+    if not _is_finite_logprob(lp):
+        return 0.0
     try:
         p = math.exp(float(lp))
     except (OverflowError, ValueError):
         return 0.0
     # Clamp to defend against floating-point > 1.0 from upstream.
-    if p < 0.0:
+    if not math.isfinite(p) or p < 0.0:
         return 0.0
     if p > 1.0:
         return 1.0
@@ -113,7 +123,7 @@ def _token_row(entry: Mapping[str, Any]) -> Optional[dict]:
         return None
     token = entry.get("token")
     lp = entry.get("logprob")
-    if not isinstance(token, str) or not isinstance(lp, (int, float)):
+    if not isinstance(token, str) or not _is_finite_logprob(lp):
         return None
     prob = _logprob_to_prob(lp)
 
@@ -128,7 +138,7 @@ def _token_row(entry: Mapping[str, Any]) -> Optional[dict]:
                 continue
             at = alt.get("token")
             alp = alt.get("logprob")
-            if not isinstance(at, str) or not isinstance(alp, (int, float)):
+            if not isinstance(at, str) or not _is_finite_logprob(alp):
                 continue
             alts.append({"token": at, "prob": round(_logprob_to_prob(alp), 4)})
         alts.sort(key=lambda r: r["prob"], reverse=True)
@@ -324,7 +334,7 @@ def _tool_alts_from_logprobs(model_event: Mapping[str, Any], chosen: str) -> lis
                 continue
             at = alt.get("token")
             alp = alt.get("logprob")
-            if not isinstance(at, str) or not isinstance(alp, (int, float)):
+            if not isinstance(at, str) or not _is_finite_logprob(alp):
                 continue
             at_clean = at.strip()
             # Skip whitespace/punctuation-only and the chosen token itself.
@@ -499,7 +509,7 @@ def extract_tool_alternatives(events: list) -> list[dict]:
                 tok = entry.get("token")
                 if isinstance(tok, str) and chosen_lc.startswith(tok.strip().lower()):
                     lp = entry.get("logprob")
-                    if isinstance(lp, (int, float)):
+                    if _is_finite_logprob(lp):
                         chosen_score = round(_logprob_to_prob(lp), 4)
                     break
         if not alts:

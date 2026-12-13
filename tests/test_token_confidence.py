@@ -150,3 +150,79 @@ def test_brain_history_stamps_token_confidence_when_logprobs_present(monkeypatch
     br._annotate_token_confidence(events)
     assert events[0].get("token_confidence", {}).get("summary", {}).get("token_count") == 1
     assert "token_confidence" not in events[1]
+
+
+def test_extract_skips_nonfinite_and_bool_logprobs():
+    """NaN, Inf, and bool logprobs must not poison summary stats or alt lists."""
+    import json
+
+    ev = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [
+                _entry(
+                    "good",
+                    math.log(0.9),
+                    top=[
+                        ("nan_alt", float("nan")),
+                        ("inf_alt", float("inf")),
+                        ("bool_alt", True),
+                        ("valid_alt", math.log(0.05)),
+                    ],
+                ),
+                _entry("nan_tok", float("nan")),
+                _entry("inf_tok", float("inf")),
+                _entry("ninf_tok", float("-inf")),
+                _entry("bool_tok", True),
+            ]
+        },
+    }
+    out = extract_token_confidence(ev)
+    assert out is not None
+    assert [r["token"] for r in out["tokens"]] == ["good"]
+    assert [a["token"] for a in out["tokens"][0]["top_k"]] == ["valid_alt"]
+    assert out["summary"]["token_count"] == 1
+    assert math.isfinite(out["summary"]["avg_prob"])
+    assert math.isfinite(out["summary"]["min_prob"])
+    json.dumps(out, allow_nan=False)
+
+
+def test_extract_returns_none_when_only_invalid_logprobs_present():
+    ev = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [
+                _entry("nan_tok", float("nan")),
+                _entry("bool_tok", False),
+            ]
+        },
+    }
+    assert extract_token_confidence(ev) is None
+
+
+def test_tool_alternatives_skips_nonfinite_and_bool_logprobs():
+    from clawmetry.token_confidence import extract_tool_alternatives
+
+    events = [
+        {
+            "type": "AGENT",
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "read_file",
+                        "logprob": float("nan"),
+                        "top_logprobs": [
+                            {"token": "bad_nan", "logprob": float("nan")},
+                            {"token": "bad_bool", "logprob": True},
+                            {"token": "write_file", "logprob": math.log(0.2)},
+                        ],
+                    }
+                ]
+            },
+        },
+        {"event_type": "tool.call", "tool_name": "read_file"},
+    ]
+    out = extract_tool_alternatives(events)
+    assert len(out) == 1
+    assert out[0]["chosen_score"] is None
+    assert [a["name"] for a in out[0]["alternatives"]] == ["write_file"]
