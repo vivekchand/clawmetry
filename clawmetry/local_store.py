@@ -783,7 +783,7 @@ _DDL = [
         last_active_at  VARCHAR,
         ended_at        VARCHAR,
         status          VARCHAR,
-        total_tokens    INTEGER DEFAULT 0,
+        total_tokens    BIGINT DEFAULT 0,
         cost_usd        DOUBLE DEFAULT 0,
         message_count   INTEGER DEFAULT 0,
         metadata        BLOB,
@@ -1119,7 +1119,7 @@ _DDL = [
         task              VARCHAR,
         status            VARCHAR,
         cost_usd          DOUBLE DEFAULT 0,
-        token_count       INTEGER DEFAULT 0,
+        token_count       BIGINT DEFAULT 0,
         data              BLOB,
         updated_at        BIGINT NOT NULL,
         PRIMARY KEY (agent_type, subagent_id)
@@ -5115,6 +5115,15 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                         migration_failed = True
                         _migration_err = str(exc)
                         log.exception("local store: scoped policy latch migration failed")
+                # Check capacity on every boot, including an already stamped
+                # legacy schema. The owning transaction retains all data and
+                # indexes if widening fails; no partially ready store can ingest.
+                from clawmetry.aggregate_capacity import migrate_aggregate_tokens
+                try:
+                    migrate_aggregate_tokens(self._conn)
+                except Exception:
+                    log.error("local store: aggregate token capacity migration failed; startup will retry")
+                    raise
                 # Step 4: stamp the version — ONLY if every gated migration
                 # succeeded. Stamping after a swallowed failure is the #1602
                 # silent-half-state bug.
