@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-376 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+377 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -339,6 +339,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/question_sets.py` | medium | Question-set approvals — decisions beyond yes/no (WO-52, phase 1). |
 | `clawmetry/redaction.py` | medium | Defense-in-depth secret redaction for the daemon ingest path. |
 | `clawmetry/relay.py` | small | DEPRECATED stub. |
+| `clawmetry/replay_mode_context.py` | small | Bounded temporal mode context from the replay page's own read transaction. |
 | `clawmetry/replay_schema.py` | small | Canonical replay-event schema. |
 | `clawmetry/replay_store.py` | medium | Bounded derived replay storage, redaction and read continuation. |
 | `clawmetry/replay_tree.py` | medium | Pure replay-tree builder — no Flask dependency. |

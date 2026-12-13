@@ -30,10 +30,18 @@ def _encoded(value):
 
 
 def _bounded_structure(value):
-    stack = [(value, 0)]
+    # Iterator frames keep auxiliary storage proportional to nesting depth.
+    # Pushing all siblings retains large stacks before a later limit refuses.
+    from itertools import chain
+    stack = [(iter((value,)), 0)]
     count = chars = 0
     while stack:
-        item, depth = stack.pop()
+        items, depth = stack[-1]
+        try:
+            item = next(items)
+        except StopIteration:
+            stack.pop()
+            continue
         count += 1
         if count > 20000 or depth > 32:
             return False
@@ -44,15 +52,13 @@ def _bounded_structure(value):
         elif isinstance(item, dict):
             if len(item) > 10000:
                 return False
-            for key, part in item.items():
-                if not isinstance(key, str):
-                    return False
-                stack.append((key, depth + 1))
-                stack.append((part, depth + 1))
+            if any(not isinstance(key, str) for key in item):
+                return False
+            stack.append((chain.from_iterable(item.items()), depth + 1))
         elif isinstance(item, (list, tuple)):
             if len(item) > 10000:
                 return False
-            stack.extend((part, depth + 1) for part in item)
+            stack.append((iter(item), depth + 1))
         elif item is not None and not isinstance(item, (int, float, bool)):
             return False
     return True
@@ -270,9 +276,9 @@ def ingest_replay_events(store, rows):
 
 
 def _empty_page():
-    return {"rows": [], "count": 0, "has_more": False, "next_cursor": None,
+    return {"rows": [], "count": 0, "has_more": False, "next_cursor": None, "mode_before": None,
             "coverage": {"content_complete": True, "withheld_rows": 0,
-                         "scope": "page", "byte_limit": PAGE_BYTES}}
+                         "scope": "page", "byte_limit": PAGE_BYTES, "mode_context_complete": True}}
 
 
 def query_replay_page(store, *, session_id, limit=2000, after_ts=None, after_span_id=None, span_ids=None):
@@ -289,8 +295,11 @@ def query_replay_page(store, *, session_id, limit=2000, after_ts=None, after_spa
     where = ""
     if after_ts is not None:
         _identity(after_span_id)
-        if isinstance(after_ts, bool) or not math.isfinite(float(after_ts)):
-            raise ValueError("Invalid replay continuation")
+        try:
+            if isinstance(after_ts, bool) or not math.isfinite(float(after_ts)):
+                raise ValueError
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError("Invalid replay continuation") from None
         where += " AND (ts > ? OR (ts = ? AND span_id > ?))"
         params.extend([float(after_ts), float(after_ts), after_span_id])
     if span_ids is not None:
@@ -331,6 +340,7 @@ def query_replay_page(store, *, session_id, limit=2000, after_ts=None, after_spa
     used = 64 * 1024
     consumed = candidates = nodes = 0
     try:
+        cursor.execute("BEGIN TRANSACTION")
         cursor.execute(sql, params)
         while True:
             raw = cursor.fetchone()
@@ -377,6 +387,15 @@ def query_replay_page(store, *, session_id, limit=2000, after_ts=None, after_spa
             page["next_cursor"] = {"after_ts": last["ts"], "after_span_id": last["span_id"]}
         if generation != store._conn_generation:
             raise RuntimeError("Replay store changed during the page; retry")
+        if page["rows"]:
+            from clawmetry.replay_mode_context import read_mode_before
+            before, complete = read_mode_before(cursor, session_id, page["rows"][0], _decode_cell)
+            page["mode_before"] = before
+            page["coverage"]["mode_context_complete"] = complete
+            page["coverage"]["content_complete"] &= complete
+        if generation != store._conn_generation:
+            raise RuntimeError("Replay store changed during the page; retry")
+        cursor.execute("COMMIT")
         page["count"] = len(page["rows"])
         return page
     finally:
@@ -404,11 +423,19 @@ def build_replay_page_tree(session_id, page, *, event_limit=MAX_ROWS):
     def build(count):
         kept = rows[:count]
         tree = _build_replay_tree(session_id, kept)
+        from clawmetry.replay_mode_context import mode_chip
+        mode = page.get("mode_before")
+        complete = page.get("coverage", {}).get("mode_context_complete", True)
+        for row in kept:
+            if row.get("kind") == "mode.changed":
+                mode, complete = mode_chip(row.get("mode"))
+        tree["mode"] = mode
         more = count < len(rows) or bool(page.get("has_more"))
         tree.update(available=True, truncated=more, event_limit=event_limit,
                     has_more=more, next_cursor=None,
                     coverage={"scope": "page", "byte_limit": PAGE_BYTES,
-                              "content_complete": all(row.get("content_complete", False) for row in kept),
+                              "content_complete": complete and all(row.get("content_complete", False) for row in kept),
+                              "mode_context_complete": complete,
                               "withheld_rows": sum(not row.get("content_complete", False) for row in kept)})
         if more and kept:
             tree["next_cursor"] = {"after_ts": kept[-1]["ts"], "after_span_id": kept[-1]["span_id"]}
