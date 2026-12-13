@@ -29,4 +29,6 @@ CLAWMETRY_INTERCEPT_LLM_HOSTS="llm.internal:8000=vllm,gateway.corp" python my_ag
 
 A named host must speak the OpenAI API. Only its model calls are read (`/chat/completions`, `/responses`, `/completions`, `/embeddings`); other paths on the same host stay external calls. The name is what the calls are recorded under; without one they are recorded as `openai-compatible`. The names of the built-in providers cannot be reused.
 
+A call whose model name matches no known model and no known provider (a private or fine-tuned name, for example) is also recorded **without a cost** and counts as unpriced. It used to carry a generic per-token rate.
+
 Calls to a named host, and to `platform.openinfer.io`, are recorded with their model and token counts and **without a cost**: a model served by your own or a third-party endpoint does not cost what the vendor that named the model charges. They count as unpriced in `clawmetry.track.get_stats()`.

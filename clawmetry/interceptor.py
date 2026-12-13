@@ -172,10 +172,24 @@ def _estimate_cost(
     # provider from the model and returns a conservative non-zero estimate.
     try:
         from clawmetry.providers_pricing import estimate_event_cost_usd as _pp_cost
+        if _is_generic_rate(model, ""):
+            return None
         c = _pp_cost(model, input_tokens, output_tokens)
         return round(c, 8) if c and c > 0 else None
     except Exception:
         return None
+
+
+def _is_generic_rate(model: str, provider: str) -> bool:
+    """True when the canonical table knows neither this model nor a provider
+    for it and would apply its generic rate. That figure is unrelated to what
+    the call cost, so the call is left unpriced instead of carrying it."""
+    try:
+        from clawmetry.providers_pricing import provider_for_model, rate_basis
+        prov = (provider or provider_for_model(model) or "").strip().lower()
+        return rate_basis(prov, model)[2] == "unknown_default"
+    except Exception:
+        return False
 
 
 def _estimate_cost_with_cache(
@@ -196,6 +210,8 @@ def _estimate_cost_with_cache(
             if (provider_for_model(model) or "").strip().lower() == "anthropic":
                 input_tokens = max(
                     int(input_tokens) - int(cache_read_tokens) - int(cache_write_tokens), 0)
+        if _is_generic_rate(model, priced_as):
+            return None
         c = _pp_cost(model, input_tokens, output_tokens,
                      cache_read_tokens, cache_write_tokens, provider=priced_as)
         return round(c, 8) if c and c > 0 else None

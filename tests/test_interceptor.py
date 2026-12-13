@@ -133,13 +133,45 @@ class TestCostEstimation:
         cost = ci._estimate_cost("gpt-4o", 1_000_000, 0)
         assert cost == pytest.approx(2.5)
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "OBS-IMPL-032: a model name no table recognises is priced at the "
-        "fallback rate (1 and 3 USD per million tokens) instead of being left "
-        "unpriced. Strict, so this turns into a failure the day it is fixed."))
     def test_unknown_model(self):
         from clawmetry import interceptor as ci
         assert ci._estimate_cost("unknown-model-xyz", 1000, 500) is None
+
+    def test_unknown_model_with_cache_counters(self):
+        from clawmetry import interceptor as ci
+        assert ci._estimate_cost_with_cache("unknown-model-xyz", "", 1000, 500, 200, 0) is None
+        assert ci._estimate_cost_with_cache("unknown-model-xyz", "groq", 1000, 500, 200, 0) is None
+
+    @pytest.mark.parametrize("model", ["o3", "grok-2", "gemini-2.5-pro", "gpt-5", "gpt-9-not-listed",
+                                       "claude-next", "mistral-large-latest"])
+    def test_a_recognised_model_is_priced_as_before(self, model):
+        from clawmetry import interceptor as ci
+        from clawmetry.providers_pricing import estimate_event_cost_usd, provider_for_model, rate_basis
+        assert rate_basis(provider_for_model(model), model)[2] in ("model", "provider_baseline")
+        got = ci._estimate_cost(model, 1000, 500)
+        assert got and got > 0
+        if not any(k in model.lower() for k in ci._PRICING):
+            assert got == pytest.approx(estimate_event_cost_usd(model, 1000, 500))
+
+    def test_a_recognised_provider_keeps_its_cache_price(self):
+        from clawmetry import interceptor as ci
+        assert ci._estimate_cost_with_cache("claude-next", "anthropic", 1000, 500, 200, 0) > 0
+        assert ci._estimate_cost_with_cache("gpt-9-not-listed", "openai", 1000, 500, 200, 0) > 0
+
+    def test_a_local_model_carries_no_cost(self):
+        from clawmetry import interceptor as ci
+        assert ci._estimate_cost("llama3:8b", 1000, 500) is None
+
+    def test_an_unidentified_model_is_an_unpriced_call(self):
+        from clawmetry import interceptor as ci
+        event = ci._build_event("openai", "https://api.openai.com/v1/chat/completions",
+                                "unknown-model-xyz", 1000, 500, 10.0, 200, "requests")
+        assert "cost_usd" not in event
+        assert event["input_tokens"] == 1000 and event["model"] == "unknown-model-xyz"
+        cached = ci._build_event("groq", "https://api.groq.com/openai/v1/chat/completions",
+                                 "unknown-model-xyz", 1000, 500, 10.0, 200, "requests",
+                                 cache_read_tokens=200)
+        assert "cost_usd" not in cached
 
     def test_zero_tokens(self):
         from clawmetry import interceptor as ci
