@@ -506,29 +506,20 @@ def test_sync_hook_writes_rows_under_the_bare_session_id(store, monkeypatch, ses
     assert sync._ingest_openclaw_replay_events(store, "") == 0
 
 
-def test_sync_hook_is_best_effort(store, monkeypatch):
+def test_sync_hook_is_best_effort(store, monkeypatch, tmp_path):
     from clawmetry import sync
-
-    class Raising:
-        def iter_replay_events(self, session_id, limit=5000):
-            raise RuntimeError("boom")
-
-    monkeypatch.setattr("clawmetry.adapters.openclaw.OpenClawAdapter", Raising)
+    import clawmetry.openclaw_replay_progress as progress
+    path = tmp_path / (SID + ".jsonl")
+    path.write_text("{}\n")
+    monkeypatch.setattr(sync, "_openclaw_session_sources", lambda: [
+        {"agent": "main", "directory": str(tmp_path), "key": str(tmp_path)}])
+    def fail(*args, **kwargs):
+        raise RuntimeError("temporary replay failure")
+    monkeypatch.setattr(progress, "ingest_source", fail)
     assert sync._ingest_openclaw_replay_events(store, SID) == 0
 
-    class Lazy:
-        def iter_replay_events(self, session_id, limit=5000):
-            yield {"kind": "llm.call", "span_id": "openclaw:x:1",
-                   "session_id": session_id, "runtime": "openclaw", "ts": 1.0,
-                   "payload": {}}
-            raise RuntimeError("late")
 
-    monkeypatch.setattr("clawmetry.adapters.openclaw.OpenClawAdapter", Lazy)
-    assert sync._ingest_openclaw_replay_events(store, SID) == 0
-    assert store.query_replay_events(session_id=SID) == []
-
-
-def test_batch_ingest_calls_the_hook_for_openclaw_only(store, monkeypatch):
+def test_batch_ingest_leaves_replay_to_its_bounded_daemon_phase(store, monkeypatch):
     from clawmetry import sync
     from clawmetry import local_store as ls
 
@@ -541,7 +532,7 @@ def test_batch_ingest_calls_the_hook_for_openclaw_only(store, monkeypatch):
     sync._local_ingest_session_batch(batch, "fixture-v3.jsonl", "node-1", "sub-key")
     sync._local_ingest_session_batch(batch, "fixture-v3.jsonl", "node-1", None,
                                      agent_type="nemoclaw")
-    assert calls == ["fixture-v3"]
+    assert calls == []
 
 
 def test_replay_tree_endpoint_serves_the_written_rows(store, adapter, monkeypatch):
@@ -585,3 +576,112 @@ def test_approval_uuid_collision_does_not_cross_native_agent(state_db, sessions_
         assert {row["approval_id"] for row in named} == {"named-only"}
     finally:
         sources.close()
+
+
+def test_replay_backfill_resumes_past_first_page_and_keyset_reads_every_tied_timestamp(store, tmp_path, monkeypatch):
+    from clawmetry import sync, local_store
+    directory = tmp_path / "native"
+    directory.mkdir()
+    path = directory / "many.jsonl"
+    with path.open("w") as stream:
+        for i in range(5010):
+            record = {"type": "message", "id": f"native-{i}", "timestamp": T0,
+                      "message": {"role": "assistant", "content": "bounded text"}}
+            stream.write(json.dumps(record) + "\n")
+    monkeypatch.setattr(sync, "_openclaw_session_sources", lambda: [{"agent": "main", "directory": str(directory)}])
+    monkeypatch.setattr(ocr, "default_state_db", lambda: str(tmp_path / "absent.sqlite"))
+    assert 0 < sync._ingest_openclaw_replay_events(store, "many") <= 5000
+    first = store._fetch("SELECT count(*) FROM replay_events", [])[0][0]
+    assert first < 5011
+    # Reopen the actual DuckDB after the first page: continuation is durable.
+    store.stop(flush=False)
+    reopened = local_store.LocalStore(read_only=False)
+    try:
+        for _ in range(10):
+            sync._ingest_openclaw_replay_events(reopened, "many")
+        rows = []
+        cursor = {}
+        for _ in range(10):
+            page = reopened.query_replay_events(session_id="many", limit=701, **cursor)
+            if not page:
+                break
+            rows.extend(page)
+            cursor = {"after_ts": page[-1]["ts"], "after_span_id": page[-1]["span_id"]}
+        assert len(rows) == 5011
+        assert len({row["span_id"] for row in rows}) == 5011
+        assert any(row["span_id"] == "openclaw:many:resp:native-5009" for row in rows)
+    finally:
+        reopened.stop(flush=False)
+
+
+def test_replay_http_next_cursor_retrieves_tail_from_duckdb(store, monkeypatch):
+    from flask import Flask
+    from routes.sessions import bp_sessions
+    from clawmetry.replay_tree import _REPLAY_TREE_MAX_EVENTS
+    import routes.sessions as routes
+    rows = [{"ts": 1.0, "kind": "llm.response", "span_id": f"tie-{i:05d}",
+             "parent_span_id": None, "session_id": "many", "runtime": "openclaw", "payload": {}}
+            for i in range(_REPLAY_TREE_MAX_EVENTS + 10)]
+    store.ingest_replay_events(rows)
+    monkeypatch.setattr(routes, "_ls_call", lambda method, **kwargs: getattr(store, method)(**kwargs))
+    app = Flask(__name__)
+    app.register_blueprint(bp_sessions)
+    first = app.test_client().get("/api/replay-tree/many").get_json()
+    assert first["row_count"] == _REPLAY_TREE_MAX_EVENTS and first["has_more"]
+    second = app.test_client().get("/api/replay-tree/many", query_string=first["next_cursor"]).get_json()
+    assert second["row_count"] == 10 and not second["has_more"]
+    assert second["next_cursor"] is None
+    assert app.test_client().get("/api/replay-tree/many?after_ts=nan&after_span_id=x").status_code == 400
+
+
+def test_durable_side_replay_pages_all_approvals_and_spawns(store, tmp_path, monkeypatch):
+    from clawmetry import sync
+    directory = tmp_path / "native"
+    directory.mkdir()
+    (directory / (SID + ".jsonl")).write_text(json.dumps({"type": "session", "id": SID, "timestamp": T0}) + "\n")
+    (directory / "sessions.json").write_text(json.dumps({KEY: {"sessionId": SID}}))
+    path = _state_db(tmp_path / "state.sqlite")
+    con = sqlite3.connect(path)
+    for i in range(510):
+        con.execute("INSERT INTO operator_approvals(approval_id,kind,status,source_session_key,created_at_ms,resolved_at_ms,decision) VALUES(?, 'exec','resolved',?,?,?,'approve')", (f"apr-{i}", KEY, T0, T0 + 1))
+        con.execute("INSERT INTO subagent_runs VALUES(?,?,?,?,?,?)", (f"run-{i}", f"agent:main:subagent:{i}", KEY, KEY, T0, "{}"))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(sync, "_openclaw_session_sources", lambda: [{"agent": "main", "directory": str(directory)}])
+    monkeypatch.setattr(ocr, "default_state_db", lambda: path)
+    for _ in range(180):
+        sync._ingest_openclaw_replay_events(store, SID)
+    kinds = {row[0]: row[1] for row in store._fetch("SELECT kind,count(*) FROM replay_events GROUP BY kind", [])}
+    assert kinds["approval.requested"] == 510
+    assert kinds["approval.decided"] == 510
+    assert kinds["agent.spawn"] == 510
+    before = sum(kinds.values())
+    for _ in range(3):
+        sync._ingest_openclaw_replay_events(store, SID)
+    assert store._fetch("SELECT count(*) FROM replay_events", [])[0][0] == before
+
+
+def test_replay_transient_side_read_failure_does_not_acknowledge_empty_results(store, sessions_dir, state_db, monkeypatch):
+    from clawmetry.openclaw_replay_progress import ingest_source
+    path = Path(sessions_dir) / (SID + ".jsonl")
+    # Reach the first side-source phase durably.
+    ingest_source(store, SID, path, state_db=state_db)
+    original = ocr._Sources.approvals
+    def unavailable(self, *args, **kwargs):
+        self.read_failed = True
+        return []
+    monkeypatch.setattr(ocr._Sources, "approvals", unavailable)
+    assert ingest_source(store, SID, path, state_db=state_db)[0] == 0
+    assert not store._fetch("SELECT span_id FROM replay_events WHERE kind='approval.requested'", [])
+    monkeypatch.setattr(ocr._Sources, "approvals", original)
+    for _ in range(5):
+        ingest_source(store, SID, path, state_db=state_db)
+    assert len(store._fetch("SELECT span_id FROM replay_events WHERE kind='approval.requested'", [])) == 3
+
+
+def test_replay_native_key_lookup_does_not_end_at_a_catalogue_cap(tmp_path):
+    entries = {f"agent:main:old:{i}": {"sessionId": f"old-{i}"} for i in range(5010)}
+    entries[KEY] = {"sessionId": SID}
+    (tmp_path / "sessions.json").write_text(json.dumps(entries))
+    sources = ocr._Sources(str(tmp_path), None)
+    assert sources.session_key(SID) == KEY

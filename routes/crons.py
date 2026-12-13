@@ -45,22 +45,33 @@ def _check_schedule_owner():
         "crons.api_cron_kill_all", "crons.api_cron_fix",
     }:
         return None
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
     if not isinstance(body, dict):
         return jsonify({"error": "Send a JSON object for this schedule operation."}), 400
-    runtime = body.get("runtime") or request.args.get("runtime")
-    if runtime is not None and not isinstance(runtime, str):
+    runtime = body["runtime"] if "runtime" in body else request.args.get("runtime")
+    if ("runtime" in body and not isinstance(runtime, str)) or (runtime is not None and not isinstance(runtime, str)):
         return jsonify({"error": "The schedule runtime must be a name."}), 400
     runtime = (runtime or "").strip().lower()
     if runtime and runtime != "openclaw":
         return jsonify({"ok": False, "runtime": runtime,
                         "error": "This endpoint cannot manage schedules for this runtime. No schedule was changed."}), 501
-    job_id = body.get("jobId") or (request.view_args or {}).get("job_id")
+    job_id = body["jobId"] if "jobId" in body else (request.view_args or {}).get("job_id")
+    if "jobId" in body and not isinstance(job_id, str):
+        return jsonify({"error": "The schedule identifier must be text."}), 400
     if not job_id:  # creation and the explicitly OpenClaw bulk operation
         return None
     if not isinstance(job_id, str):
         return jsonify({"error": "The schedule identifier must be text."}), 400
-    rows = _ls_call("query_crons", cron_id=job_id, limit=100)
+    lookup = {"cron_id": job_id, "limit": 2}
+    if runtime:
+        lookup["agent_type"] = runtime
+    rows = _ls_call("query_crons", **lookup)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or
+            row.get("cron_id") != job_id or not isinstance(row.get("agent_type"), str)
+            or not row["agent_type"] for row in rows):
+        rows = None
     if rows is None and not runtime:
         return jsonify({"error": "The schedule owner is unavailable. Select the runtime or retry when the local store is ready."}), 503
     owners = {str(r.get("agent_type") or "") for r in (rows or [])

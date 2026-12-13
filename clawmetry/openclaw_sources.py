@@ -49,9 +49,12 @@ def discover(root, legacy, state=None):
     ordered = agents[turn:] + agents[:turn]
     if state is not None:
         import time
-        budget = {"rows": mirror.MAX_ROWS_PER_PASS,
+        budget = {"rows": mirror.MAX_ROWS_PER_PASS, "bytes": mirror.MAX_BYTES_PER_PASS,
                   "deadline": time.monotonic() + mirror.MAX_SECONDS_PER_PASS,
                   "complete": True}
+        from clawmetry.openclaw_mirror_privacy import migrate_legacy_caches
+        with _MIRROR_LOCK:
+            migrate_legacy_caches(mirror.mirror_root(), state, budget)
         for agent in ordered:
             if budget["rows"] <= 0 or time.monotonic() >= budget["deadline"]:
                 break
@@ -81,12 +84,16 @@ def read_index(source):
         key = str(path)
         cached = _INDEX_CACHE.get(key)
         if cached and cached[0] == stamp:
+            source["index_partial"] = bool(cached[2])
             return cached[1]
         data = json.loads(path.read_text(encoding="utf-8"))
         data = data if isinstance(data, dict) else {}
+        if "clawmetry.index_coverage" in data:
+            source["index_partial"] = True
+            data = {key: value for key, value in data.items() if key != "clawmetry.index_coverage"}
         if len(_INDEX_CACHE) >= 128:
             _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
-        _INDEX_CACHE[key] = (stamp, data)
+        _INDEX_CACHE[key] = (stamp, data, source.get("index_partial", False))
         return data
     except (OSError, ValueError):
         return {}
