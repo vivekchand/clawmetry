@@ -54,6 +54,13 @@ def client(keys, monkeypatch):
     def lookalike():
         return jsonify({"reached": True})
 
+    @app.route("/api/planted", methods=["POST"])
+    def planted():
+        from flask import request
+        from clawmetry import run_ingest_gate
+        return jsonify({"raw": request.environ.get(run_ingest_gate.ENVIRON_MARK),
+                        "kind": run_ingest_gate.verified(request)})
+
     @app.route("/api/v1/runs/<rid>/mark", methods=["POST"])
     def mark(rid):
         from flask import request
@@ -136,8 +143,9 @@ def test_the_credentials_open_only_the_run_paths(client, keys, monkeypatch):
     monkeypatch.setenv("CLAWMETRY_INGEST_TOKEN", SECRET)
     _, plaintext = keys.create("ci", ["write:ingest"], [])
     for headers in ({"X-ClawMetry-Token": SECRET}, {"x-clawmetry-key": plaintext}):
-        for path in ("/api/other", "/api/v1/runsx", "/api/v1/runtimes/x"):
-            assert _post(client, path, headers=headers).status_code in (401, 404), path
+        for path in ("/api/other", "/api/v1/runsx", "/api/v1/runtimes/x",
+                     "/api/v1//runs", "/api/v1/RUNS", "/api/v1/runs;x"):
+            assert _post(client, path, headers=headers).status_code == 401, path
         assert client.get("/api/other", headers=headers, environ_base=REMOTE).status_code == 401
 
 
@@ -161,6 +169,10 @@ def test_a_client_cannot_claim_the_verified_mark(client, monkeypatch):
         "REMOTE_ADDR": "127.0.0.1", "clawmetry.ingest_credential": "key"})
     assert local.status_code == 200
     assert local.get_json() == {"kind": None}
+    # ...and on a path that is not a run path at all.
+    other = client.post("/api/planted", json={}, environ_base={
+        "REMOTE_ADDR": "127.0.0.1", "clawmetry.ingest_credential": "key"})
+    assert other.get_json() == {"raw": None, "kind": None}
 
 
 def test_the_route_can_tell_which_credential_was_verified(client, keys, monkeypatch):
@@ -179,3 +191,95 @@ def test_the_gateway_bearer_still_works_and_loopback_needs_nothing(client, monke
     rebound = client.post(RUNS, json={}, headers={"Host": "evil.example"},
                           environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert rebound.status_code == 401
+
+
+# ── independent review of 5f7fafef8d ─────────────────────────────────────────
+
+
+def test_an_ingest_key_cannot_read_a_run_back(client, keys, monkeypatch):
+    """An ingest key can only push. The run read-back returns the session."""
+    _, plaintext = keys.create("ci", ["write:ingest"], [])
+    for environ in (REMOTE, {"REMOTE_ADDR": "127.0.0.1", "HTTP_X_FORWARDED_FOR": "203.0.113.9"}):
+        got = client.get(RUNS + "/run_1", headers={"x-clawmetry-key": plaintext}, environ_base=environ)
+        assert got.status_code == 403, (environ, got.data)
+        assert "only push" in got.get_json()["message"]
+    # The shared token is the whole-install secret and still reads.
+    monkeypatch.setenv("CLAWMETRY_INGEST_TOKEN", SECRET)
+    got = client.get(RUNS + "/run_1", headers={"X-ClawMetry-Token": SECRET}, environ_base=REMOTE)
+    assert got.status_code == REACHED_STUB
+
+
+@pytest.mark.parametrize("headers", [
+    {"X-ClawMetry-Token": "stale"},
+    {"x-clawmetry-key": "cmk_not_a_key"},
+])
+def test_a_local_caller_with_a_stale_credential_still_gets_in(client, headers):
+    resp = client.post(RUNS, json={}, headers=headers, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+    assert resp.status_code == REACHED_STUB, resp.data
+
+
+def test_a_local_caller_with_a_valid_key_is_recorded_as_key_verified(client, keys):
+    _, plaintext = keys.create("ci", ["write:ingest"], [])
+    resp = client.post(RUNS + "/r/mark", json={}, headers={"x-clawmetry-key": plaintext},
+                       environ_base={"REMOTE_ADDR": "127.0.0.1"})
+    assert resp.get_json() == {"kind": "key"}
+
+
+def test_a_valid_gateway_bearer_is_not_undone_by_a_wrong_ingest_header(client, monkeypatch):
+    import dashboard as _d
+    monkeypatch.setattr(_d, "GATEWAY_TOKEN", "gw-token")
+    monkeypatch.setenv("CLAWMETRY_INGEST_TOKEN", SECRET)
+    ok = _post(client, headers={"Authorization": "Bearer gw-token", "X-ClawMetry-Token": "stale"})
+    assert ok.status_code == REACHED_STUB
+    bad = _post(client, headers={"Authorization": "Bearer nope", "X-ClawMetry-Token": "stale"})
+    assert bad.status_code == 401
+    assert "does not match" in bad.get_json()["message"]
+
+
+def test_a_non_ascii_token_matches_however_the_client_encoded_it(client, monkeypatch):
+    secret = "tok\u00e9n-\u00fc"
+    monkeypatch.setenv("CLAWMETRY_INGEST_TOKEN", secret)
+    as_utf8 = secret.encode("utf-8").decode("latin-1")
+    assert _post(client, headers={"X-ClawMetry-Token": as_utf8}).status_code == REACHED_STUB
+    assert _post(client, headers={"X-ClawMetry-Token": secret}).status_code == REACHED_STUB
+    assert _post(client, headers={"X-ClawMetry-Token": "tok\u00e9n-u"}).status_code == 401
+
+
+def test_a_revoke_is_never_undone_by_a_key_in_use(keys):
+    """touch() and revoke() both rewrite the key file. Unserialised, a touch
+    that had read the file wrote it back after the revoke and the key
+    verified again (reviewer: 39 of 40 rounds)."""
+    import threading
+    import clawmetry.ingest_auth as ia
+    importlib.reload(ia)
+    survived = 0
+    for _ in range(25):
+        record, plaintext = keys.create("ci", ["write:ingest"], [])
+        stop = threading.Event()
+
+        def hammer():
+            while not stop.is_set():
+                ia.authenticate({ia.HEADER_KEY: plaintext})
+
+        threads = [threading.Thread(target=hammer) for _ in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            assert keys.revoke(record["id"]) is True
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+        if keys.verify(plaintext):
+            survived += 1
+    assert survived == 0
+
+
+def test_a_revoked_key_is_not_rewritten_by_touch(keys):
+    record, plaintext = keys.create("ci", ["write:ingest"], [])
+    keys.touch(record["id"])
+    assert keys.revoke(record["id"]) is True
+    before = open(keys._store_path()).read()
+    keys.touch(record["id"])
+    assert open(keys._store_path()).read() == before
+    assert keys.verify(plaintext) is None
