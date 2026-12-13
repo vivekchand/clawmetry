@@ -28,12 +28,27 @@ if not _disabled:
 
 
 def get_stats() -> dict:
-    """Return current session cost/token stats dict."""
+    """What this process has captured so far.
+
+    Keys: ``calls``, ``input_tokens``, ``output_tokens``, ``total_tokens``,
+    ``reasoning_tokens``, ``cost_usd`` (the sum over ``priced_calls``),
+    ``unpriced_calls`` (calls whose price is unknown, never counted as zero),
+    ``tts_calls``, ``external_calls``, ``dropped`` and ``since``.
+    """
     try:
         from clawmetry.interceptor import get_session_stats
         return get_session_stats()
     except Exception:
         return {}
+
+
+def reset_stats() -> None:
+    """Start the counters returned by :func:`get_stats` again from zero."""
+    try:
+        from clawmetry.interceptor import reset_session_stats
+        reset_session_stats()
+    except Exception:
+        pass
 
 
 def set_source(name: str) -> None:
@@ -55,4 +70,4 @@ def set_source(name: str) -> None:
         pass
 
 
-__all__ = ["get_stats", "set_source"]
+__all__ = ["get_stats", "reset_stats", "set_source"]
