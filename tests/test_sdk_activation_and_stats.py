@@ -133,7 +133,7 @@ def test_stats_reconcile_with_the_written_calls(tmp_path):
         import clawmetry.track  # idempotent
         before = clawmetry.track.get_stats()
         call([chat("gpt-4o-mini", 100, 20), chat("gpt-4o-mini", 300, 50),
-              chat("model-nobody-prices", 7, 3)])
+              chat("gpt-4o-mini", 0, 0)])
         print(json.dumps({"before": before, "after": clawmetry.track.get_stats()}))
         """,
         tmp_path,
@@ -142,13 +142,14 @@ def test_stats_reconcile_with_the_written_calls(tmp_path):
     assert before["calls"] == 0 and before["cost_usd"] == 0.0
     calls = [event for event in events if event["type"] == "llm_call"]
     assert len(calls) == 3 == after["calls"]
-    assert after["input_tokens"] == 407 == sum(e["input_tokens"] for e in calls)
-    assert after["output_tokens"] == 73 == sum(e["output_tokens"] for e in calls)
-    assert after["total_tokens"] == 480
+    assert after["input_tokens"] == 400 == sum(e["input_tokens"] for e in calls)
+    assert after["output_tokens"] == 70 == sum(e["output_tokens"] for e in calls)
+    assert after["total_tokens"] == 470
+    # The call that reported no usage has no price: it is counted apart, not
+    # added in as a zero.
     priced = [e["cost_usd"] for e in calls if "cost_usd" in e]
-    assert after["priced_calls"] == len(priced)
-    assert after["unpriced_calls"] == 3 - len(priced)
-    assert after["priced_calls"] >= 2
+    assert len(priced) == 2 == after["priced_calls"]
+    assert after["unpriced_calls"] == 1
     assert after["cost_usd"] == pytest.approx(sum(priced), abs=1e-9)
     assert after["cost_usd"] > 0
     assert after["dropped"] == 0 and after["since"]
@@ -203,3 +204,21 @@ def test_counters_ignore_malformed_events_and_keep_unknown_cost_apart():
     assert (got["input_tokens"], got["output_tokens"], got["total_tokens"]) == (2, 3, 5)
     assert (got["priced_calls"], got["unpriced_calls"]) == (1, 1)
     assert got["reasoning_tokens"] == 0 and got["cost_usd"] == 0.5
+
+
+@pytest.mark.parametrize("value", ["1", "TRUE"])
+def test_reading_stats_never_activates_when_opted_out(tmp_path, value):
+    result, events = run(
+        """
+        import clawmetry.track
+        first = clawmetry.track.get_stats()
+        clawmetry.track.reset_stats()
+        call([chat("gpt-4o-mini", 100, 20)])
+        print(json.dumps({"loaded": "clawmetry.interceptor" in sys.modules,
+                          "calls": clawmetry.track.get_stats()["calls"],
+                          "first": first["calls"]}))
+        """,
+        tmp_path, CLAWMETRY_NO_INTERCEPT=value,
+    )
+    assert result == {"loaded": False, "calls": 0, "first": 0}
+    assert events == []
