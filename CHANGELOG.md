@@ -1,5 +1,15 @@
 ## Unreleased
 
+### Fixed: a model call with no known price is shown as not priced, never as $0 or a guessed figure (#7020, #7023)
+
+- SDK capture no longer gives a model it cannot place a generic rate (1 and 3 USD per million tokens). A private deployment name, an embedding or audio model, or an OpenRouter id from a family the pricing table does not list is now recorded with no cost and counted in `clawmetry.track.get_stats()["unpriced_calls"]`. Listed models, a recognised provider's baseline for an unlisted model, and fine-tunes of listed models are priced exactly as before. Expect a lower `cost_usd` total if you call such models: the old figure was not their price.
+- The dashboard stores a call with no price as unknown. It used to store `0.0`, so the Overview "Out-loop sources" card added it into a dollar total as free. The card now prints "N not priced" beside each source and in its total.
+- The stored call keeps which endpoint it went to (`endpoint_host`) and what it was (`kind`: `llm_call`, `gateway_llm_call`, `external_api_call`). A call made inside a LiteLLM proxy is priced by the gateway's own record and is not reported as unpriced.
+- Value change in the read API: `external_calls` rows (`/api/local/external-calls`, `/api/q/1/external_calls`) now return `cost_usd: null` where they returned `0.0` for a call with no known price, and gain `endpoint_host` and `kind`. A client that decodes `cost_usd` as a required number needs to accept null.
+- Rows stored before this release keep their `0.0`; they cannot be told apart from a real zero.
+- Interceptor tests no longer append fake calls to the developer's real `~/.clawmetry/intercepted.jsonl`, and two test files that had been failing outside CI now run in it (#7022).
+- Verified with regression tests on Python 3.9 and the local default, including the full lane from a captured event through the daemon's file tail to the read row, the card's sums and text run in Node, a database written by the previous release opened by this one, two independent reviews (one comparing 29,640 priced events against the previous code), and required CI on Linux, macOS and Windows. Not verified: the card in a real browser, a live LiteLLM proxy.
+
 ### Fixed: SDK capture counts model calls to OpenAI-compatible endpoints (#7013)
 
 - A chat completion sent to `platform.openinfer.io` is recorded as a model call with its provider, model and token counts. It was recorded as a plain external call with none of them.
