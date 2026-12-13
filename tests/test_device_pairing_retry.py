@@ -111,7 +111,7 @@ def test_manual_to_auto_is_a_distinct_audit_observation(pairing):
     assert {row["approval_method"] for row in rows} == {"manual", "auto"}
 
 
-def test_repeated_observation_after_process_restart_keeps_one_row(pairing):
+def test_reobserving_without_process_dedup_keeps_one_row(pairing):
     pairing.devices.append({"id": "owned-device"})
     assert pairing.run() == 1
     pairing.seen.clear()
