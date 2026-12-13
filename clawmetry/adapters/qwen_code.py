@@ -246,6 +246,39 @@ def _first_user_last_assistant(path: str) -> tuple[str, str]:
     return prompt, reply
 
 
+def _sum_call_costs(calls: list[list[Any]]) -> float | None:
+    """Session cost as the sum of each call priced at its own model.
+
+    ``calls`` holds ``[model, input, output, cache_read]`` per assistant usage
+    record. A call recorded before any model was named takes the first model
+    named after it. Returns ``None`` when there is nothing billable, or when
+    any billable call cannot be priced: a partial sum is not a total.
+    Never raises.
+    """
+    try:
+        later = ""
+        for call in reversed(calls):
+            if call[0]:
+                later = call[0]
+            elif later:
+                call[0] = later
+        total = 0.0
+        billable = False
+        for call_model, call_in, call_out, call_cache in calls:
+            if not (call_in or call_out or call_cache):
+                continue
+            billable = True
+            if not call_model:
+                return None
+            cost = derive_cost_usd(call_model, call_in, call_out, call_cache, 0)
+            if cost is None:
+                return None
+            total += float(cost)
+        return total if billable else None
+    except Exception:
+        return None
+
+
 def _session_from_file(
     path: str, session_id: str, settings_extra: dict[str, Any] | None = None
 ) -> Session | None:
@@ -268,6 +301,10 @@ def _session_from_file(
     reasoning_tokens = 0
     title = ""
     cwd = ""
+    # One entry per assistant usage record: [model, input, output, cache_read].
+    # A session can change model part way, and each call is billed at the
+    # model that served it, so the cost is summed per call below.
+    calls: list[list[Any]] = []
 
     for obj in _iter_records(path):
         rtype = obj.get("type") or ""
@@ -300,17 +337,24 @@ def _session_from_file(
 
         if rtype == "assistant":
             mdl = obj.get("model")
-            if isinstance(mdl, str) and mdl.strip():
-                model = mdl.strip()  # last non-empty model wins
+            call_model = mdl.strip() if isinstance(mdl, str) else ""
+            if call_model:
+                model = call_model  # last non-empty model wins (display)
             usage = obj.get("usageMetadata")
             if isinstance(usage, dict):
                 # usageMetadata is cumulative-per-call; sum across calls so the
                 # session total reflects every model round-trip honestly.
+                call_in = _int(usage.get("promptTokenCount"))
+                call_out = _int(usage.get("candidatesTokenCount"))
+                call_cache = _int(usage.get("cachedContentTokenCount"))
                 total_tokens += _int(usage.get("totalTokenCount"))
-                input_tokens += _int(usage.get("promptTokenCount"))
-                output_tokens += _int(usage.get("candidatesTokenCount"))
-                cache_read_tokens += _int(usage.get("cachedContentTokenCount"))
+                input_tokens += call_in
+                output_tokens += call_out
+                cache_read_tokens += call_cache
                 reasoning_tokens += _int(usage.get("thoughtsTokenCount"))
+                # A call that names no model was served by the one in use at
+                # the time: the nearest earlier named model.
+                calls.append([call_model or model, call_in, call_out, call_cache])
 
     ended_at: float | None = last_ts or None
     if ended_at is None:
@@ -321,11 +365,7 @@ def _session_from_file(
     if not first_ts and ended_at:
         first_ts = ended_at
 
-    cost_usd = (
-        derive_cost_usd(model, input_tokens, output_tokens, cache_read_tokens, 0)
-        if (model and (input_tokens or output_tokens or cache_read_tokens))
-        else None
-    )
+    cost_usd = _sum_call_costs(calls)
     cost_status = "derived" if cost_usd is not None else "tokens_only"
 
     return Session(
@@ -351,7 +391,7 @@ def _session_from_file(
         # Base flag + the read-only settings.json summary (active provider,
         # enabled model set, telemetry target). settings_extra is {} when the
         # file is absent/garbled, so this is always safe.
-        extra={"costUsdUnavailable": True,
+        extra={"costUsdUnavailable": cost_usd is None,
                **({"cwd": cwd} if cwd else {}),
                **(settings_extra or {})},
         **_cwd_kwargs(cwd),
