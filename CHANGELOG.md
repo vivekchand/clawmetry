@@ -1,5 +1,16 @@
 ## Unreleased
 
+### Fixed: documented budget, query and custom ingest calls work as published (#7004, #7005)
+
+- `PUT /api/agents/<id>/budget` accepts the documented `daily_usd` and `monthly_usd` fields. It used to ignore them, store no limit and answer 200, which removed a budget that was already set.
+- A budget update changes only the sides it names. `{"daily_usd": 7}` used to clear the monthly limit. Send `null` to clear a side, or `DELETE` to remove the budget.
+- A budget body with no budget field, a body that is not a JSON object, two spellings that disagree, or an amount that is not a finite number is refused with 400 and changes nothing. An empty object used to clear both sides.
+- `GET /api/local/runtimes` and `GET /api/local/models` exist. The docs showed them, but only `POST /api/local/query` served those shapes.
+- The custom run endpoints (`/api/v1/runs/*`) accept the documented `X-ClawMetry-Token` and `x-clawmetry-key` from another machine. The dashboard's auth check refused both before the route ran, so a remote push needed the OpenClaw gateway token instead.
+- An ingest key can push runs and events but cannot read a run back. A local caller needs no credential, as before.
+- Revoking an API key takes effect even while the key is in use. A request arriving at the same moment could write the revoked key back as live.
+- Verified with regression tests on the real routes and auth check over temporary stores, Python 3.9 and the local default, an independent review of each change, and required CI on Linux, macOS and Windows. Not verified: a real remote host against a running install, the Pro run routes with an ingest key (needs the next clawmetry-pro wheel), and the cross-process key lock on Windows.
+
 ### Fixed: OpenTelemetry export, SDK capture and custom run storage match their documentation (#6994, #6995, #6996, #6997, #6998)
 
 - `GET /api/otel/export` returns the stored sessions and events with their real times. It read a response key that was never set, so it answered with no records, and event times were exported as 1970.
