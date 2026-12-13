@@ -78,9 +78,12 @@ def test_daemon_tails_current_interceptor_path(fresh_store, tmp_path, monkeypatc
     assert again == 0
 
 
-def test_daemon_still_tails_legacy_openclaw_path(fresh_store, tmp_path):
+def test_daemon_still_tails_legacy_openclaw_path(fresh_store, tmp_path, monkeypatch):
     """Older installs whose events are already under ~/.openclaw keep working."""
     _ls, store = fresh_store
+    # Without this the daemon also tails the developer's real
+    # ~/.clawmetry/intercepted.jsonl and the count below is whatever is in it.
+    monkeypatch.setenv("CLAWMETRY_HOME", str(tmp_path / "cm_home_empty"))
     openclaw_dir = tmp_path / "openclaw"
     openclaw_dir.mkdir()
     legacy_file = openclaw_dir / "clawmetry-intercepted.jsonl"
