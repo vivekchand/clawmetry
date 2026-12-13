@@ -4992,12 +4992,19 @@ def _parse_v3_event(
         "session_id": session_id,
         "workspace_id": None,
         "event_type": event_type,
-        "ts": str(ts),
+        "ts": _native_event_timestamp(ts),
         "data": data,
         "cost_usd": cost_usd,
         "token_count": token_count,
         "model": model,
     }
+
+
+def _native_event_timestamp(value):
+    """Use a UTC query key while retaining native time in the raw payload."""
+    from clawmetry.native_journal import instant
+    parsed = instant(value)
+    return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z") if parsed is not None else str(value)
 
 
 def _local_ingest_session_batch(
@@ -5116,7 +5123,7 @@ def _local_ingest_session_batch(
             "session_id": session_id,
             "workspace_id": obj.get("workspace") or obj.get("workspace_id"),
             "event_type": str(obj.get("type") or obj.get("event_type") or "unknown"),
-            "ts": str(ts),
+            "ts": _native_event_timestamp(ts),
             "data": data_payload,
             "cost_usd": cost_usd,
             "token_count": token_count,

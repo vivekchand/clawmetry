@@ -113,3 +113,41 @@ def test_invalid_owner_response_refuses_unqualified_mutation(rows, monkeypatch):
     response = app.test_client().post("/api/cron/delete", json={"jobId": "same-id"})
     assert response.status_code == 503
     assert calls == []
+
+
+@pytest.mark.parametrize("body_id", ["", "other-id"])
+def test_path_schedule_target_cannot_be_replaced_by_a_body_identifier(body_id, monkeypatch):
+    import dashboard
+    monkeypatch.setattr(dashboard, "_budget_paused", False)
+    calls = []
+    lookups = []
+    def lookup(method, **kwargs):
+        lookups.append(kwargs)
+        return [{"cron_id": kwargs["cron_id"], "agent_type": "openclaw" if kwargs["cron_id"] == "other-id" else "hermes"}]
+    monkeypatch.setattr(crons, "_ls_call", lookup)
+    monkeypatch.setattr(sync, "run_openclaw_cron", lambda *a, **k: calls.append(a) or {"ok": True})
+    app = Flask(__name__)
+    app.register_blueprint(crons.bp_crons)
+    response = app.test_client().post("/api/cron/same-id/kill", json={"jobId": body_id})
+    assert response.status_code == 400
+    assert calls == []
+    assert lookups == []  # inconsistent targets fail before any authority query
+
+
+@pytest.mark.parametrize("include_body", [False, True])
+def test_path_schedule_owner_is_checked_for_the_actual_native_target(include_body, monkeypatch):
+    import dashboard
+    monkeypatch.setattr(dashboard, "_budget_paused", False)
+    calls = []
+    lookups = []
+    def lookup(method, **kwargs):
+        lookups.append(kwargs)
+        return [{"cron_id": "same-id", "agent_type": "openclaw"}]
+    monkeypatch.setattr(crons, "_ls_call", lookup)
+    monkeypatch.setattr(sync, "run_openclaw_cron", lambda *a, **k: calls.append(a) or {"ok": True})
+    app = Flask(__name__)
+    app.register_blueprint(crons.bp_crons)
+    response = app.test_client().post("/api/cron/same-id/kill", json={"jobId": "same-id"} if include_body else {})
+    assert response.status_code == 200
+    assert lookups[0]["cron_id"] == "same-id"
+    assert calls == [("disable", ["same-id"])]
