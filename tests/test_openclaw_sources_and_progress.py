@@ -477,3 +477,50 @@ def test_native_local_event_timestamp_is_queryable_in_the_current_iso_window(tmp
         assert rows[0]["data"]["timestamp"] == native
     finally:
         store.stop(flush=False)
+
+
+@pytest.mark.parametrize("value", ["2026-12-13T23:30:00", "2026-12-13 00:30:00.123", "unparsed-native-time"])
+def test_native_timestamp_keeps_zone_less_or_unparsed_text(value):
+    assert sync._native_event_timestamp(value) == value
+
+
+@pytest.mark.parametrize("shape", ["v3", "legacy"])
+@pytest.mark.parametrize("zone,native", [
+    ("Europe/Amsterdam", "2026-12-13T23:30:00"),
+    ("America/Los_Angeles", "2026-12-13T00:30:00"),
+])
+def test_native_zone_less_timestamp_preserves_node_calendar_day(tmp_path, monkeypatch, shape, zone, native):
+    import os
+    import time
+    from clawmetry import cost_windows, local_store
+    if not hasattr(time, "tzset"):
+        pytest.skip("Runtime timezone switching requires POSIX tzset")
+    original_zone = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    store = None
+    try:
+        monkeypatch.setattr(local_store, "DB_PATH", tmp_path / "isolated-local-day.duckdb")
+        store = local_store.LocalStore()
+        monkeypatch.setattr(local_store, "get_store", lambda: store)
+        event = {"id": "owned-zone-less-event", "type": "message" if shape == "v3" else "model.completed",
+                 "timestamp": native, "message": {"role": "assistant", "content": "authored local fixture"},
+                 "data": {"completionText": "authored local fixture"}}
+        sync._local_ingest_session_batch([event], "owned-local-session.jsonl", "owned-node", None)
+        store.flush()
+        rows = store.query_events(session_id="owned-local-session")
+        assert len(rows) == 1
+        assert rows[0]["data"]["timestamp"] == native
+        assert rows[0]["ts"] == native
+        assert cost_windows.local_day(rows[0]["ts"]) == "2026-12-13"
+        sql_day = store._conn.execute("SELECT " + cost_windows.day_expr_sql("ts") +
+            " FROM events WHERE session_id = ?", ["owned-local-session"]).fetchone()[0]
+        assert str(sql_day) == "2026-12-13"
+    finally:
+        if store is not None:
+            store.stop(flush=False)
+        if original_zone is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original_zone
+        time.tzset()
