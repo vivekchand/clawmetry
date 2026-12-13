@@ -67,34 +67,13 @@ def _check_schedule_owner():
         return None
     if not isinstance(job_id, str):
         return jsonify({"error": "The schedule identifier must be text."}), 400
-    lookup = {"cron_id": job_id, "limit": 2}
-    if runtime:
-        lookup["agent_type"] = runtime
-    rows = _ls_call("query_crons", **lookup)
-    if not isinstance(rows, list) or any(not isinstance(row, dict) or
-            row.get("cron_id") != job_id or not isinstance(row.get("agent_type"), str)
-            or not row["agent_type"] for row in rows):
-        rows = None
-    if rows is None and not runtime:
-        return jsonify({"error": "The schedule owner is unavailable. Select the runtime or retry when the local store is ready."}), 503
-    owners = {str(r.get("agent_type") or "") for r in (rows or [])
-              if isinstance(r, dict) and str(r.get("cron_id") or "") == job_id}
-    if not runtime and len(owners) > 1:
-        return jsonify({"error": "This identifier belongs to more than one runtime. Select the schedule runtime."}), 409
-    if owners and "openclaw" not in owners:
-        return jsonify({"error": "This schedule belongs to another runtime. No schedule was changed."}), 409
-    if owners:
-        return None
-    # A fresh node may not have ingested its schedule yet. Ask the native
-    # scheduler for authority, never infer ownership from a user-supplied ID.
+    from clawmetry.openclaw_schedule_identity import check_schedule_owner
     from clawmetry.sync import run_openclaw_cron
-    listed = run_openclaw_cron("list", ["--all"], timeout=20)
-    if not listed.get("ok"):
-        return jsonify({"error": "The schedule owner could not be checked. Try again when the native scheduler is available."}), 503
-    native = listed.get("result") or {}
-    jobs = native if isinstance(native, list) else native.get("jobs", native.get("crons", [])) if isinstance(native, dict) else []
-    if not any(isinstance(j, dict) and str(j.get("id") or "") == job_id for j in jobs):
-        return jsonify({"error": "The native scheduler does not have this schedule."}), 404
+    refusal = check_schedule_owner(
+        job_id, runtime, lambda **kw: _ls_call("query_crons", **kw),
+        lambda: run_openclaw_cron("list", ["--all"], timeout=20))
+    if refusal:
+        return jsonify({"error": refusal[0]}), refusal[1]
     return None
 
 
@@ -626,23 +605,25 @@ def api_cron_fix():
     Returns 202 immediately so the dashboard can show "agent working on it"
     without blocking on a ~30s agent turn.
     """
-    import dashboard as _d
     data = request.get_json(silent=True) or {}
     job_id = data.get("jobId", "")
     if not job_id:
         return jsonify({"error": "Missing jobId"}), 400
-    # Locate the job for context — name, schedule, lastError.
-    job = None
-    for j in _d._get_crons() or []:
-        if j.get("id") == job_id:
-            job = j
-            break
-    if not job:
-        return jsonify({"error": "Unknown jobId"}), 404
-    name = job.get("name", job_id)
+    # Native files are unavailable to hosted handlers; use the persisted
+    # exact runtime/identity context instead of another unscoped disk scan.
+    rows = _ls_call("query_crons", cron_id=job_id, agent_type="openclaw", limit=2)
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("cron_id") != job_id or rows[0].get("agent_type") != "openclaw"):
+        return jsonify({"error": "Schedule repair context is unavailable. Try again after the next sync."}), 503
+    try:
+        job = _row_to_cron_job(rows[0])
+    except Exception:
+        return jsonify({"error": "Schedule repair context is unavailable. Try again after the next sync."}), 503
+    name = job.get("name") if isinstance(job.get("name"), str) else job_id
     sched = job.get("schedule", {})
     state = job.get("state", {}) if isinstance(job.get("state"), dict) else {}
-    last_err = (state.get("lastError") or job.get("lastError") or "").strip()
+    raw_error = state.get("lastError") or job.get("lastError")
+    last_err = raw_error.strip() if isinstance(raw_error, str) else ""
     consecutive = state.get("consecutiveFailures") or 0
 
     # Build the agent message.
@@ -663,14 +644,19 @@ def api_cron_fix():
     # Fire-and-forget dispatch on a daemon thread so the dashboard isn't
     # blocked on the agent turn. The agent's session shows up live in Brain.
     import threading, subprocess, os
-    from clawmetry.sync import _resolve_openclaw_bin
+    from clawmetry.sync import _get_openclaw_dir, _resolve_openclaw_bin
+    from clawmetry.openclaw_control_context import REFUSAL_MESSAGE, UnqualifiedControlContext, native_control_context
+    try:
+        _, native_env = native_control_context(_get_openclaw_dir())
+    except UnqualifiedControlContext:
+        return jsonify({"ok": False, "error": REFUSAL_MESSAGE}), 409
     binp = _resolve_openclaw_bin()
     if not binp:
         return jsonify({"ok": False,
                         "error": "openclaw CLI not found on this machine"}), 502
 
     def _run():
-        env = dict(os.environ)
+        env = native_env.copy()
         node_dirs = [
             os.path.dirname(binp),
             "/opt/homebrew/bin",
@@ -1371,16 +1357,12 @@ def api_cron_kill_all():
     # and (b) silently disabling jobs that have already been deleted.
     # The CLI's `cron list --all --json` is the gateway's own ground truth.
     from clawmetry.sync import run_openclaw_cron
+    from clawmetry.openclaw_schedule_identity import CATALOGUE_UNAVAILABLE, native_cron_jobs
     listed = run_openclaw_cron("list", ["--all"], timeout=20)
-    jobs = []
-    if listed.get("ok"):
-        res = listed.get("result")
-        if isinstance(res, list):
-            jobs = res
-        elif isinstance(res, dict):
-            jobs = res.get("jobs") or res.get("crons") or []
-    if not isinstance(jobs, list):
-        jobs = []
+    jobs = native_cron_jobs(listed)
+    if jobs is None:
+        return jsonify({"ok": False, "disabled": 0, "errors": [],
+                        "error": CATALOGUE_UNAVAILABLE}), 503
 
     disabled_count = 0
     errors = []
@@ -1409,6 +1391,9 @@ def api_cron_kill_all():
                       "Run `openclaw devices list` then `openclaw devices "
                       "approve <id>`, then retry."),
         }), 409
+    if errors:
+        return jsonify({"ok": False, "disabled": disabled_count, "errors": errors,
+                        "error": "Some schedule operations did not complete."}), 502
     return jsonify({
         "ok": True,
         "disabled": disabled_count,
