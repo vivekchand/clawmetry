@@ -165,7 +165,8 @@ def test_alias_flag_marks_backcompat_pro_keys(ent):
 
 
 def test_alias_flag_false_for_canonical_keys(ent):
-    for fid in ent.FREE_FEATURES | ent.STARTER_FEATURES | ent.ENTERPRISE_FEATURES:
+    import clawmetry.entitlements as e
+    for fid in (ent.FREE_FEATURES | ent.STARTER_FEATURES | ent.ENTERPRISE_FEATURES) - e._ALIAS_FEATURES:
         row = ent.feature_spec(fid)
         assert row is not None and row["alias"] is False, fid
 

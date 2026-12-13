@@ -2209,7 +2209,7 @@ def api_llmfit():
 def api_cost_optimizer():
     """Cost optimizer: recorded spend, experiments, and local-model fit.
 
-    Gated on the ``cost_optimizer`` entitlement (Pro-only). In grace mode
+    Gated on the ``cost_optimizer`` entitlement (Starter and up). In grace mode
     the gate is transparent so free installs continue to see the current
     behaviour; in enforce mode this route 402s with the standard
     ``upgrade_required`` envelope shared with every other ``@gate``d paid
@@ -2416,7 +2416,7 @@ def api_cost_optimizer():
 def api_cost_optimization():
     """Cost optimization analysis and local model fallback recommendations.
 
-    Gated on the ``cost_optimizer`` entitlement (Pro-only). Sibling of
+    Gated on the ``cost_optimizer`` entitlement (Starter and up). Sibling of
     ``/api/cost-optimizer``; both endpoints render slices of the same
     cost-optimizer surface, so they share one feature key. Grace-mode
     default keeps the current OSS behaviour unchanged; enforce mode 402s

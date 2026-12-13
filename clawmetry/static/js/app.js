@@ -136,8 +136,8 @@
     pro: window.CMTrialOffer.tr('trial.offer.pro_blurb', null, 'Set tool rules, check output quality, and spot wasted spend.'),
   };
   var PLAN_FEATURES = {
-    starter: ['Unlimited channels + cloud sync', 'Approval queue'],
-    pro: ['Everything in Starter', 'Tool policy + evals + cost optimizer'],
+    starter: ['Unlimited channels + cloud sync', 'Approval queue', 'Anomaly detection + cost optimizer'],
+    pro: ['Everything in Starter', 'Tool policy + evals'],
   };
   // Publish the table so the OTHER in-app upgrade surface — the self-host
   // modal's expired-trial step (static/js/onboarding.js, loaded after this

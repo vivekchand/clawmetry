@@ -1,7 +1,7 @@
 """Enforce/grace-mode contract tests for the ``bp_usage`` anomaly-detection
 endpoints in ``routes/usage.py``.
 
-``anomaly_detection`` is a Pro-only feature (see ``PRO_ONLY_FEATURES`` in
+``anomaly_detection`` is a Starter feature (see ``STARTER_FEATURES`` in
 ``clawmetry/entitlements.py``). Three public JSON endpoints implement it,
 so all three wear the ``@gate("anomaly_detection")`` decorator:
 
@@ -20,7 +20,7 @@ silently drop the gate:
 
   1. Enforce mode: each endpoint returns the shared 402 ``upgrade_required``
      envelope with ``feature="anomaly_detection"`` and
-     ``required_tier=TIER_CLOUD_PRO``. Because the gate check fires before
+     ``required_tier=TIER_CLOUD_STARTER``. Because the gate check fires before
      any handler code runs, the 402 short-circuits before the DuckDB /
      ``dashboard.py`` helpers are even touched -- no ``dashboard`` stub
      is needed for the enforce path.
@@ -52,7 +52,7 @@ from flask import Flask
 @pytest.fixture
 def enforce(monkeypatch, tmp_path):
     """OSS install under ``CLAWMETRY_ENFORCE=1`` -- the tier is oss and
-    ``anomaly_detection`` (a Pro-only feature) is NOT allowed."""
+    ``anomaly_detection`` (a Starter feature) is NOT allowed."""
     monkeypatch.setenv("CLAWMETRY_ENFORCE", "1")
     monkeypatch.setenv("HOME", str(tmp_path))
     import clawmetry.entitlements as e
@@ -175,10 +175,10 @@ def test_anomaly_endpoint_returns_402_when_enforced(enforce, method, path):
         body = r.get_json()
         assert body["error"] == "upgrade_required"
         assert body["feature"] == "anomaly_detection"
-        # Pro-only feature -- required_tier must be TIER_CLOUD_PRO so the
+        # Starter feature -- required_tier must be TIER_CLOUD_STARTER so the
         # paywall CTA routes users to the right plan (not Starter, not
         # Enterprise).
-        assert body["required_tier"] == enforce.TIER_CLOUD_PRO
+        assert body["required_tier"] == enforce.TIER_CLOUD_STARTER
         # ``tier`` reflects the caller's current tier so the UI can render
         # the delta ("you have X, upgrade to Y"). On an OSS install with
         # no license, this is TIER_OSS.

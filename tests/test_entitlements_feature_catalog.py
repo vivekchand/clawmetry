@@ -200,17 +200,21 @@ def test_catalog_alias_flag_false_for_canonical_keys(ent):
     aliases. Guards against an accidental membership change in
     ``_ALIAS_FEATURES`` silently hiding a real feature from the catalog."""
     by_id = {row["id"]: row for row in ent.feature_catalog()}
-    for fid in ent.FREE_FEATURES | ent.STARTER_FEATURES | ent.ENTERPRISE_FEATURES:
+    import clawmetry.entitlements as e
+    for fid in (ent.FREE_FEATURES | ent.STARTER_FEATURES | ent.ENTERPRISE_FEATURES) - e._ALIAS_FEATURES:
         assert by_id[fid]["alias"] is False, fid
     for fid in ("self_evolve", "otel_export", "custom_webhooks", "tool_policy"):
         assert by_id[fid]["alias"] is False, fid
 
 
 def test_catalog_alias_keys_live_inside_pro_only(ent):
-    """Every alias key must exist in PRO_ONLY_FEATURES — otherwise the flag
-    advertises a row that ``allows_feature`` won't actually unlock."""
+    """Every alias key must exist in a paid bucket — otherwise the flag
+    advertises a row that ``allows_feature`` won't actually unlock. The two
+    the Starter card sells sit in Starter; the alert pair stays Pro."""
     import clawmetry.entitlements as e
-    assert e._ALIAS_FEATURES.issubset(e.PRO_ONLY_FEATURES)
+    assert e._ALIAS_FEATURES.issubset(e.PAID_FEATURES)
+    assert e._ALIAS_FEATURES & e.STARTER_FEATURES == {"anomaly_detection", "cost_optimizer"}
+    assert e._ALIAS_FEATURES & e.PRO_ONLY_FEATURES == {"custom_alerts", "alert_webhooks"}
 
 
 def test_enforce_enterprise_unlocks_everything_paid(ent, monkeypatch, tmp_path):
