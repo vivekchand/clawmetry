@@ -1360,6 +1360,7 @@ jobs:
             tests/test_unknown_call_cost_is_not_zero.py \
             tests/test_interceptor.py \
             tests/test_track_source.py \
+            tests/test_track.py \
             tests/test_snapshot_transcripts_runtime_fair.py \
             tests/test_moat_perf_benchmark.py \
             tests/test_runtime_detection_snapshot.py \
