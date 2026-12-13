@@ -1,4 +1,11 @@
-"""Concurrent native stores and durable source progress, using disposable data."""
+"""Concurrent native stores and durable source progress, using disposable data.
+
+AC-PROM-001.1
+AC-PROM-002.1
+AC-PROM-003.1
+Source-level regressions only. Released native/UI acceptance
+remains separately required by the private closure ledger.
+"""
 import json
 import sqlite3
 

@@ -11549,7 +11549,7 @@ def _hitl_set_pause(session_id: str, paused: bool) -> None:
                   str(session_id)[:128].replace("\r", " ").replace("\n", " "), e)
 
 
-def _openclaw_task_lookup(lookup):
+def _openclaw_task_lookup(lookup, *, source_root=None):
     """Resolve storage identities to one authoritative native cancellation key."""
     from clawmetry.openclaw_sources import native_identity, read_index
     try:
@@ -11559,7 +11559,12 @@ def _openclaw_task_lookup(lookup):
     keys = set()
     foreign_match = False
     incomplete_index = False
-    for source in _openclaw_session_sources():
+    if source_root is None:
+        sources = _openclaw_session_sources()
+    else:
+        from clawmetry.openclaw_sources import discover
+        sources = discover(source_root, os.path.join(source_root, "agents", "main", "sessions"))
+    for source in sources:
         index = read_index(source)
         incomplete_index = incomplete_index or source.get("index_partial", False)
         for key, metadata in index.items():
@@ -11585,7 +11590,12 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     hatch as ``run_openclaw_cron``). Returns
     ``{ok, scope_pending, error, raw}``; classifies a pairing/scope rejection as
     ``scope_pending`` so the caller can show an actionable approval hint."""
-    lookup = _openclaw_task_lookup(lookup)
+    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext
+    try:
+        source_root, env = native_control_context(_get_openclaw_dir())
+    except UnqualifiedControlContext as exc:
+        return {"ok": False, "scope_pending": False, "error": str(exc), "raw": ""}
+    lookup = _openclaw_task_lookup(lookup, source_root=source_root)
     if lookup is None:
         return {"ok": False, "scope_pending": False,
                 "error": "The native session owner is missing or ambiguous. Nothing was stopped.", "raw": ""}
@@ -11593,7 +11603,6 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     if not binp:
         return {"ok": False, "scope_pending": False,
                 "error": "openclaw CLI not found on this machine", "raw": ""}
-    env = dict(os.environ)
     env["PATH"] = os.pathsep.join([
         os.path.dirname(binp), "/opt/homebrew/bin", "/usr/local/bin",
         os.path.expanduser("~/.local/bin"), env.get("PATH", "/usr/bin:/bin")])
@@ -19396,11 +19405,16 @@ def run_openclaw_cron(subcmd, extra_args=None, timeout=40):
     ``scope upgrade pending approval``) — the caller surfaces an actionable
     "approve the device pairing" message instead of a generic failure.
     """
+    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext
+    try:
+        _, env = native_control_context(_get_openclaw_dir())
+    except UnqualifiedControlContext as exc:
+        return {"ok": False, "result": None, "scope_pending": False,
+                "error": str(exc), "raw": ""}
     binp = _resolve_openclaw_bin()
     if not binp:
         return {"ok": False, "result": None, "scope_pending": False,
                 "error": "openclaw CLI not found on this machine", "raw": ""}
-    env = dict(os.environ)
     node_dirs = [
         os.path.dirname(binp),
         "/opt/homebrew/bin",
