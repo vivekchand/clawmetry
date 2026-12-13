@@ -110,3 +110,36 @@ def test_get_stats_includes_humanised_label():
     row = stats["endpoints"][0]
     assert row["endpoint"] == "components.api_component_tool"  # raw preserved
     assert row["label"] == "Tool detail panel"  # humanised added
+
+
+def test_record_ignores_nonfinite_bool_and_non_numeric_values():
+    import json
+    import math
+
+    latency_tracker.record("api_overview", 25.0)
+    latency_tracker.record("api_overview", float("nan"))
+    latency_tracker.record("api_overview", float("inf"))
+    latency_tracker.record("api_overview", float("-inf"))
+    latency_tracker.record("api_overview", True)
+    latency_tracker.record("api_overview", False)
+    latency_tracker.record("api_overview", None)
+    latency_tracker.record("api_overview", "100")
+    latency_tracker.record(None, 10.0)
+
+    stats = latency_tracker.get_stats()
+    assert stats["endpoint_count"] == 1
+    row = stats["endpoints"][0]
+    assert row["count"] == 1
+    assert row["p50_ms"] == 25.0
+    assert row["p95_ms"] == 25.0
+    assert row["avg_ms"] == 25.0
+    assert row["max_ms"] == 25.0
+    assert all(math.isfinite(row[k]) for k in ("p50_ms", "p95_ms", "avg_ms", "max_ms"))
+    json.dumps(stats, allow_nan=False)
+
+
+def test_get_stats_sanitizes_invalid_threshold_and_top_n():
+    latency_tracker.record("api_overview", 600.0)
+    stats = latency_tracker.get_stats(top_n=-1, slow_threshold_ms=float("nan"))
+    assert stats["slow_threshold_ms"] == 500.0
+    assert stats["endpoints"] == []
