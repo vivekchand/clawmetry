@@ -301,6 +301,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/nonsecret_hash.py` | small | MD5/SHA-1 digests that are *not* being used as a security primitive. |
 | `clawmetry/numbat_ingest.py` | medium | map Perplexity numbat NDJSON records into ClawMetry rows. |
 | `clawmetry/onboarding_state.py` | small | the ONE writer for the first-run gate's choice file, ``~/.clawmetry/onboarding.json``. |
+| `clawmetry/openclaw_control_context.py` | small | Bind existing native control commands to the observed OpenClaw state. |
 | `clawmetry/openclaw_mirror_privacy.py` | medium | Strict scrub at the native mirror persistence boundary. |
 | `clawmetry/openclaw_replay_progress.py` | medium | Durable bounded native replay continuation; never read by request handlers. |
 | `clawmetry/openclaw_sources.py` | small | Native OpenClaw sources and reversible per-agent storage identities. |

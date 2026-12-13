@@ -1,4 +1,8 @@
-"""Schedule mutations must not cross a native runtime boundary."""
+"""Schedule mutations must not cross a native runtime boundary.
+
+AC-PROM-046.1: source-level regressions only. Released native/UI acceptance
+remains separately required by the private closure ledger.
+"""
 import pytest
 from flask import Flask
 
