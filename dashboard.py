@@ -6455,6 +6455,9 @@ def _auto_detect_data_dir():
 def detect_config(args=None):
     """Auto-detect OpenClaw/Moltbot paths, with CLI and env overrides."""
     global WORKSPACE, MEMORY_DIR, LOG_DIR, SESSIONS_DIR, USER_NAME, WORKSPACE_EXPLICIT
+    if args is None:
+        import argparse
+        args = argparse.Namespace()
 
     # 0a. --openclaw-dir: set OpenClaw config directory (Issue #322 - Docker config bleed)
     if args and getattr(args, 'openclaw_dir', None):
@@ -6470,20 +6473,18 @@ def detect_config(args=None):
         # Auto-detect: check common locations including Docker volumes
         data_dir = _auto_detect_data_dir()
 
+    data_workspace = data_sessions = None
     if data_dir and os.path.isdir(data_dir):
-        # Auto-set workspace, sessions, crons from data dir
+        # Detected defaults must not masquerade as explicit CLI arguments.
         ws = os.path.join(data_dir, 'workspace')
-        if os.path.isdir(ws) and not (args and args.workspace):
-            if not args:
-                import argparse
-                args = argparse.Namespace()
-            args.workspace = ws
+        if os.path.isdir(ws):
+            data_workspace = ws
         sess = os.path.join(data_dir, 'agents', 'main', 'sessions')
-        if os.path.isdir(sess) and not (args and getattr(args, 'sessions_dir', None)):
-            args.sessions_dir = sess
+        if os.path.isdir(sess):
+            data_sessions = sess
 
     # 1. Workspace - where agent files live (SOUL.md, MEMORY.md, memory/, etc.)
-    if args and args.workspace:
+    if getattr(args, 'workspace', None):
         WORKSPACE = os.path.expanduser(args.workspace)
         WORKSPACE_EXPLICIT = True
     elif os.environ.get("OPENCLAW_HOME"):
@@ -6491,6 +6492,9 @@ def detect_config(args=None):
         WORKSPACE_EXPLICIT = True
     elif os.environ.get("OPENCLAW_WORKSPACE"):
         WORKSPACE = os.path.expanduser(os.environ["OPENCLAW_WORKSPACE"])
+        WORKSPACE_EXPLICIT = True
+    elif data_workspace:
+        WORKSPACE = data_workspace
         WORKSPACE_EXPLICIT = True
     else:
         # Auto-detect: check common locations
@@ -6524,7 +6528,7 @@ def detect_config(args=None):
     MEMORY_DIR = os.path.join(WORKSPACE, "memory")
 
     # 2. Log directory
-    if args and args.log_dir:
+    if getattr(args, 'log_dir', None):
         LOG_DIR = os.path.expanduser(args.log_dir)
     elif os.environ.get("OPENCLAW_LOG_DIR"):
         LOG_DIR = os.path.expanduser(os.environ["OPENCLAW_LOG_DIR"])
@@ -6537,6 +6541,8 @@ def detect_config(args=None):
         SESSIONS_DIR = os.path.expanduser(args.sessions_dir)
     elif os.environ.get("OPENCLAW_SESSIONS_DIR"):
         SESSIONS_DIR = os.path.expanduser(os.environ["OPENCLAW_SESSIONS_DIR"])
+    elif data_sessions:
+        SESSIONS_DIR = data_sessions
     else:
         candidates = [
             os.path.expanduser('~/.openclaw/agents/main/sessions'),
@@ -6555,7 +6561,7 @@ def detect_config(args=None):
         SESSIONS_DIR = next((d for d in candidates if d and os.path.isdir(d)), candidates[0] if candidates else None)
 
     # 4. User name (shown in Flow visualization)
-    if args and args.name:
+    if getattr(args, 'name', None):
         USER_NAME = args.name
     elif os.environ.get("OPENCLAW_USER"):
         USER_NAME = os.environ["OPENCLAW_USER"]

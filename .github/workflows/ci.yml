@@ -286,7 +286,7 @@ jobs:
       # Listed by name because the ratchet is right -- a test file no
       # workflow names is a test that never runs.
       - name: Report-a-bug dialog, route and GitHub bridge
-        run: python3 -m pytest tests/test_bug_report.py tests/test_bug_report_sync_script.py -q
+        run: python3 -m pytest tests/test_bug_report.py tests/test_bug_report_sync_script.py tests/test_detect_config_optional_args.py -q
 
       # The free install's one announcement pill: where it points, that its
       # copy and en.json agree, and that its dismiss key is fresh and is the
