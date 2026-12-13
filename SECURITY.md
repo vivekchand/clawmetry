@@ -110,6 +110,13 @@ where the edges are is more useful than a clean-looking list:
   workstation this matches the OS boundary. On a shared build host, a
   multi-tenant jump box, or a cloud dev environment it does not — treat
   ClawMetry as readable by every local process there.
+- **A reverse proxy on the same machine must identify itself.** A request
+  that arrives over loopback is treated as proxied, and must carry the token,
+  when it has a public `Host` or any of `X-Forwarded-For`, `X-Real-IP` or
+  `Forwarded`. A proxy that sends none of those and rewrites `Host` to the
+  upstream address (nginx `proxy_pass` with no `proxy_set_header`) cannot be
+  told apart from a local caller, so everyone who can reach the proxy is
+  trusted as local. Forward the public `Host` or one of those headers.
 - **The bearer token may be supplied as a URL query parameter**, so it can
   reach proxy logs, browser history and `Referer` headers. Prefer the
   `Authorization` header.
