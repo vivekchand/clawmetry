@@ -11,6 +11,7 @@ operator dashboard, not historical analytics.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import defaultdict, deque
@@ -23,12 +24,21 @@ _lock = threading.Lock()
 _buckets: dict[str, deque] = defaultdict(lambda: deque(maxlen=_MAX_PER_ENDPOINT))
 
 
+def _valid_ms(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
 def record(endpoint: str, elapsed_ms: float) -> None:
-    if not endpoint or elapsed_ms < 0:
+    if not isinstance(endpoint, str) or not endpoint or not _valid_ms(elapsed_ms):
         return
     now = time.time()
     with _lock:
-        _buckets[endpoint].append((now, elapsed_ms))
+        _buckets[endpoint].append((now, float(elapsed_ms)))
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -116,12 +126,17 @@ def humanise_endpoint(endpoint: str) -> str:
 
 def get_stats(top_n: int = 20, slow_threshold_ms: float = 500.0) -> dict[str, Any]:
     """Return rolling-window stats per endpoint, sorted by p95 desc."""
+    if isinstance(top_n, bool) or not isinstance(top_n, int):
+        top_n = 20
+    top_n = max(0, top_n)
+    if not _valid_ms(slow_threshold_ms):
+        slow_threshold_ms = 500.0
     cutoff = time.time() - _WINDOW_SECONDS
     out: list[dict[str, Any]] = []
     with _lock:
         endpoints = list(_buckets.items())
     for endpoint, dq in endpoints:
-        recents = [ms for (ts, ms) in dq if ts >= cutoff]
+        recents = [float(ms) for (ts, ms) in dq if ts >= cutoff and _valid_ms(ms)]
         if not recents:
             continue
         ordered = sorted(recents)
