@@ -291,6 +291,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/mcp_install.py` | medium | Register the ClawMetry MCP server with each runtime's MCP configuration (WO-59, REQ-SELF-001). |
 | `clawmetry/mcp_server.py` | medium | ClawMetry MCP server — exposes local telemetry as MCP tools (stdio transport). |
 | `clawmetry/narrator.py` | small | LLM-narrated alert enrichment (issue #1412, Feature C). |
+| `clawmetry/native_pages.py` | small | Bounded, restartable reads of append-only native JSONL sources. |
 | `clawmetry/net.py` | medium | clawmetry.net — outbound TLS + proxy bootstrap for enterprise networks. |
 | `clawmetry/node_activity.py` | medium | Bounded polling observations. |
 | `clawmetry/node_activity_service.py` | small | Independent, bounded daemon cadence for local and encrypted node views. |
