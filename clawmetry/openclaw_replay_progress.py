@@ -148,11 +148,16 @@ def ingest_source(store, sid, path, *, state_db=None, limit=5000, byte_limit=MAX
                     after_rowid=side.get("after", 0), through_rowid=side["through"], limit=row_limit))
                 tool_spans = {}
                 if phase == 1:
-                    query = getattr(store, "query_replay_events", None)
+                    query = getattr(store, "query_replay_presence", None)
                     ids = [row.get("source_tool_call_id") for row in native_rows if isinstance(row.get("source_tool_call_id"), str)]
-                    if ids and callable(query):
-                        found = query(session_id=sid, span_ids=["openclaw:" + sid + ":tool:" + value for value in ids], limit=len(ids))
-                        tool_spans = {row["span_id"].split(":tool:", 1)[-1]: row["span_id"] for row in (found or [])}
+                    if ids:
+                        if not callable(query):
+                            raise RuntimeError("Replay identity lookup is unavailable; retry this page")
+                        requested = {"openclaw:" + sid + ":tool:" + value: value for value in ids}
+                        found = query(session_id=sid, span_ids=list(requested))
+                        if not isinstance(found, list) or any(not isinstance(span, str) or span not in requested for span in found):
+                            raise RuntimeError("Replay identity lookup could not be verified; retry this page")
+                        tool_spans = {requested[span]: span for span in found}
                 for native_row in native_rows:
                     withheld = int(native_row.get("source_withheld_fields") or 0)
                     if withheld:

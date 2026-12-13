@@ -32496,6 +32496,9 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
   // file holds no tool calls. Without the notice both read as complete.
   function _renderNotes(tree) {
     var notes = [];
+    if (tree && tree.coverage && tree.coverage.content_complete === false) {
+      notes.push(['content-partial', _tr('trail.tree_content_partial', {}, 'Some event content could not be captured or safely shown. This page is incomplete.')]);
+    }
     var b = tree && tree.branches;
     if (b && typeof b.branch_points === 'number' && b.branch_points >= 1) {
       var points = Math.floor(b.branch_points);
@@ -33004,7 +33007,7 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
                _escape(tree.runtime || 'unknown') + '">';
     html += _renderModeChip(tree.mode);
     html += _renderTruncated(tree);
-    html += view ? _renderBranchView(view) : _renderNotes(tree);
+    html += (view ? _renderBranchView(view) : '') + _renderNotes(tree);
     html += _renderWorkflows(tree.workflows, tree.runtime, tree.turns);
     for (var i = 0; i < (tree.turns || []).length; i++) {
       html += _renderTurn(tree.turns[i], tree.runtime);

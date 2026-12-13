@@ -3771,18 +3771,15 @@ def api_replay_tree(session_id):
             return jsonify({"error": "Invalid replay page."}), 400
         continuation = {"after_ts": after_ts, "after_span_id": after_span}
     try:
-        rows = _ls_call("query_replay_events", session_id=session_id,
-                        limit=_REPLAY_TREE_MAX_EVENTS + 1, **continuation) or []
+        page = _ls_call("query_replay_page", session_id=session_id,
+                        limit=_REPLAY_TREE_MAX_EVENTS, **continuation)
+        if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+            raise RuntimeError("Replay page unavailable")
     except Exception:
-        rows = []
-    truncated = len(rows) > _REPLAY_TREE_MAX_EVENTS
-    tree = _build_replay_tree(session_id, rows[:_REPLAY_TREE_MAX_EVENTS])
-    tree["truncated"] = truncated
-    tree["event_limit"] = _REPLAY_TREE_MAX_EVENTS
-    tree["has_more"] = truncated
-    tree["next_cursor"] = ({"after_ts": rows[_REPLAY_TREE_MAX_EVENTS - 1]["ts"],
-                            "after_span_id": rows[_REPLAY_TREE_MAX_EVENTS - 1]["span_id"]}
-                           if truncated else None)
+        return jsonify({"available": False,
+                        "error": "Replay is temporarily unavailable. Try again after the node reconnects."}), 503
+    from clawmetry.replay_store import build_replay_page_tree
+    tree = build_replay_page_tree(session_id, page, event_limit=_REPLAY_TREE_MAX_EVENTS)
     return jsonify(tree)
 
 

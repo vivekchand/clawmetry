@@ -643,6 +643,7 @@ SESSION_REDACTION_VERSION = 2
 _SESSION_CONTENT_FIELDS = frozenset({
     "title", "intent", "intent_source", "metadata", "cwd", "git_branch",
     "eval_reason", "eval_rubric", "faithfulness_detail",
+    "mode_permission", "mode_sandbox", "mode_collaboration",
 })
 
 
