@@ -1,5 +1,13 @@
 ## Unreleased
 
+### Security: a reverse proxy on the same machine is no longer treated as a local caller (#7010)
+
+- The dashboard lets a caller on the same machine in without a token, and refuses that shortcut when the request carries `X-Forwarded-For`, `X-Real-IP` or `Forwarded`. The web server (waitress 3 and newer) removed `X-Forwarded-For` and `Forwarded` before that check ran, so the refusal never happened for those two headers.
+- Who was exposed: an install behind a reverse proxy on the same machine that did not forward the public `Host` (for example nginx `proxy_pass http://127.0.0.1:8900;` with no `proxy_set_header Host`). Anyone who could reach the proxy could call `/api/*` without the token and read the gateway token. A proxy that forwards the public `Host` was not affected.
+- The same applies to the OTLP receiver on port 4318, which is fixed the same way.
+- After upgrading, a proxied dashboard asks for the gateway token. A proxy that sends none of those headers and rewrites `Host` to the upstream address still cannot be told apart from a local caller: forward the public `Host` or one of the headers.
+- Verified with regression tests that run the real server over a socket on Python 3.9 and the local default, an independent review that reproduced the exposure and the fix against the real dashboard, and required CI on Linux, macOS and Windows. Not verified: a real nginx, Caddy or Apache in front.
+
 ### Fixed: documented budget, query and custom ingest calls work as published (#7004, #7005)
 
 - `PUT /api/agents/<id>/budget` accepts the documented `daily_usd` and `monthly_usd` fields. It used to ignore them, store no limit and answer 200, which removed a budget that was already set.
