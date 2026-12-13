@@ -329,7 +329,7 @@ QUERY_CONTRACT: dict = {
         "trust": TRUST_E2E,
         "scope": SCOPE_TRACES,
         "backing": "query_external_calls",
-        "doc": "External (non-LLM) API calls captured by the interceptor.",
+        "doc": "Outbound API calls captured by the interceptor, model calls included. A null cost_usd means no price is known, not zero.",
     },
     "search": {
         "status": STATUS_LIVE,

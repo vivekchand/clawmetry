@@ -20969,7 +20969,10 @@ def _build_external_calls():
                 "method":      (c.get("method") or "")[:10],
                 "status_code": c.get("status_code"),
                 "latency_ms":  c.get("latency_ms"),
-                "cost_usd":    c.get("cost_usd") or 0,
+                # None means "no price known" and stays None: sending 0
+                # made the hosted card total an unknown price as free.
+                "cost_usd":    c.get("cost_usd"),
+                "endpoint_host": (c.get("endpoint_host") or "")[:120],
                 "input_tokens":  c.get("input_tokens") or 0,
                 "output_tokens": c.get("output_tokens") or 0,
                 "model":       (c.get("model") or "")[:60],

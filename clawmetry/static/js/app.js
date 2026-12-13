@@ -4448,6 +4448,34 @@ function _renderWasteSummary() {
   }).catch(function(){});
 }
 
+// Per-source totals for the out-loop card. A model call whose cost is null has
+// no known price (an unknown model, a reply with no usage block, an
+// OpenAI-compatible endpoint): it is counted as unpriced and kept out of the
+// dollar figure, never added as $0. An explicit 0 is a price.
+function _cmOutLoopGroups(rows) {
+  var by = {};
+  var fleetCost = 0, fleetUnpriced = 0;
+  (rows || []).forEach(function(c){
+    if (!c || !c.source) return;
+    var k = String(c.source);
+    var g = by[k] || (by[k] = { calls: 0, errors: 0, lat: 0, cost: 0, unpriced: 0, tokens: 0, hosts: {}, models: {} });
+    var tok = (Number(c.input_tokens) || 0) + (Number(c.output_tokens) || 0);
+    var hasCost = c.cost_usd !== null && c.cost_usd !== undefined && c.cost_usd !== '' && isFinite(Number(c.cost_usd));
+    g.calls += 1;
+    if (Number(c.status_code) >= 400) g.errors += 1;
+    g.lat += Number(c.latency_ms) || 0;
+    if (hasCost) { g.cost += Number(c.cost_usd); fleetCost += Number(c.cost_usd); }
+    else if (c.model || tok > 0) { g.unpriced += 1; fleetUnpriced += 1; }
+    g.tokens += tok;
+    if (c.host) g.hosts[c.host] = 1;
+    if (c.model) g.models[c.model] = 1;
+  });
+  var keys = Object.keys(by).sort(function(a, b){
+    return by[b].cost - by[a].cost || by[b].calls - by[a].calls || (a < b ? -1 : a > b ? 1 : 0);
+  });
+  return { by: by, keys: keys, fleetCost: fleetCost, fleetUnpriced: fleetUnpriced };
+}
+
 function _renderOutLoopSources() {
   // Overview "out-loop sources" card — surfaces named sources reported by
   // clawmetry.track.set_source()/CLAWMETRY_SOURCE from production agents built
@@ -4460,20 +4488,9 @@ function _renderOutLoopSources() {
     var rows = (d && Array.isArray(d.rows)) ? d.rows : (Array.isArray(d) ? d : []);
     var named = rows.filter(function(c){ return c && c.source; });
     if (!named.length) { if (ex) ex.remove(); return; }
-    var by = {};
-    named.forEach(function(c){
-      var k = String(c.source);
-      var g = by[k] || (by[k] = { calls: 0, errors: 0, lat: 0, cost: 0, tokens: 0, hosts: {}, models: {} });
-      g.calls += 1;
-      if (Number(c.status_code) >= 400) g.errors += 1;
-      g.lat += Number(c.latency_ms) || 0;
-      g.cost += Number(c.cost_usd) || 0;
-      g.tokens += (Number(c.input_tokens) || 0) + (Number(c.output_tokens) || 0);
-      if (c.host) g.hosts[c.host] = 1;
-      if (c.model) g.models[c.model] = 1;
-    });
-    var keys = Object.keys(by).sort(function(a, b){ return by[b].cost - by[a].cost || by[b].calls - by[a].calls; });
-    var fleetCost = keys.reduce(function(s, k){ return s + by[k].cost; }, 0);
+    var groups = _cmOutLoopGroups(named);
+    var by = groups.by, keys = groups.keys;
+    var fleetCost = groups.fleetCost, fleetUnpriced = groups.fleetUnpriced;
     function _fmtCost(v){ return v >= 1 ? ('$' + v.toFixed(2)) : ('$' + v.toFixed(4)); }
     function _fmtTok(n){ return n >= 1000 ? (Math.round(n / 100) / 10) + 'k' : String(n); }
     var inner = keys.map(function(k){
@@ -4488,12 +4505,16 @@ function _renderOutLoopSources() {
         + ' · ~' + avg + 'ms'
         + (g.errors ? ' · ' + errPct + '% errors' : '');
       var costStr = g.cost > 0 ? _fmtCost(g.cost) : '';
+      // Say so when part or all of this source has no known price, so the
+      // figure is not read as the whole bill (or as "this agent is free").
+      if (g.unpriced) costStr = costStr ? (costStr + ' + ' + g.unpriced + ' not priced') : 'not priced';
       return '<div style="display:flex;gap:8px;align-items:baseline;font-size:13px;color:var(--text-secondary);padding:4px 0;">'
         + '<span>🔌</span><strong style="color:var(--text-primary);">' + escHtml(k) + '</strong>'
         + (costStr ? '<strong style="color:#8b5cf6;">' + escHtml(costStr) + '</strong>' : '')
         + '<span style="color:var(--text-muted);">' + escHtml(meta) + '</span></div>';
     }).join('');
     var fleetStr = fleetCost > 0 ? (' · ' + _fmtCost(fleetCost) + ' total') : '';
+    if (fleetUnpriced) fleetStr += ' · ' + fleetUnpriced + ' call' + (fleetUnpriced == 1 ? '' : 's') + ' not priced';
     var html = '<div id="cm-outloop-sources" style="background:var(--bg-secondary,#161b22);border:1px solid var(--border-primary,#30363d);border-left:3px solid #8b5cf6;border-radius:10px;padding:14px 18px;margin:0 0 16px;">'
       + '<div style="font-size:13px;font-weight:700;color:var(--text-primary,#e6edf3);margin-bottom:8px;">🔌 Out-loop sources '
       + '<span style="font-weight:500;color:var(--text-muted,#6b7280);">— ' + keys.length + ' production agent' + (keys.length == 1 ? '' : 's') + ' reporting via the SDK' + fleetStr + '</span></div>'
