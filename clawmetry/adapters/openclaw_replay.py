@@ -2,9 +2,9 @@
 
 Maps one OpenClaw session onto the canonical ``clawmetry.replay_schema``
 events the transcript viewer renders through ``/api/replay-tree``. The
-daemon calls ``OpenClawAdapter.iter_replay_events`` after every transcript
-batch (``sync._local_ingest_session_batch``) and upserts the result into
-``replay_events``.
+daemon uses ``openclaw_replay_progress`` to page native records durably
+and upsert the mapped rows into ``replay_events``. The adapter iterator
+remains a bounded, single-call interface for adapter clients.
 
 Sources, in the order they are read:
 
@@ -62,8 +62,6 @@ RUNTIME = "openclaw"
 # Free text kept per payload field. The store redacts secrets; this bound
 # keeps one long tool result from inflating a row.
 _MAX_TEXT = 4000
-# Cap on sessions.json entries scanned for the session key.
-_MAX_INDEX_ENTRIES = 5000
 # Cap on state-database rows joined per session.
 _MAX_DB_ROWS = 500
 _DB_TIMEOUT_S = 0.5
@@ -241,6 +239,7 @@ class _Sources:
         self._key_to_id: dict[str, str] = {}
         self._conn: Optional[sqlite3.Connection] = None
         self._conn_tried = False
+        self.read_failed = False
 
     # sessions.json ------------------------------------------------------
 
@@ -256,9 +255,7 @@ class _Sources:
             return
         if not isinstance(raw, dict):
             return
-        for n, (key, entry) in enumerate(raw.items()):
-            if n >= _MAX_INDEX_ENTRIES:
-                break
+        for key, entry in raw.items():
             if not isinstance(entry, dict):
                 continue
             sid = entry.get("sessionId")
@@ -284,6 +281,8 @@ class _Sources:
         if not self._conn_tried:
             self._conn_tried = True
             self._conn = _connect_ro(self.state_db)
+            if self._conn is None and self.state_db and os.path.isfile(self.state_db):
+                self.read_failed = True
         return self._conn
 
     def close(self) -> None:
@@ -305,11 +304,13 @@ class _Sources:
                 "FROM exec_approvals_config ORDER BY updated_at_ms DESC LIMIT 1"
             ).fetchone()
         except sqlite3.Error as exc:
+            self.read_failed = True
             logger.debug("openclaw replay: exec_approvals_config unreadable: %s", exc)
             return None
         return dict(row) if row is not None else None
 
-    def approvals(self, session_id: str, session_key: Optional[str]) -> list[dict[str, Any]]:
+    def approvals(self, session_id: str, session_key: Optional[str], *, after_rowid=0,
+                  through_rowid=None, limit=_MAX_DB_ROWS) -> list[dict[str, Any]]:
         conn = self._db()
         if conn is None or not _table_exists(conn, "operator_approvals"):
             return []
@@ -345,19 +346,29 @@ class _Sources:
                 params.extend(values)
         if not clauses:
             return []
+        selection = "(" + " OR ".join(clauses) + ") AND rowid > ?"
+        params.append(int(after_rowid))
+        if through_rowid is not None:
+            selection += " AND rowid <= ?"
+            params.append(int(through_rowid))
         try:
             rows = conn.execute(
-                "SELECT %s FROM operator_approvals WHERE %s "
-                "ORDER BY created_at_ms ASC LIMIT %d"
-                % (", ".join(have), " OR ".join(clauses), _MAX_DB_ROWS),  # nosec B608 - columns filtered from a literal set against the live schema; clauses are literal ? predicates; LIMIT is a module constant
+                "SELECT rowid AS source_rowid, %s, %s AS source_withheld_fields, %s AS source_record_bytes FROM operator_approvals WHERE %s "
+                "ORDER BY rowid ASC LIMIT %d"
+                % (", ".join("CASE WHEN length(CAST(" + column + " AS BLOB)) <= 4096 THEN " + column + " END AS " + column for column in have),
+                   "+".join("CASE WHEN length(CAST(" + column + " AS BLOB)) > 4096 THEN 1 ELSE 0 END" for column in have),
+                   "+".join("COALESCE(length(CAST(" + column + " AS BLOB)),0)" for column in have),
+                   selection, max(1, int(limit))),  # nosec B608 - columns filtered from a literal set against the live schema; clauses are literal ? predicates; LIMIT is a module constant
                 params,
             ).fetchall()
         except sqlite3.Error as exc:
+            self.read_failed = True
             logger.debug("openclaw replay: operator_approvals unreadable: %s", exc)
             return []
         return [dict(r) for r in rows]
 
-    def subagent_runs(self, session_key: Optional[str]) -> list[dict[str, Any]]:
+    def subagent_runs(self, session_key: Optional[str], *, after_rowid=0,
+                      through_rowid=None, limit=_MAX_DB_ROWS) -> list[dict[str, Any]]:
         if not session_key:
             return []
         conn = self._db()
@@ -379,14 +390,23 @@ class _Sources:
         if has_ctrl:
             where += " OR controller_session_key = ?"
             params.append(session_key)
+        where = "(" + where + ") AND rowid > ?"
+        params.append(int(after_rowid))
+        if through_rowid is not None:
+            where += " AND rowid <= ?"
+            params.append(int(through_rowid))
         try:
             rows = conn.execute(
-                "SELECT %s FROM subagent_runs WHERE %s "
-                "ORDER BY created_at ASC LIMIT %d"
-                % (", ".join(select), where, _MAX_DB_ROWS),  # nosec B608 - columns filtered from a literal set against the live schema; clauses are literal ? predicates; LIMIT is a module constant
+                "SELECT rowid AS source_rowid, %s, %s AS source_withheld_fields, %s AS source_record_bytes FROM subagent_runs WHERE %s "
+                "ORDER BY rowid ASC LIMIT %d"
+                % (", ".join("CASE WHEN length(CAST(" + column + " AS BLOB)) <= " + ("1048576" if column == "payload_json" else "4096") + " THEN " + column + " END AS " + column for column in select),
+                   "+".join("CASE WHEN length(CAST(" + column + " AS BLOB)) > " + ("1048576" if column == "payload_json" else "4096") + " THEN 1 ELSE 0 END" for column in select),
+                   "+".join("COALESCE(length(CAST(" + column + " AS BLOB)),0)" for column in select),
+                   where, max(1, int(limit))),  # nosec B608 - columns filtered from a literal set against the live schema; clauses are literal ? predicates; LIMIT is a module constant
                 params,
             ).fetchall()
         except sqlite3.Error as exc:
+            self.read_failed = True
             logger.debug("openclaw replay: subagent_runs unreadable: %s", exc)
             return []
         return [dict(r) for r in rows]
@@ -442,15 +462,17 @@ def _tool_result_event(prefix: str, session_id: str, ts: float,
 
 
 def _transcript_events(path: str, session_id: str, prefix: str,
-                       header: dict[str, Any]) -> Iterator[dict[str, Any]]:
+                       header: dict[str, Any], *, records=None,
+                       continuation=None) -> Iterator[dict[str, Any]]:
     """Canonical events for one v3 transcript, in file order.
 
     ``header`` is filled from the leading ``session`` record (``cwd``,
     ``version``, ``ts``) so the caller can stamp the ``mode.changed`` event.
     """
-    last_ts = 0.0
-    turn = 0
-    for n, obj in _read_records(path):
+    continuation = continuation if continuation is not None else {}
+    last_ts = float(continuation.get("last_ts") or 0)
+    turn = int(continuation.get("turn") or 0)
+    for n, obj in (_read_records(path) if records is None else records):
         t = obj.get("type")
         rid = obj.get("id")
         rid = rid if isinstance(rid, str) and rid else "ln%d" % n
@@ -600,6 +622,9 @@ def _transcript_events(path: str, session_id: str, prefix: str,
             continue
         # model_change, thinking_level_change, cwd_change and anything else
         # have no canonical kind; the event ingest already records them.
+
+
+    continuation.update(last_ts=last_ts, turn=turn)
 
 
 # ── state-database events ────────────────────────────────────────────────────

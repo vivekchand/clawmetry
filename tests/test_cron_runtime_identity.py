@@ -89,3 +89,27 @@ def test_exact_owner_query_and_proxy_include_identity_beyond_list_cap(tmp_path, 
         assert {row["cron_id"] for row in rows} == {"same-id"}
     finally:
         store.stop(flush=False)
+
+
+@pytest.mark.parametrize("runtime", [False, 0, None, [], {}])
+def test_present_invalid_runtime_is_not_normalized_away(runtime, monkeypatch):
+    calls = []
+    monkeypatch.setattr(crons, "_ls_call", lambda *a, **k: [{"cron_id": "same-id", "agent_type": "openclaw"}])
+    monkeypatch.setattr(sync, "run_openclaw_cron", lambda *a, **k: calls.append(a) or {"ok": True})
+    app = Flask(__name__)
+    app.register_blueprint(crons.bp_crons)
+    response = app.test_client().post("/api/cron/delete", json={"runtime": runtime, "jobId": "same-id"})
+    assert response.status_code == 400
+    assert calls == []
+
+
+@pytest.mark.parametrize("rows", [{}, "broken", [None], [{"cron_id": "same-id"}], [{"cron_id": "other", "agent_type": "openclaw"}]])
+def test_invalid_owner_response_refuses_unqualified_mutation(rows, monkeypatch):
+    calls = []
+    monkeypatch.setattr(crons, "_ls_call", lambda *a, **k: rows)
+    monkeypatch.setattr(sync, "run_openclaw_cron", lambda *a, **k: calls.append(a) or {"ok": True})
+    app = Flask(__name__)
+    app.register_blueprint(crons.bp_crons)
+    response = app.test_client().post("/api/cron/delete", json={"jobId": "same-id"})
+    assert response.status_code == 503
+    assert calls == []

@@ -255,7 +255,7 @@ def test_archives_and_live_metadata_merge_without_old_status_overwrite(sources, 
     monkeypatch.setattr(sync, "_trail_decorate_cloud_session_rows", lambda *a: None)
     sync.sync_session_metadata({"api_key": "test", "node_id": "test"}, {})
     assert len(rows) == 1
-    assert rows[0]["updated_at"] == new["timestamp"]
+    assert sync._iso_to_epoch(rows[0]["updated_at"]) == sync._iso_to_epoch(new["timestamp"])
     assert rows[0]["event_count"] == 3
     assert rows[0]["end_reason"] == ""
     assert rows[0]["status"] != "completed"
@@ -340,3 +340,111 @@ def test_snapshot_tools_and_brain_include_named_agents_without_mirror_duplicates
     brain = sync._build_brain_data()
     assert {row["session"] for row in brain["calls"]} == {"same", session_id("research", "same")}
     assert brain["stats"]["today_tokens"]["input"] == 20
+
+
+@pytest.mark.parametrize("replacement_extra", [0, 1000])
+def test_same_inode_rewrite_uses_content_generation_even_after_failed_write(sources, monkeypatch, replacement_extra):
+    root, legacy, flushed = sources
+    path = legacy / "rewrite.jsonl"
+    first = _event(0)
+    first["message"]["content"] = "a" * 1000
+    path.write_text(json.dumps(first) + "\n")
+    inode = path.stat().st_ino
+    config, state, paths = {"api_key": "test", "node_id": "test"}, {}, {"sessions_dir": str(legacy)}
+    sync.sync_sessions(config, state, paths)
+    new = _event(1)
+    new["message"]["content"] = "b" * (1000 + replacement_extra)
+    path.write_text(json.dumps(new) + "\n")
+    assert path.stat().st_ino == inode
+    original_flush = sync._flush_session_batch
+    monkeypatch.setattr(sync, "_flush_session_batch", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("temporary failure")))
+    sync.sync_sessions(config, state, paths)
+    monkeypatch.setattr(sync, "_flush_session_batch", original_flush)
+    flushed.clear()
+    state = json.loads(json.dumps(state))
+    sync.sync_sessions(config, state, paths)
+    assert [row["id"] for _, row in flushed] == ["ev-1"]
+    assert next(iter(state["openclaw_source_files"].values()))["generation"] == 1
+
+
+@pytest.mark.parametrize("shape", ["ms", "seconds", "offset", "z"])
+def test_recent_native_instants_are_compared_in_utc(sources, shape):
+    from datetime import datetime, timezone, timedelta
+    root, legacy, flushed = sources
+    now = datetime.now(timezone.utc)
+    event = _event(1)
+    event["timestamp"] = {"ms": int(now.timestamp() * 1000), "seconds": now.timestamp(),
+        "offset": now.astimezone(timezone(timedelta(hours=8))).isoformat(),
+        "z": now.isoformat().replace("+00:00", "Z")}[shape]
+    (legacy / "current.jsonl").write_text(json.dumps(event) + "\n")
+    assert sync.sync_sessions_recent({"api_key": "test", "node_id": "test"}, {}, {"sessions_dir": str(legacy)}) == 1
+    assert flushed[0][1]["id"] == "ev-1"
+
+
+def test_oversized_record_has_bounded_memory_evidence_and_does_not_block_following_record(sources, monkeypatch):
+    import tracemalloc
+    root, legacy, flushed = sources
+    large = _event(0)
+    large["message"]["content"] = "x" * (8 * 1024 * 1024)
+    path = legacy / "large.jsonl"
+    path.write_text(json.dumps(large) + "\n" + json.dumps(_event(1)) + "\n")
+    del large
+    monkeypatch.setattr(sync, "MAX_EVENTS_PER_CYCLE", 1)
+    config, state, paths = {"api_key": "test", "node_id": "test"}, {}, {"sessions_dir": str(legacy)}
+    tracemalloc.start()
+    sync.sync_sessions(config, state, paths)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 5 * 1024 * 1024
+    assert state["openclaw_history_offsets"][next(iter(state["openclaw_history_offsets"]))] == 0
+    # Continuation survives fresh JSON state rather than a process-only buffer.
+    for _ in range(6):
+        state = json.loads(json.dumps(state))
+        sync.sync_sessions(config, state, paths)
+    assert [row["id"] for _, row in flushed] == ["ev-1"]
+    withheld = next(iter(state["openclaw_source_coverage"].values()))
+    record = next(iter(withheld.values()))
+    assert record["status"] == "withheld" and not record["payload_complete"]
+    assert not record["identity_verified"] and len(record["digest"]) == 64
+    assert next(iter(state["openclaw_history_offsets"].values())) == path.stat().st_size
+
+
+def test_sql_mirror_session_turn_survives_restart_while_hot_session_keeps_appending(sources, monkeypatch):
+    import time
+    root, legacy, _ = sources
+    db = native_store(root, "main", "hot")
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO session_nodes VALUES(?,?,?)", ("agent:main:cold", "cold", json.dumps({"sessionId": "cold"})))
+    con.execute("INSERT INTO session_windows VALUES(?,?,?,?,?,?,?,?,?,?)", ("cold", "agent:main:cold", 0, 0, 0, "done", "direct", "openai", "model", "cold"))
+    con.execute("INSERT INTO transcript_events VALUES(?,?,?,?,?)", ("cold", 0, json.dumps(_event(9)), 0, None))
+    con.execute("INSERT INTO transcript_event_identities VALUES(?,?,?)", ("cold", "ev-9", 0))
+    con.commit()
+    con.close()
+    state = {}
+    for i in range(8):
+        con = sqlite3.connect(db)
+        con.execute("INSERT INTO transcript_events VALUES(?,?,?,?,?)", ("hot", i + 2, json.dumps(_event(i + 10)), 0, None))
+        con.execute("INSERT INTO transcript_event_identities VALUES(?,?,?)", ("hot", f"ev-{i+10}", i + 2))
+        con.execute("UPDATE session_windows SET transcript_updated_at=? WHERE session_id='hot'", (i + 100,))
+        con.commit()
+        con.close()
+        mirror.sync_mirror(root, state, budget={"rows": 1, "bytes": 4 * 1024 * 1024,
+                                              "deadline": time.monotonic() + 8, "complete": True})
+        state = json.loads(json.dumps(state))
+    assert (mirror.mirror_sessions_dir("main", root) / "cold.jsonl").is_file()
+
+
+def test_replay_session_turn_is_independent_of_rotating_history_file_order(sources, monkeypatch):
+    from clawmetry import local_store
+    root, legacy, _ = sources
+    native_store(root, "main", "first")
+    native_store(root, "research", "second")
+    monkeypatch.setattr(local_store, "is_writer_owner", lambda: True)
+    monkeypatch.setattr(local_store, "get_store", lambda: object())
+    visited = []
+    monkeypatch.setattr(sync, "_ingest_openclaw_replay_events", lambda _store, sid: visited.append(sid))
+    state = {}
+    for _ in range(4):
+        sync.sync_sessions({"api_key": "test", "node_id": "test"}, state, {"sessions_dir": str(legacy)})
+        state = json.loads(json.dumps(state))
+    assert set(visited) == {"first", "openclaw-agent~research~second"}

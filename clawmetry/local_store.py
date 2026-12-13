@@ -17041,6 +17041,9 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         *,
         session_id: str,
         limit: int = 2000,
+        after_ts: float | None = None,
+        after_span_id: str | None = None,
+        span_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Read canonical replay-event rows for one session (#4813).
 
@@ -17059,18 +17062,37 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         implementations start writing (per-runtime issues #4815, #4816, +
         13 Pro adapters). Not an error.
         """
-        sql = """
+        import math
+        if (after_ts is None) != (after_span_id is None):
+            raise ValueError("Replay continuation needs both timestamp and span identity")
+        params = [session_id]
+        continuation = ""
+        if after_ts is not None:
+            if not math.isfinite(float(after_ts)) or not isinstance(after_span_id, str):
+                raise ValueError("Invalid replay continuation")
+            continuation = " AND (ts > ? OR (ts = ? AND span_id > ?))"
+            params.extend([float(after_ts), float(after_ts), after_span_id])
+        if span_ids is not None:
+            if len(span_ids) > 5000 or any(not isinstance(value, str) for value in span_ids):
+                raise ValueError("Replay span lookup exceeds one bounded page")
+            if not span_ids:
+                return []
+            continuation += " AND span_id IN (" + ",".join("?" for _ in span_ids) + ")"
+            params.extend(span_ids)
+        from clawmetry.replay_tree import _REPLAY_TREE_MAX_EVENTS
+        params.append(min(_REPLAY_TREE_MAX_EVENTS + 1, max(0, int(limit))))
+        sql = f"""
             SELECT span_id, parent_span_id, session_id, runtime, kind, ts,
                    payload, mode, approval, created_at
             FROM replay_events
-            WHERE session_id = ?
+            WHERE session_id = ? {continuation}
             ORDER BY ts ASC, span_id ASC
             LIMIT ?
         """
         cols = ["span_id", "parent_span_id", "session_id", "runtime", "kind",
                 "ts", "payload", "mode", "approval", "created_at"]
         out: list[dict[str, Any]] = []
-        for r in self._fetch(sql, [session_id, int(limit)]):
+        for r in self._fetch(sql, params):
             d = dict(zip(cols, r))
             for blob_col in ("payload", "mode", "approval"):
                 raw = d.get(blob_col)

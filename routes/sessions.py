@@ -3744,7 +3744,9 @@ def api_replay_tree(session_id):
           "row_count":  <events in this response>,
           "truncated":  <true when the session has more events than
                          ``event_limit``; the response holds the earliest>,
-          "event_limit": <the cap>
+          "event_limit": <the cap>,
+          "has_more": <whether a later page exists>,
+          "next_cursor": <after_ts/after_span_id for the next page, or null>
         }
 
     Empty ``turns`` / ``workflows`` is the honest shape until adapter
@@ -3756,15 +3758,31 @@ def api_replay_tree(session_id):
     # Ask for one row past the cap: the extra row is the only way to tell a
     # session that fits from one that was cut, and the store's own default
     # (2000) silently dropped the end of long sessions.
+    import math
+    after_ts = request.args.get("after_ts")
+    after_span = request.args.get("after_span_id")
+    continuation = {}
+    if after_ts is not None or after_span is not None:
+        try:
+            after_ts = float(after_ts)
+            if not math.isfinite(after_ts) or not isinstance(after_span, str) or not after_span or len(after_span) > 4096:
+                raise ValueError("invalid continuation")
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid replay page."}), 400
+        continuation = {"after_ts": after_ts, "after_span_id": after_span}
     try:
         rows = _ls_call("query_replay_events", session_id=session_id,
-                        limit=_REPLAY_TREE_MAX_EVENTS + 1) or []
+                        limit=_REPLAY_TREE_MAX_EVENTS + 1, **continuation) or []
     except Exception:
         rows = []
     truncated = len(rows) > _REPLAY_TREE_MAX_EVENTS
     tree = _build_replay_tree(session_id, rows[:_REPLAY_TREE_MAX_EVENTS])
     tree["truncated"] = truncated
     tree["event_limit"] = _REPLAY_TREE_MAX_EVENTS
+    tree["has_more"] = truncated
+    tree["next_cursor"] = ({"after_ts": rows[_REPLAY_TREE_MAX_EVENTS - 1]["ts"],
+                            "after_span_id": rows[_REPLAY_TREE_MAX_EVENTS - 1]["span_id"]}
+                           if truncated else None)
     return jsonify(tree)
 
 

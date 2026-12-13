@@ -19,6 +19,7 @@ shapes (captured from OpenClaw 2026.9.7, schema_version 24) and pin:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -195,7 +196,10 @@ def test_rewritten_transcript_never_duplicates_lines(openclaw_home):
     ocs._fingerprints.clear()
     ocs.sync_mirror(openclaw_home, state)
 
-    assert _ids(out / f"{SID}.jsonl") == ["ev-0", "ev-1", "ev-2", "ev-3"]
+    assert _ids(out / f"{SID}.jsonl") == ["ev-0", "ev-2", "ev-3"]
+    archived = list(out.glob(f"{SID}.jsonl.reset.*"))
+    assert len(archived) == 1
+    assert _ids(archived[0]) == ["ev-0", "ev-1", "ev-2"]
 
 
 def test_undecodable_zstd_event_stalls_instead_of_skipping(openclaw_home, monkeypatch):
@@ -335,3 +339,359 @@ def test_session_header_cwd_reaches_the_sessions_row(openclaw_home, monkeypatch,
     row = next(r for r in store.query_sessions_table(limit=50)
                if r.get("session_id") == SID)
     assert row.get("cwd") == "/Users/test/.openclaw/workspace"
+
+
+@pytest.mark.parametrize("agent", ["main", "research"])
+def test_native_mirror_scrubs_actual_files_but_keeps_identity_usage_and_control(openclaw_home, agent):
+    import shutil
+    from clawmetry import sync
+    from clawmetry.openclaw_sources import session_id
+    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    db = ocs.agent_db_path(openclaw_home, agent)
+    if agent != "main":
+        db.parent.mkdir(parents=True)
+        shutil.copyfile(ocs.agent_db_path(openclaw_home), db)
+    con = sqlite3.connect(db)
+    key = f"agent:{agent}:main"
+    metadata = {"sessionId": SID, "subject": secret, secret: "private-root-key-name",
+                "metadata": {"hint": secret, secret: "private-key-name"}}
+    con.execute("UPDATE session_nodes SET session_key=?, entry_json=?", (key, json.dumps(metadata)))
+    con.execute("UPDATE session_windows SET session_key=?, display_name=?", (key, secret))
+    event = _event(0, "assistant")
+    event[secret] = "private-envelope-key"
+    event["message"][secret] = "private-message-key"
+    event["message"]["content"] = [{"type": "toolCall", "id": "real-tool-call", "name": "read",
+                                   "arguments": {"credential": secret, "metadata": {"id": secret}}},
+                                  {"type": "text", "text": secret}]
+    con.execute("INSERT INTO transcript_events VALUES(?,?,?,?,?)", (SID, 0, json.dumps(event), 0, None))
+    con.execute("INSERT INTO transcript_event_identities VALUES(?,?,?)", (SID, event["id"], 0))
+    context = {"type": "context.compiled", "sessionId": SID, "ts": event["timestamp"],
+               "data": {"systemPrompt": secret, "tools": [{"description": secret}]}}
+    con.execute("INSERT INTO trajectory_runtime_events VALUES(?,?,?,?,?)", (SID, 2, "owned-run", json.dumps(context), 0))
+    con.commit()
+    con.close()
+    state = {}
+    out = Path(ocs.sync_mirror(openclaw_home, state, agent))
+    for file in (out / f"{SID}.jsonl", out / f"{SID}.trajectory.jsonl", out / "sessions.json"):
+        assert secret not in file.read_text()
+    clean = _lines(out / f"{SID}.jsonl")[0]
+    assert clean["id"] == event["id"] and clean["timestamp"] == event["timestamp"]
+    assert clean["message"]["model"] == event["message"]["model"]
+    assert clean["message"]["usage"] == event["message"]["usage"]
+    assert clean["message"]["content"][0]["id"] == "real-tool-call"
+    index = json.loads((out / "sessions.json").read_text())
+    assert index[key]["sessionId"] == SID
+    assert sync._openclaw_task_lookup(session_id(agent, SID)) == key
+
+
+def test_mirror_strict_failure_withholds_fields_and_explicit_optout_is_respected(openclaw_home, monkeypatch):
+    from clawmetry import redaction
+    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    event = _event(0)
+    event["message"]["content"] = secret
+    _add_events(ocs.agent_db_path(openclaw_home), [event])
+    monkeypatch.setattr(redaction, "scrub_payload", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("failed")))
+    out = Path(ocs.sync_mirror(openclaw_home, {}))
+    clean = _lines(out / f"{SID}.jsonl")[0]
+    assert clean["id"] == event["id"]
+    assert secret not in json.dumps(clean)
+    assert clean["message"]["content"] == redaction.WITHHELD_ERROR
+    monkeypatch.setenv("CLAWMETRY_REDACT", "0")
+    ocs._fingerprints.clear()
+    # A new source record must honor an explicit policy optout.
+    raw = _event(1)
+    raw["message"]["content"] = secret
+    _add_events(ocs.agent_db_path(openclaw_home), [raw], start=1)
+    ocs.sync_mirror(openclaw_home, {})
+    assert secret in (out / f"{SID}.jsonl").read_text()
+
+
+def test_legacy_cache_migration_is_bounded_and_atomic_after_failure(openclaw_home, monkeypatch):
+    import time
+    from clawmetry.openclaw_mirror_privacy import migrate_cache
+    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    out = ocs.mirror_sessions_dir()
+    out.mkdir(parents=True)
+    record = _event(0, "assistant")
+    record["message"]["content"] = secret
+    legacy = out / f"{SID}.jsonl"
+    legacy.write_text("".join(json.dumps(dict(record, id=f"legacy-{i}")) + "\n" for i in range(3)))
+    index = out / "sessions.json"
+    index.write_text(json.dumps({"agent:main:main": {"sessionId": SID, "subject": secret}}))
+    state = {}
+    def budget():
+        return {"rows": 1, "bytes": 4 * 1024 * 1024, "deadline": time.monotonic() + 8}
+    assert not migrate_cache(out, state, budget())
+    assert secret in legacy.read_text()  # no partial replacement of published history
+    for stage in out.glob(".cm-scrub-*"):
+        assert secret not in stage.read_text()
+    original_replace = os.replace
+    monkeypatch.setattr(os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("retry")))
+    with pytest.raises(OSError):
+        migrate_cache(out, state, budget())
+    monkeypatch.setattr(os, "replace", original_replace)
+    state = json.loads(json.dumps(state))
+    for _ in range(8):
+        if migrate_cache(out, state, budget()):
+            break
+    assert secret not in legacy.read_text() and secret not in index.read_text()
+    assert len(_lines(legacy)) == 3
+    assert json.loads(index.read_text())["agent:main:main"]["sessionId"] == SID
+    assert not list(out.glob(".cm-scrub-*"))
+
+
+def test_legacy_oversized_cache_withholds_without_retaining_plaintext(openclaw_home):
+    import time
+    import tracemalloc
+    from clawmetry.openclaw_mirror_privacy import migrate_cache
+    out = ocs.mirror_sessions_dir()
+    out.mkdir(parents=True)
+    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    path = out / f"{SID}.jsonl"
+    raw = _event(0)
+    raw["message"]["content"] = secret + "x" * (8 * 1024 * 1024)
+    path.write_text(json.dumps(raw) + "\n")
+    del raw
+    state = {}
+    tracemalloc.start()
+    for _ in range(12):
+        if migrate_cache(out, state, {"rows": 5, "bytes": 4 * 1024 * 1024, "deadline": time.monotonic() + 8}):
+            break
+        state = json.loads(json.dumps(state))
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 5 * 1024 * 1024
+    assert secret not in path.read_text()
+    markers = _lines(path)
+    assert len(markers) == 1 and markers[0]["type"] == "clawmetry.source.withheld"
+    assert not markers[0]["clawmetry.source_coverage"]["payload_complete"]
+    assert not list(out.glob(".cm-scrub-*"))
+
+
+def test_unchanged_native_source_rechecks_optout_cache_when_redaction_is_enabled(openclaw_home, monkeypatch):
+    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    record = _event(0, "assistant")
+    record["message"]["content"] = secret
+    _add_events(ocs.agent_db_path(openclaw_home), [record])
+    state = {}
+    monkeypatch.setenv("CLAWMETRY_REDACT", "0")
+    out = Path(ocs.sync_mirror(openclaw_home, state))
+    assert secret in (out / f"{SID}.jsonl").read_text()
+    fingerprint = ocs._fingerprint(ocs.agent_db_path(openclaw_home))
+    monkeypatch.delenv("CLAWMETRY_REDACT")
+    for _ in range(8):
+        ocs.sync_mirror(openclaw_home, state)
+        state = json.loads(json.dumps(state))
+    assert ocs._fingerprint(ocs.agent_db_path(openclaw_home)) == fingerprint
+    assert secret not in (out / f"{SID}.jsonl").read_text()
+    assert _ids(out / f"{SID}.jsonl") == ["ev-0"]
+
+
+def test_orphan_profile_cache_is_migrated_without_native_source(openclaw_home):
+    import time
+    from clawmetry.openclaw_mirror_privacy import migrate_legacy_caches
+    orphan = ocs.mirror_root() / "sources" / "retired-profile" / "agents" / "research" / "sessions"
+    orphan.mkdir(parents=True)
+    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    event = _event(0)
+    event["message"]["content"] = secret
+    path = orphan / f"{SID}.jsonl"
+    path.write_text(json.dumps(event) + "\n")
+    state = {}
+    for _ in range(8):
+        migrate_legacy_caches(ocs.mirror_root(), state, {
+            "rows": 5, "bytes": 4 * 1024 * 1024, "deadline": time.monotonic() + 8})
+        state = json.loads(json.dumps(state))
+    assert secret not in path.read_text()
+    assert _ids(path) == ["ev-0"]
+
+
+def test_one_failed_mirror_stream_does_not_block_sibling_session(openclaw_home, monkeypatch):
+    db = ocs.agent_db_path(openclaw_home)
+    _add_events(db, [_event(0)])
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO session_windows(session_id, session_key) VALUES('z-sibling','agent:main:sibling')")
+    con.execute("INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES('z-sibling',0,?,0)", (json.dumps(_event(1)),))
+    con.execute("INSERT INTO transcript_event_identities VALUES('z-sibling','ev-1',0)")
+    con.commit()
+    con.close()
+    real = ocs._mirror_transcript
+    def fail_one(conn, sid, out_dir, cur, budget):
+        if sid == SID:
+            raise OSError("temporary cache write failure")
+        return real(conn, sid, out_dir, cur, budget)
+    monkeypatch.setattr(ocs, "_mirror_transcript", fail_one)
+    state = {}
+    out = ocs.sync_mirror(openclaw_home, state)
+    assert out is not None
+    assert _ids(Path(out) / "z-sibling.jsonl") == ["ev-1"]
+    assert state[ocs._STATE_KEY][str(db.resolve())][SID].get("seq", -1) == -1
+    monkeypatch.setattr(ocs, "_mirror_transcript", real)
+    ocs.sync_mirror(openclaw_home, state)
+    assert _ids(Path(out) / f"{SID}.jsonl") == ["ev-0"]
+
+
+def test_compressed_oversized_record_is_withheld_and_following_record_progresses(openclaw_home):
+    import tracemalloc
+    zstd = pytest.importorskip("zstandard")
+    event = _event(0)
+    event["message"]["content"] = "x" * (8 * 1024 * 1024)
+    compressed = zstd.ZstdCompressor().compress(json.dumps(event).encode())
+    del event
+    db = ocs.agent_db_path(openclaw_home)
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO transcript_events(session_id,seq,event_zstd,created_at) VALUES(?,0,?,0)", (SID, compressed))
+    con.execute("INSERT INTO transcript_event_identities VALUES(?, 'oversized-native', 0)", (SID,))
+    con.commit()
+    con.close()
+    _add_events(db, [_event(1)], start=1)
+    state = {}
+    tracemalloc.start()
+    out = ocs.sync_mirror(openclaw_home, state)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 5 * 1024 * 1024
+    records = _lines(Path(out) / f"{SID}.jsonl")
+    assert [row["id"] for row in records if "id" in row] == ["ev-1"]
+    assert records[0]["type"] == "clawmetry.source.withheld"
+    coverage = state[ocs._STATE_KEY][str(db.resolve())][SID]["withheld"]["0"]
+    assert not coverage["payload_complete"] and not coverage["identity_verified"]
+    assert coverage["reason"] == "native_decoded_record_exceeds_decode_budget"
+    assert coverage["source_digest"]
+    from clawmetry import sync
+    metadata_coverage = []
+    actual = list(sync._openclaw_metadata_lines([(Path(out) / f"{SID}.jsonl", 0)], metadata_coverage))
+    assert len(actual) == 1 and len(metadata_coverage) == 1
+    locator = metadata_coverage[0]["original_locator"]
+    assert locator["native_session_id"] == SID and locator["native_seq"] == 0
+    assert locator["source_locator_hash"] and not locator["payload_complete"]
+
+
+@pytest.mark.parametrize("backend", ["zstandard", "stdlib"])
+def test_bounded_decoder_small_multiframe_and_oversized_values(backend, monkeypatch):
+    import sys
+    import tracemalloc
+    zstd = pytest.importorskip("zstandard")
+    if backend == "stdlib":
+        pytest.importorskip("compression.zstd")
+        monkeypatch.setitem(sys.modules, "zstandard", None)
+    small = b'{"id":"native-id","content":"small"}'
+    compressed = zstd.ZstdCompressor().compress(small)
+    assert ocs._zstd_decompress(compressed) == small
+    assert ocs._zstd_decompress(compressed + compressed) == small + small
+    oversized = zstd.ZstdCompressor().compress(b"x" * (8 * 1024 * 1024))
+    tracemalloc.start()
+    try:
+        with pytest.raises(ocs._DecodedRecordTooLarge):
+            ocs._zstd_decompress(oversized)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 5 * 1024 * 1024
+
+
+def test_cache_append_rolls_back_partial_failed_write(tmp_path, monkeypatch):
+    import builtins
+    path = tmp_path / "owned-cache.jsonl"
+    path.write_bytes(b'{"id":"durable"}\n')
+    original_open = builtins.open
+    class FailSecondWrite:
+        def __init__(self, stream):
+            self.stream = stream
+            self.calls = 0
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+        def write(self, data):
+            self.calls += 1
+            if self.calls == 2:
+                self.stream.write(data[:4])
+                raise OSError("temporary partial write")
+            return self.stream.write(data)
+    def fail_open(value, *args, **kwargs):
+        stream = original_open(value, *args, **kwargs)
+        return FailSecondWrite(stream) if value == path else stream
+    monkeypatch.setattr(builtins, "open", fail_open)
+    with pytest.raises(OSError):
+        ocs._append_lines(path, ['{"id":"new-1"}', '{"id":"new-2"}'])
+    assert path.read_bytes() == b'{"id":"durable"}\n'
+    monkeypatch.setattr(builtins, "open", original_open)
+    ocs._append_lines(path, ['{"id":"new-1"}', '{"id":"new-2"}'])
+    assert _ids(path) == ["durable", "new-1", "new-2"]
+
+
+def test_legacy_replacement_resets_staging_without_double_reading_its_budget(openclaw_home, monkeypatch):
+    import time
+    from clawmetry import native_journal
+    from clawmetry.openclaw_mirror_privacy import migrate_cache
+    out = ocs.mirror_sessions_dir()
+    out.mkdir(parents=True)
+    path = out / f"{SID}.jsonl"
+    path.write_text("".join(json.dumps(_event(i)) + "\n" for i in range(3)))
+    state = {}
+    def budget():
+        return {"rows": 1, "bytes": 4 * 1024 * 1024, "deadline": time.monotonic() + 8}
+    assert not migrate_cache(out, state, budget())
+    path.write_text("".join(json.dumps(dict(_event(i), id=f"new-{i}")) + "\n" for i in range(3)))
+    calls = []
+    real = native_journal.read_page
+    def capture(*args, **kwargs):
+        page = real(*args, **kwargs)
+        calls.append(page["bytes_read"])
+        return page
+    monkeypatch.setattr(native_journal, "read_page", capture)
+    migrate_cache(out, state, budget())
+    assert len(calls) == 1
+    for _ in range(5):
+        if migrate_cache(out, state, budget()):
+            break
+    assert _ids(path) == ["new-0", "new-1", "new-2"]
+
+
+
+def test_deep_native_json_withholds_safely_and_next_record_progresses(openclaw_home):
+    db = ocs.agent_db_path(openclaw_home)
+    import sys
+    depth = sys.getrecursionlimit() + 100
+    deep = '{"data":' + '[' * depth + '0' + ']' * depth + '}'
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES(?,0,?,0)", (SID, deep))
+    con.execute("INSERT INTO transcript_event_identities VALUES(?, 'deep-native', 0)", (SID,))
+    con.commit()
+    con.close()
+    _add_events(db, [_event(1)], start=1)
+    state = {}
+    out = Path(ocs.sync_mirror(openclaw_home, state))
+    records = _lines(out / f"{SID}.jsonl")
+    assert records[0]["type"] == "clawmetry.source.withheld"
+    assert records[0]["clawmetry.source_coverage"]["reason"] == "native_record_could_not_be_parsed"
+    assert [row["id"] for row in records if "id" in row] == ["ev-1"]
+
+
+def test_failed_native_cursor_stamp_does_not_publish_an_unacknowledged_append(openclaw_home):
+    import time
+    db = ocs.agent_db_path(openclaw_home)
+    _add_events(db, [_event(0)])
+    out = ocs.mirror_sessions_dir()
+    out.mkdir(parents=True)
+    actual = ocs._connect(db)
+    class FailStamp:
+        def execute(self, query, *args):
+            if query.startswith("SELECT count(*) FROM transcript_events"):
+                raise sqlite3.OperationalError("temporary native read failure")
+            return actual.execute(query, *args)
+    def budget():
+        return {"rows": 5, "bytes": 4 * 1024 * 1024, "deadline": time.monotonic() + 8, "complete": True}
+    cursor = {}
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            ocs._mirror_transcript(FailStamp(), SID, out, cursor, budget())
+        assert cursor.get("seq", -1) == -1
+        assert not (out / f"{SID}.jsonl").exists()
+        ocs._mirror_transcript(actual, SID, out, cursor, budget())
+        assert _ids(out / f"{SID}.jsonl") == ["ev-0"]
+    finally:
+        actual.close()
