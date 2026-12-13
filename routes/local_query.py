@@ -825,6 +825,12 @@ _DAEMON_METHODS = frozenset({
     "query_cohort_sessions",
     "query_similar_sessions",
     "query_events",
+    # Custom runtime ingest (clawmetry/custom_runs.py): the writes and the
+    # read-back behind /api/v1/runs/*, each answered from what is stored.
+    "custom_run_start",
+    "custom_run_append",
+    "custom_run_end",
+    "query_custom_run",
     "query_improve_candidates",
     # Same rows as query_events with the two bulk ``data`` keys dropped
     # (content / tool_calls). The Cost-tab roll-ups scan 20k-50k events and
