@@ -175,6 +175,24 @@ def test_requests_responses_reply_is_counted_and_priced(events):
     assert event["cost_usd"] > 0 and "usage_reported" not in event
 
 
+def test_a_model_nobody_can_identify_is_counted_and_left_unpriced(events):
+    """OBS-IMPL-032: it used to carry a generic rate as if it were the bill."""
+    from clawmetry import track
+    before = track.get_stats()
+    body = json.dumps({"model": "acme-private-7", "usage": {
+        "prompt_tokens": 1000, "completion_tokens": 500}}).encode()
+    _post(_requests_session(body), "https://api.openai.com/v1/chat/completions",
+          model="acme-private-7")
+    (event,) = events()
+    assert (event["model"], event["input_tokens"], event["output_tokens"]) == (
+        "acme-private-7", 1000, 500)
+    assert "cost_usd" not in event and "usage_reported" not in event
+    after = track.get_stats()
+    assert after["unpriced_calls"] - before["unpriced_calls"] == 1
+    assert after["priced_calls"] == before["priced_calls"]
+    assert after["cost_usd"] == before["cost_usd"]
+
+
 def test_requests_anthropic_cache_changes_the_cost(events):
     def body(read, write):
         usage = {"input_tokens": 50, "output_tokens": 77}

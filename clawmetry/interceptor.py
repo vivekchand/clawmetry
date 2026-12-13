@@ -166,16 +166,32 @@ def _estimate_cost(
             input_tokens * best_prices["input"] + output_tokens * best_prices["output"]
         ) / 1_000_000
         return round(cost, 8)
-    # Fall back to the canonical multi-provider table so a real out-loop call is
-    # never silently $0 just because this small table predates the model
-    # (gpt-4.1/5, o3/o4, gemini-2.5, grok, …). providers_pricing infers the
-    # provider from the model and returns a conservative non-zero estimate.
+    # Fall back to the canonical multi-provider table for a model this small
+    # table predates (gpt-4.1/5, o3/o4, gemini-2.5, grok, …). A model that
+    # table cannot place either is left unpriced, not given its generic rate.
     try:
         from clawmetry.providers_pricing import estimate_event_cost_usd as _pp_cost
+        if _is_generic_rate(model):
+            return None
         c = _pp_cost(model, input_tokens, output_tokens)
         return round(c, 8) if c and c > 0 else None
     except Exception:
         return None
+
+
+def _is_generic_rate(model: str) -> bool:
+    """True when the canonical table can place neither this model nor, from
+    its name, a provider for it, and would apply its generic rate. That figure
+    is unrelated to what the call cost, so the call is left unpriced.
+
+    Asked of the model name alone on purpose: the answer must not depend on
+    whether the reply happened to report cache counters."""
+    try:
+        from clawmetry.providers_pricing import provider_for_model, rate_basis
+        prov = (provider_for_model(model) or "").strip().lower()
+        return rate_basis(prov, model)[2] == "unknown_default"
+    except Exception:
+        return True  # cannot tell what backs the rate: do not present one
 
 
 def _estimate_cost_with_cache(
@@ -196,6 +212,8 @@ def _estimate_cost_with_cache(
             if (provider_for_model(model) or "").strip().lower() == "anthropic":
                 input_tokens = max(
                     int(input_tokens) - int(cache_read_tokens) - int(cache_write_tokens), 0)
+        if _is_generic_rate(model):
+            return None
         c = _pp_cost(model, input_tokens, output_tokens,
                      cache_read_tokens, cache_write_tokens, provider=priced_as)
         return round(c, 8) if c and c > 0 else None
