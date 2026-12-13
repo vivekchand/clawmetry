@@ -105,9 +105,30 @@ def test_an_explicit_null_still_clears_one_side(budget_client):
     assert budget_client.put(URL, json={"daily_usd": 5, "monthly_usd": 80}).status_code == 200
     resp = budget_client.put(URL, json={"daily_limit_usd": None, "monthly_limit_usd": 80})
     assert resp.status_code == 200, resp.data
-    daily, monthly, _ = _limits(budget_client)
-    assert monthly == 80.0
-    assert daily != 5.0
+    row = sys.modules["dashboard"]._get_agent_budget("agent-1")
+    assert row["daily_limit_usd"] is None
+    assert row["monthly_limit_usd"] == 80.0
+    assert budget_client.get(URL).get_json()["daily_limit_source"] != "agent"
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"daily_usd": 7}, (7.0, 80.0)),
+    ({"monthly_limit_usd": 90}, (5.0, 90.0)),
+    ({"daily_usd": 7, "weekly_usd": 3}, (7.0, 80.0)),
+    ({"daily_limit_usd": "6.5"}, (6.5, 80.0)),
+])
+def test_a_side_the_body_does_not_name_keeps_its_stored_limit(budget_client, body, expected):
+    assert budget_client.put(URL, json={"daily_usd": 5, "monthly_usd": 80}).status_code == 200
+    assert budget_client.put(URL, json=body).status_code == 200
+    assert _limits(budget_client)[:2] == expected
+
+
+def test_an_integer_too_large_for_a_float_is_refused_not_a_server_error(budget_client):
+    assert budget_client.put(URL, json={"daily_usd": 5, "monthly_usd": 80}).status_code == 200
+    raw = b'{"daily_usd": 1' + b"0" * 400 + b"}"
+    resp = budget_client.put(URL, data=raw, content_type="application/json")
+    assert resp.status_code == 400, resp.data
+    assert _limits(budget_client) == (5.0, 80.0, "agent")
 
 
 def test_two_spellings_that_disagree_are_refused(budget_client):
@@ -130,7 +151,7 @@ def test_a_value_that_is_not_a_usable_amount_is_refused(budget_client, value):
 
 
 @pytest.fixture
-def query_client(store, monkeypatch):
+def query_client(store):
     import time
     for i, (day, model) in enumerate([("2026-07-01", "model-a"), ("2026-12-10", "model-b")]):
         store.ingest({
@@ -142,10 +163,9 @@ def query_client(store, monkeypatch):
         })
     store.flush()
     time.sleep(0.2)
-    sys.modules.pop("routes.local_query", None)
+    # Imported, never reloaded: other test files patch attributes on this
+    # module object, and a reload here would leave them holding a stale one.
     import routes.local_query as lq
-    importlib.reload(lq)
-    monkeypatch.setattr(lq, "_daemon_proxy", lambda *a, **k: None, raising=False)
     from flask import Flask
     app = Flask(__name__)
     app.register_blueprint(lq.bp_local_query)
