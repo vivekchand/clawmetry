@@ -72,3 +72,81 @@ def test_oversized_record_is_visible_and_never_acknowledged(tmp_path):
     assert page["cursor"]["offset"] == 0
     assert page["coverage"] == "partial"
     assert not page["caught_up"]
+
+
+def test_invalid_cursor_cannot_issue_unbounded_read_or_hide_coverage_gap(
+    tmp_path, monkeypatch
+):
+    import builtins
+    from clawmetry.native_pages import read_jsonl_page
+
+    path = tmp_path / "session.jsonl"
+    path.write_text("".join(json.dumps({"id": i}) + "\n" for i in range(1000)))
+    first = read_jsonl_page(path, limit=1)
+    cursor = dict(first["cursor"], head_length=-1)
+    original_open = builtins.open
+    reads = []
+
+    class BoundedRead:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def __getattr__(self, key):
+            return getattr(self.stream, key)
+
+        def read(self, size=-1):
+            reads.append(size)
+            assert 0 <= size <= 64
+            return self.stream.read(size)
+
+    monkeypatch.setattr(
+        builtins, "open", lambda *a, **k: BoundedRead(original_open(*a, **k))
+    )
+    page = read_jsonl_page(path, cursor, limit=1, max_bytes=128, max_record_bytes=128)
+    assert reads and all(0 <= size <= 64 for size in reads)
+    assert page["reset"] and page["error"] == "invalid_cursor"
+    assert page["coverage"] == "partial"
+    assert page["records"] == [{"id": 0}]
+    while not page["caught_up"]:
+        page = read_jsonl_page(path, page["cursor"], limit=500)
+    assert page["coverage"] == "partial"
+    assert page["error"] == "cursor_coverage_incomplete"
+
+
+def test_cursor_metadata_is_whitelisted_and_invalid_counts_cannot_shift_ids(tmp_path):
+    from clawmetry.native_pages import read_jsonl_page
+
+    path = tmp_path / "session.jsonl"
+    path.write_text('{"id":0}\n{"id":1}\n')
+    first = read_jsonl_page(path, limit=1)
+    extra = dict(
+        first["cursor"], arbitrary_payload={"prompt": "synthetic private content"}
+    )
+    next_page = read_jsonl_page(path, extra, limit=1)
+    assert next_page["records"] == [{"id": 1}]
+    assert "arbitrary_payload" not in next_page["cursor"]
+    assert "synthetic private content" not in json.dumps(next_page["cursor"])
+    cases = [
+        ("generation", -1),
+        ("record_index", True),
+        ("source_errors", -1),
+        ("offset", 2**64),
+        ("record_index", 1.5),
+        ("head_length", 65),
+        ("base_ts", float("inf")),
+        ("base_ts", 10**400),
+        ("identity", [1, -1]),
+        ("head", "x" * 64),
+    ]
+    for key, value in cases:
+        page = read_jsonl_page(path, dict(first["cursor"], **{key: value}), limit=1)
+        assert page["reset"] and page["error"] == "invalid_cursor", key
+        assert page["records"] == [{"id": 0}], key
+        assert page["cursor"]["record_index"] == 1, key
+        assert page["coverage"] == "partial", key

@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 
 log = logging.getLogger(__name__)
 _SCHEMA = 1
@@ -19,6 +21,53 @@ _ANCHOR_BYTES = 64
 
 def _digest(value):
     return hashlib.sha256(value).hexdigest()
+
+
+def _validated_cursor(cursor):
+    """Keep only fixed-size native progress, before issuing any source read."""
+    if cursor is None or cursor == {}:
+        return {}, False
+    if (
+        not isinstance(cursor, dict)
+        or type(cursor.get("schema")) is not int
+        or cursor["schema"] != _SCHEMA
+    ):
+        return {}, True
+    required = ("offset", "head_length", "record_index", "generation", "source_errors")
+    counts = {}
+    for key in required + ("cursor_errors",):
+        value = cursor.get(key, 0) if key == "cursor_errors" else cursor.get(key)
+        maximum = _ANCHOR_BYTES if key == "head_length" else 2**63 - 1
+        if type(value) is not int or not 0 <= value <= maximum:
+            return {}, True
+        counts[key] = value
+    identity = cursor.get("identity")
+    if (
+        not isinstance(identity, list)
+        or len(identity) != 2
+        or any(type(value) is not int or not 0 <= value < 2**128 for value in identity)
+    ):
+        return {}, True
+    base_ts = cursor.get("base_ts")
+    if (
+        isinstance(base_ts, bool)
+        or not isinstance(base_ts, (int, float))
+        or abs(base_ts) > 2**63 - 1
+        or not math.isfinite(base_ts)
+    ):
+        return {}, True
+    for key in ("head", "anchor"):
+        value = cursor.get(key)
+        if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None:
+            return {}, True
+    return dict(
+        counts,
+        schema=_SCHEMA,
+        identity=list(identity),
+        head=cursor["head"],
+        anchor=cursor["anchor"],
+        base_ts=base_ts,
+    ), False
 
 
 def read_jsonl_page(
@@ -34,19 +83,19 @@ def read_jsonl_page(
     At most one indivisible native record may exceed the page byte budget,
     subject to the separate record memory ceiling. `bytes_read` measures the
     transcript records, excluding two fixed-size identity checks. No content
-    is kept in the cursor. A replacement has to be deduplicated using native
+    is kept in the cursor. Invalid native cursor fields trigger a bounded
+    rescan with a persistent coverage gap. Unknown fields are not retained.
+    A replacement has to be deduplicated using native
     identities by the consumer; positional formats cannot prove that alone.
     """
-    previous = (
-        cursor if isinstance(cursor, dict) and cursor.get("schema") == _SCHEMA else {}
-    )
+    previous, invalid_cursor = _validated_cursor(cursor)
     result = {
         "schema": _SCHEMA,
         "records": [],
         "cursor": dict(previous),
         "caught_up": False,
         "coverage": "partial",
-        "reset": False,
+        "reset": invalid_cursor,
         "bytes_read": 0,
     }
     try:
@@ -72,8 +121,9 @@ def read_jsonl_page(
                 or previous.get("anchor") != anchor
                 or previous.get("head") != head
             )
-            generation = int(previous.get("generation", 0)) + int(reset)
-            source_errors = int(previous.get("source_errors", 0))
+            generation = previous.get("generation", 0) + int(reset or invalid_cursor)
+            source_errors = previous.get("source_errors", 0)
+            cursor_errors = previous.get("cursor_errors", 0) + int(invalid_cursor)
             if reset:
                 offset = 0
                 previous = {}
@@ -91,8 +141,11 @@ def read_jsonl_page(
                 record_index=int(previous.get("record_index", 0)),
                 generation=generation,
                 source_errors=source_errors,
+                cursor_errors=cursor_errors,
             )
-            result["reset"] = reset
+            result["reset"] = reset or invalid_cursor
+            if invalid_cursor:
+                result["error"] = "invalid_cursor"
             stream.seek(offset)
             scanned = 0
             while scanned < limit and result["bytes_read"] < max_bytes:
@@ -124,7 +177,8 @@ def read_jsonl_page(
             # EOF without another read remains caught up. An incomplete line
             # never advances the cursor, even when its bytes were observed.
             result["caught_up"] = result["caught_up"] or (
-                not result.get("error") and current["offset"] == stat.st_size
+                result.get("error") in (None, "invalid_cursor")
+                and current["offset"] == stat.st_size
             )
             stream.seek(max(0, current["offset"] - _ANCHOR_BYTES))
             current["anchor"] = _digest(
@@ -134,10 +188,17 @@ def read_jsonl_page(
             result["source_revision"] = _digest(str([identity, generation]).encode())[
                 :16
             ]
-            if result["caught_up"] and not current["source_errors"]:
+            if (
+                result["caught_up"]
+                and not current["source_errors"]
+                and not current["cursor_errors"]
+            ):
                 result["coverage"] = "complete"
-            elif current["source_errors"] and not result.get("error"):
-                result["error"] = "malformed_records"
+            elif not result.get("error"):
+                if current["cursor_errors"]:
+                    result["error"] = "cursor_coverage_incomplete"
+                elif current["source_errors"]:
+                    result["error"] = "malformed_records"
     except (OSError, ValueError, TypeError, OverflowError) as exc:
         log.warning("native JSONL page unavailable: %s", type(exc).__name__)
         result["error"] = "source_unavailable"
