@@ -19,10 +19,6 @@ _HEADER = re.compile(
     r'\ACREATE\s+(?P<unique>UNIQUE\s+)?INDEX\s+(?P<index>' + _QUALIFIED
     + r')\s+ON\s+(?P<table>' + _QUALIFIED + r')\s*\(', re.IGNORECASE,
 )
-_INDEX_FILTER = (
-    "database_name=current_database() AND schema_name='main' "
-    "AND table_name IN (?,?)"
-)
 
 
 def _refuse():
@@ -67,7 +63,8 @@ def _preserved_indexes(connection, tables):
         "SELECT index_oid,database_oid,schema_oid,table_oid,"
         "octet_length(encode(index_name)),octet_length(encode(sql)),"
         "is_primary,is_unique,comment IS NULL,cardinality(tags) "
-        "FROM duckdb_indexes() WHERE " + _INDEX_FILTER + " ORDER BY index_oid LIMIT 65",
+        "FROM duckdb_indexes() WHERE database_name=current_database() "
+        "AND schema_name='main' AND table_name IN (?,?) ORDER BY index_oid LIMIT 65",
         parameters,
     ).fetchall()
     if len(numeric) > _MAX_INDEXES:
@@ -97,8 +94,9 @@ def _preserved_indexes(connection, tables):
     ids = [row[0] for row in numeric]
     rows = connection.execute(
         "SELECT index_oid,database_name,schema_name,index_name,table_name,sql,is_unique "
-        "FROM duckdb_indexes() WHERE " + _INDEX_FILTER + " AND index_oid IN ("
-        + ','.join('?' for _ in ids) + ") ORDER BY index_oid", parameters + ids,
+        "FROM duckdb_indexes() WHERE database_name=current_database() "
+        "AND schema_name='main' AND table_name IN (?,?) "
+        "AND index_oid=ANY(?) ORDER BY index_oid", parameters + [ids],
     ).fetchall()
     if len(rows) != len(numeric):
         _refuse()
