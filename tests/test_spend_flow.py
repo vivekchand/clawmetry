@@ -474,3 +474,267 @@ def test_endpoint_clamps_days(monkeypatch):
     assert seen["days"] <= 90
     app.test_client().get("/api/spend-flow?days=-3")
     assert seen["days"] >= 1
+
+
+def test_thinking_basis_is_isolated_per_runtime():
+    evs = [
+        _ev(
+            "s-oc",
+            "2026-08-01T00:00:01Z",
+            "assistant",
+            {
+                "role": "assistant",
+                "message": {
+                    "usage": {"input_tokens": 200, "output_tokens": 500},
+                    "content": [
+                        {"type": "thinking", "thinking": "t" * 1600},
+                        {"type": "text", "text": "a" * 400},
+                    ],
+                },
+            },
+            cost=0.02,
+            runtime="openclaw",
+        ),
+        _ev(
+            "claude_code:s-cc",
+            "2026-08-01T00:00:01Z",
+            "thinking",
+            {
+                "role": "assistant",
+                "content": "",
+                "extra": {"inputTokens": 200, "outputTokens": 500},
+            },
+            cost=0.02,
+            runtime="claude_code",
+        ),
+    ]
+    out = build_spend_flow_slice(evs, days=7)
+    node_cats = _cat_map(out, "output")
+    oc_cats = _cat_map(out["byRuntime"]["openclaw"], "output")
+    cc_cats = _cat_map(out["byRuntime"]["claude_code"], "output")
+    assert node_cats["thinking"]["basis"] == "mixed"
+    assert oc_cats["thinking"]["basis"] == "measured"
+    assert cc_cats["thinking"]["basis"] == "residual"
+
+
+def test_utc_sorting_and_v3_dedupe_across_timezone_offsets_and_missing_ts():
+    evs = [
+        # 02:00:00+02:00 == 00:00:00Z, chronologically BEFORE 00:00:01Z
+        _ev(
+            "s-tz",
+            "2026-08-01T02:00:00+02:00",
+            "user",
+            {"role": "user", "content": "u" * 800},
+            runtime="openclaw",
+        ),
+        _ev(
+            "s-tz",
+            "2026-08-01T00:00:01Z",
+            "assistant",
+            {
+                "role": "assistant",
+                "message": {
+                    "usage": {"input_tokens": 400, "output_tokens": 100},
+                    "content": "hello",
+                },
+            },
+            cost=0.02,
+            runtime="openclaw",
+        ),
+        # Same UTC second (00:00:01Z) formatted with +02:00 offset: must dedupe!
+        _ev(
+            "s-tz",
+            "2026-08-01T02:00:01+02:00",
+            "model.completed",
+            {"promptCache": {"lastCallUsage": {"input": 400, "output": 100}}},
+            cost=0.02,
+            runtime="openclaw",
+        ),
+    ]
+    out = build_spend_flow_slice(evs, days=7)
+    assert out["totals"]["calls"] == 1
+    assert out["totals"]["cost_usd"] == pytest.approx(0.02, abs=1e-9)
+    in_cats = _cat_map(out, "input")
+    assert "user_prompts" in in_cats
+    assert in_cats["user_prompts"]["tokens"] >= 150
+
+    # Missing timestamps must NOT collide and drop unrelated model.completed calls.
+    missing_ts = [
+        _ev(
+            "s-none-ts",
+            None,
+            "assistant",
+            {"role": "assistant", "usage": {"input_tokens": 100, "output_tokens": 20}},
+            cost=0.01,
+        ),
+        _ev(
+            "s-none-ts",
+            None,
+            "model.completed",
+            {"usage": {"input_tokens": 100, "output_tokens": 20}},
+            cost=0.01,
+        ),
+    ]
+    out_none = build_spend_flow_slice(missing_ts, days=7)
+    assert out_none["totals"]["calls"] == 2
+    assert out_none["totals"]["cost_usd"] == pytest.approx(0.02, abs=1e-9)
+
+
+def test_nested_message_role_case_insensitive_thinking_and_per_item_tool_calls():
+    sid = "claude_code:s-nested"
+    evs = [
+        _ev(
+            sid,
+            "2026-08-01T00:00:00Z",
+            "message",
+            {"message": {"role": "user", "content": "u" * 800}},
+            runtime="claude_code",
+        ),
+        _ev(
+            sid,
+            "2026-08-01T00:00:01Z",
+            "message",
+            {"message": {"role": "tool", "content": "r" * 800}},
+            runtime="claude_code",
+        ),
+        _ev(
+            sid,
+            "2026-08-01T00:00:02Z",
+            "THINKING",
+            {
+                "role": "assistant",
+                "content": "",
+                "extra": {"inputTokens": 1000, "outputTokens": 800},
+            },
+            cost=0.04,
+            runtime="claude_code",
+        ),
+        _ev(
+            sid,
+            "2026-08-01T00:00:03Z",
+            "tool_call",
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"name": "Bash", "arguments": {"cmd": "x" * 200}},
+                    {"name": "mcp__gh__list_prs", "arguments": {"repo": "y" * 200}},
+                ],
+            },
+            runtime="claude_code",
+        ),
+        _ev(
+            sid,
+            "2026-08-01T00:00:04Z",
+            "tool_call",
+            {
+                "role": "assistant",
+                "name": "mcp__slack__post",
+                "input": {"text": "z" * 200},
+            },
+            runtime="claude_code",
+        ),
+    ]
+    out = build_spend_flow_slice(evs, days=7)
+    in_cats = _cat_map(out, "input")
+    assert "user_prompts" in in_cats and in_cats["user_prompts"]["tokens"] >= 150
+    assert "tool_results" in in_cats and in_cats["tool_results"]["tokens"] >= 150
+    assert "prior_assistant" not in in_cats
+
+    out_cats = _cat_map(out, "output")
+    assert "thinking" in out_cats and out_cats["thinking"]["basis"] == "residual"
+    assert "builtin_tool_calls" in out_cats and out_cats["builtin_tool_calls"]["tokens"] > 0
+    assert "mcp_tool_calls" in out_cats and out_cats["mcp_tool_calls"]["tokens"] > out_cats["builtin_tool_calls"]["tokens"]
+
+
+def test_cache_only_usage_json_string_data_nested_model_and_whitespace_runtime():
+    import json
+
+    raw_data = json.dumps({
+        "_runtime": "claude_code",
+        "message": {
+            "role": "assistant",
+            "model": "claude-sonnet-4",
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 10000,
+            },
+        },
+    })
+    ev = {
+        "id": "e-cache-only",
+        "session_id": "claude_code:s-cache",
+        "ts": "2026-08-01T00:00:01Z",
+        "event_type": "assistant",
+        "model": "   ",
+        "runtime": "   ",
+        "cost_usd": None,
+        "data": raw_data,
+    }
+    out = build_spend_flow_slice([ev], days=7)
+    assert out["totals"]["calls"] == 1
+    assert out["totals"]["prompt_tokens"] == 10000
+    assert out["totals"]["cost_usd"] > 0
+    assert set(out["byRuntime"]) == {"claude_code"}
+
+
+def test_bool_and_nonfinite_numeric_guards_never_raise_or_fabricate():
+    inf_slice = build_spend_flow_slice([], days=float("inf"))
+    assert inf_slice["window_days"] == 7
+    bool_slice = build_spend_flow_slice([], days=True)
+    assert bool_slice["window_days"] == 7
+
+    evs = [
+        _ev(
+            "s-bad",
+            "2026-08-01T00:00:01Z",
+            "assistant",
+            {
+                "role": "assistant",
+                "usage": {
+                    "input_tokens": True,
+                    "output_tokens": float("inf"),
+                },
+            },
+            cost=True,
+        ),
+        _ev(
+            "s-good",
+            "2026-08-01T00:00:02Z",
+            "assistant",
+            {
+                "role": "assistant",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+            },
+            cost=0.05,
+        ),
+    ]
+    out = build_spend_flow_slice(evs, days=7)
+    assert out["totals"]["calls"] == 1
+    assert out["totals"]["cost_usd"] == pytest.approx(0.05, abs=1e-9)
+    assert out["totals"]["prompt_tokens"] == 100
+    assert out["totals"]["output_tokens"] == 50
+
+
+def test_spend_actions_days_guards_and_merge_spend_actions_none_actions():
+    from clawmetry.spend_flow import merge_spend_actions, spend_actions
+
+    s_bool = _slice_with_thinking(think_cost=6.0, out_cost=10.0, days=True)
+    s_neg = _slice_with_thinking(think_cost=6.0, out_cost=10.0, days=-5)
+    expected_monthly = round(6.0 * 0.5 * 30.0 / 7.0, 6)
+    acts_bool = spend_actions(s_bool)
+    acts_neg = spend_actions(s_neg)
+    assert len(acts_bool) == 1 and acts_bool[0]["data"]["window_days"] == 7
+    assert acts_bool[0]["savings_monthly_usd"] == pytest.approx(expected_monthly, abs=1e-6)
+    assert len(acts_neg) == 1 and acts_neg[0]["data"]["window_days"] == 7
+    assert acts_neg[0]["savings_monthly_usd"] == pytest.approx(expected_monthly, abs=1e-6)
+
+    eff = {
+        "actions": None,
+        "byRuntime": {"claude_code": {"actions": None}},
+    }
+    sf = _slice_with_thinking(6.0, 10.0)
+    sf["byRuntime"] = {"claude_code": _slice_with_thinking(6.0, 10.0)}
+    merged = merge_spend_actions(eff, sf)
+    assert [a["id"] for a in merged["actions"]] == ["thinking_trim"]
+    assert [a["id"] for a in merged["byRuntime"]["claude_code"]["actions"]] == ["thinking_trim"]
