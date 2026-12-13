@@ -8336,6 +8336,10 @@ def _cross_origin_write_blocked() -> bool:
 def _check_auth():
     """Require valid gateway token for all /api/* routes when GATEWAY_TOKEN is set."""
     from clawmetry.request_security import is_direct_loopback_request
+    from clawmetry import run_ingest_gate as _rig
+    # A verdict is only ever written by this function, further down. Drop
+    # anything already there, on every path, before any early return.
+    _rig.clear(request)
     # CSRF guard first: it applies to EVERY state-changing request, including
     # the loopback callers that skip the token check below and the paths
     # (auth-check, gateway config, fleet API) that return early from it.
@@ -8406,10 +8410,29 @@ def _check_auth():
         return
     # Trust direct loopback only: a rebound Host or a proxy needs credentials.
     if is_direct_loopback_request(request):
+        if _rig.is_run_path(request.path):
+            # Local callers need no credential, and a stale one is ignored.
+            # A VALID one is still recorded, so the route treats a local
+            # pusher holding an ingest key the same as a remote one.
+            _rig.check(request)
         return
+    # The custom run endpoints document two credentials of their own (the
+    # shared ingest token and a scoped ingest key). They are VERIFIED here,
+    # not waved through on a header being present. This sits after the
+    # loopback rule on purpose: a local caller that also sends a stale
+    # header keeps working exactly as before. A refusal is held until the
+    # gateway bearer has had its turn, so a valid bearer is not undone by
+    # an extra header either.
+    _run_refusal = None
+    if _rig.is_run_path(request.path):
+        _kind, _run_refusal = _rig.check(request)
+        if _kind:
+            return
     if not GATEWAY_TOKEN:
         if is_otlp:
             _otlp_note_refused(request.path)
+        if _run_refusal is not None:
+            return jsonify(_run_refusal[0]), _run_refusal[1]
         return jsonify(
             {
                 "error": "Gateway token not configured. Please set up your gateway token first.",
@@ -8423,6 +8446,8 @@ def _check_auth():
         return
     if is_otlp:
         _otlp_note_refused(request.path)
+    if _run_refusal is not None:
+        return jsonify(_run_refusal[0]), _run_refusal[1]
     return jsonify({"error": "Unauthorized", "authRequired": True}), 401
 
 

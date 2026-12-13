@@ -61,7 +61,9 @@ import hashlib
 import hmac
 import json
 import os
+import contextlib
 import secrets
+import threading
 import time
 from typing import Optional
 
@@ -220,6 +222,61 @@ def _read_store() -> dict:
         return data
     except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
         return {"version": 1, "keys": []}
+
+
+_STORE_GUARD = threading.RLock()
+
+
+@contextlib.contextmanager
+def _store_lock():
+    """Serialise one read-modify-write of the store.
+
+    ``create``, ``revoke`` and ``touch`` each read the whole document, change
+    it and replace the file. Unserialised, a ``touch`` that read the file a
+    moment before a ``revoke`` wrote it back afterwards and the revoked key
+    verified again. The thread lock covers one process; the advisory file
+    lock covers the dashboard, the daemon and the CLI against each other
+    where the platform has ``fcntl`` (elsewhere the thread lock still holds
+    and ``touch`` re-reads immediately before it writes).
+    """
+    with _STORE_GUARD:
+        handle = None
+        try:
+            try:
+                import fcntl
+                path = _store_path() + ".lock"
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                handle = os.open(path, os.O_CREAT | os.O_RDWR, _FILE_MODE)
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except Exception:
+                # No fcntl (Windows) or an unlockable filesystem: the thread
+                # lock is what remains. Never block a key operation on this.
+                if handle is not None:
+                    try:
+                        os.close(handle)
+                    except OSError:
+                        pass
+                    handle = None
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    os.close(handle)  # closing releases the flock
+                except OSError:
+                    pass
+
+
+def _serialised(fn):
+    """Run ``fn`` holding the store lock."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _store_lock():
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _write_store(doc: dict) -> None:
@@ -412,6 +469,7 @@ def _validate_ingest_policy(scope_list: list, origin_list: list) -> None:
             )
 
 
+@_serialised
 def create(name: str, scopes, origins, *, note: str = "") -> tuple:
     """Mint a key. Returns ``(record, plaintext_key)``.
 
@@ -460,6 +518,7 @@ def create(name: str, scopes, origins, *, note: str = "") -> tuple:
     return record, f"{KEY_PREFIX}_{key_id}_{wire_secret}"
 
 
+@_serialised
 def create_from_material(
     key_id: str,
     wire_secret: str,
@@ -535,6 +594,7 @@ def list_keys(*, include_revoked: bool = False) -> list:
     return rows
 
 
+@_serialised
 def revoke(key_id: str) -> bool:
     """Mark a key revoked. Returns False when no such live key exists.
 
@@ -604,17 +664,20 @@ def touch(key_id: str) -> None:
     polling once a second does not rewrite the file on every request.
     """
     try:
-        doc = _read_store()
-        now = int(time.time())
-        changed = False
-        for rec in doc["keys"]:
-            if rec.get("id") == key_id:
-                rec["use_count"] = int(rec.get("use_count") or 0) + 1
-                if rec.get("last_used_at") != now:
-                    rec["last_used_at"] = now
-                changed = True
-        if changed:
-            _write_store(doc)
+        with _store_lock():
+            doc = _read_store()
+            now = int(time.time())
+            changed = False
+            for rec in doc["keys"]:
+                # A revoked key is never written back as used: this pass
+                # must not be able to change anything about it.
+                if rec.get("id") == key_id and not rec.get("revoked_at"):
+                    if rec.get("last_used_at") != now:
+                        rec["use_count"] = int(rec.get("use_count") or 0) + 1
+                        rec["last_used_at"] = now
+                        changed = True
+            if changed:
+                _write_store(doc)
     except Exception:
         return
 
