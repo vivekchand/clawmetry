@@ -13,9 +13,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 # Disable auto-patching during test collection so we control activation
 os.environ["CLAWMETRY_NO_INTERCEPT"] = "1"
@@ -139,116 +138,110 @@ class TestCostParsing(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Interceptor response parsing
+# From a provider reply to the counters
 # ---------------------------------------------------------------------------
 
-class TestResponseParsing(unittest.TestCase):
-    def _parse(self, provider: str, body: bytes):
-        """Call interceptor._handle_response and return what it recorded."""
+_URLS = {
+    "anthropic": "https://api.anthropic.com/v1/messages",
+    "openai": "https://api.openai.com/v1/chat/completions",
+    "google": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent",
+}
+
+
+class _Captured(unittest.TestCase):
+    """Runs the capture path the patched clients run after a reply: read the
+    usage, record the call. Events go to a temp directory, never to the
+    developer's ``~/.clawmetry``."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env = patch.dict(os.environ, {"CLAWMETRY_HOME": self._tmp.name})
+        self._env.start()
+        from clawmetry import track
+        track.reset_stats()
+
+    def tearDown(self):
+        from clawmetry import track
+        track.reset_stats()
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def _record(self, provider: str, body: bytes, model=None):
         from clawmetry import interceptor
-        # Reset ledger for isolation
-        with interceptor._lock:
-            interceptor._ledger["calls"] = 0
-            interceptor._ledger["cost_usd"] = 0.0
-            interceptor._ledger["tokens_in"] = 0
-            interceptor._ledger["tokens_out"] = 0
-            interceptor._ledger["providers"] = {}
+        self.assertEqual(interceptor._detect_provider(_URLS[provider]), provider)
+        usage = interceptor._extract_tokens_from_response(body, provider)
+        interceptor._record_llm_call(provider, _URLS[provider], model, 5.0, 200, "requests", usage)
 
-        url_map = {
-            "anthropic": "https://api.anthropic.com/v1/messages",
-            "openai": "https://api.openai.com/v1/chat/completions",
-            "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
-        }
-        url = url_map.get(provider, f"https://api.{provider}.com/v1/chat")
-        interceptor._handle_response_sync(url, body)
+    def _stats(self):
+        from clawmetry.track import get_stats
+        return get_stats()
 
-        with interceptor._lock:
-            return dict(interceptor._ledger)
+    def _events(self):
+        path = os.path.join(self._tmp.name, "intercepted.jsonl")
+        if not os.path.isfile(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
 
+
+class TestResponseParsing(_Captured):
     def test_anthropic_tokens_recorded(self):
-        body = _make_anthropic_response("claude-3-5-sonnet-20241022", 1234, 456)
-        ledger = self._parse("anthropic", body)
-        self.assertEqual(ledger["calls"], 1)
-        self.assertEqual(ledger["tokens_in"], 1234)
-        self.assertEqual(ledger["tokens_out"], 456)
-        self.assertGreater(ledger["cost_usd"], 0)
+        self._record("anthropic", _make_anthropic_response("claude-3-5-sonnet-20241022", 1234, 456),
+                     model="claude-3-5-sonnet-20241022")
+        stats = self._stats()
+        self.assertEqual((stats["calls"], stats["input_tokens"], stats["output_tokens"]), (1, 1234, 456))
+        self.assertGreater(stats["cost_usd"], 0)
+        self.assertEqual(stats["priced_calls"], 1)
 
     def test_openai_tokens_recorded(self):
-        body = _make_openai_response("gpt-4o", 500, 200)
-        ledger = self._parse("openai", body)
-        self.assertEqual(ledger["calls"], 1)
-        self.assertEqual(ledger["tokens_in"], 500)
-        self.assertEqual(ledger["tokens_out"], 200)
+        self._record("openai", _make_openai_response("gpt-4o", 500, 200), model="gpt-4o")
+        stats = self._stats()
+        self.assertEqual((stats["calls"], stats["input_tokens"], stats["output_tokens"]), (1, 500, 200))
 
     def test_gemini_tokens_recorded(self):
-        body = _make_gemini_response(800, 300)
-        ledger = self._parse("gemini", body)
-        self.assertEqual(ledger["calls"], 1)
-        self.assertEqual(ledger["tokens_in"], 800)
-        self.assertEqual(ledger["tokens_out"], 300)
+        self._record("google", _make_gemini_response(800, 300), model="gemini-1.5-flash")
+        stats = self._stats()
+        self.assertEqual((stats["calls"], stats["input_tokens"], stats["output_tokens"]), (1, 800, 300))
 
-    def test_empty_response_ignored(self):
-        ledger = self._parse("anthropic", b"{}")
-        self.assertEqual(ledger["calls"], 0)
+    def test_a_reply_with_no_usage_is_a_call_with_unknown_usage_not_zero_cost(self):
+        for body in (b"{}", b"not-json"):
+            self._record("anthropic", body, model="claude-3-5-sonnet-20241022")
+        stats = self._stats()
+        self.assertEqual(stats["calls"], 2)
+        self.assertEqual(stats["usage_unreported_calls"], 2)
+        self.assertEqual((stats["priced_calls"], stats["unpriced_calls"]), (0, 2))
+        self.assertEqual(stats["cost_usd"], 0)
+        self.assertTrue(all("cost_usd" not in e and e["usage_reported"] is False
+                            for e in self._events()))
 
-    def test_non_json_response_ignored(self):
-        ledger = self._parse("anthropic", b"not-json")
-        self.assertEqual(ledger["calls"], 0)
-
-    def test_non_llm_url_ignored(self):
+    def test_non_llm_url_is_not_a_model_call(self):
         from clawmetry import interceptor
-        with interceptor._lock:
-            interceptor._ledger["calls"] = 0
-        body = _make_anthropic_response("claude-3-5-sonnet-20241022", 100, 50)
-        interceptor._handle_response_sync("https://example.com/api", body)
-        with interceptor._lock:
-            self.assertEqual(interceptor._ledger["calls"], 0)
+        self.assertFalse(interceptor._is_llm_url("https://example.com/api"))
+        self.assertEqual(self._stats()["calls"], 0)
 
 
-# ---------------------------------------------------------------------------
-# Accumulator totals (multiple calls)
-# ---------------------------------------------------------------------------
-
-class TestAccumulatorTotals(unittest.TestCase):
+class TestAccumulatorTotals(_Captured):
     def test_multiple_calls_accumulate(self):
-        from clawmetry import interceptor
-        with interceptor._lock:
-            interceptor._ledger["calls"] = 0
-            interceptor._ledger["cost_usd"] = 0.0
-            interceptor._ledger["tokens_in"] = 0
-            interceptor._ledger["tokens_out"] = 0
-            interceptor._ledger["providers"] = {}
-
         for _ in range(3):
-            body = _make_anthropic_response("claude-3-5-sonnet-20241022", 100, 50)
-            interceptor._handle_response_sync("https://api.anthropic.com/v1/messages", body)
-
-        with interceptor._lock:
-            self.assertEqual(interceptor._ledger["calls"], 3)
-            self.assertEqual(interceptor._ledger["tokens_in"], 300)
-            self.assertEqual(interceptor._ledger["tokens_out"], 150)
-            self.assertGreater(interceptor._ledger["cost_usd"], 0)
+            self._record("anthropic", _make_anthropic_response("claude-3-5-sonnet-20241022", 100, 50),
+                         model="claude-3-5-sonnet-20241022")
+        stats = self._stats()
+        self.assertEqual((stats["calls"], stats["input_tokens"], stats["output_tokens"]), (3, 300, 150))
+        self.assertGreater(stats["cost_usd"], 0)
 
     def test_multi_provider_accumulate(self):
-        from clawmetry import interceptor
-        with interceptor._lock:
-            interceptor._ledger["calls"] = 0
-            interceptor._ledger["providers"] = {}
+        self._record("anthropic", _make_anthropic_response("claude-3-5-sonnet-20241022", 100, 50),
+                     model="claude-3-5-sonnet-20241022")
+        self._record("openai", _make_openai_response("gpt-4o", 200, 80), model="gpt-4o")
+        self.assertEqual(self._stats()["calls"], 2)
+        self.assertEqual(sorted(e["provider"] for e in self._events()), ["anthropic", "openai"])
 
-        interceptor._handle_response_sync(
-            "https://api.anthropic.com/v1/messages",
-            _make_anthropic_response("claude-3-5-sonnet-20241022", 100, 50),
-        )
-        interceptor._handle_response_sync(
-            "https://api.openai.com/v1/chat/completions",
-            _make_openai_response("gpt-4o", 200, 80),
-        )
-
-        with interceptor._lock:
-            self.assertEqual(interceptor._ledger["calls"], 2)
-            providers = interceptor._ledger["providers"]
-            self.assertIn("anthropic", providers)
-            self.assertIn("openai", providers)
+    def test_reset_starts_again_from_zero(self):
+        self._record("openai", _make_openai_response("gpt-4o", 200, 80), model="gpt-4o")
+        from clawmetry import track
+        track.reset_stats()
+        self.assertEqual(self._stats()["calls"], 0)
 
 
 # ---------------------------------------------------------------------------
@@ -285,27 +278,24 @@ class TestTrackModule(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestGracefulDegradation(unittest.TestCase):
-    def test_patch_all_without_httpx_does_not_raise(self):
-        """patch_all() should not raise if httpx is absent."""
+    """A missing HTTP library is reported as not patched and never raises."""
+
+    def _without(self, library, patcher_name, flag):
         from clawmetry import interceptor
-        # Temporarily hide httpx
-        with patch.dict(sys.modules, {"httpx": None}):
-            try:
-                # Reset patch state so patch_all runs
-                interceptor._patched["httpx"] = False
-                interceptor._patch_httpx()
-            except Exception as e:
-                self.fail(f"_patch_httpx raised without httpx: {e}")
+        was = getattr(interceptor, flag)
+        setattr(interceptor, flag, False)
+        try:
+            with patch.dict(sys.modules, {library: None}):
+                self.assertIs(getattr(interceptor, patcher_name)(), False)
+            self.assertIs(getattr(interceptor, flag), False)
+        finally:
+            setattr(interceptor, flag, was)
+
+    def test_patch_all_without_httpx_does_not_raise(self):
+        self._without("httpx", "_patch_httpx", "_patched_httpx")
 
     def test_patch_all_without_requests_does_not_raise(self):
-        """patch_all() should not raise if requests is absent."""
-        from clawmetry import interceptor
-        with patch.dict(sys.modules, {"requests": None}):
-            try:
-                interceptor._patched["requests"] = False
-                interceptor._patch_requests()
-            except Exception as e:
-                self.fail(f"_patch_requests raised without requests: {e}")
+        self._without("requests", "_patch_requests", "_patched_requests")
 
 
 if __name__ == "__main__":
