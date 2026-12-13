@@ -1315,11 +1315,8 @@ jobs:
             tests/test_outcome_trend.py \
             tests/test_otel_export_sessions_shape.py \
             tests/test_custom_run_contract.py \
-<<<<<<< HEAD
             tests/test_run_ingest_credentials.py \
-=======
             tests/test_documented_api_examples.py \
->>>>>>> origin/main
             tests/test_otel_exporter_backlog.py \
             tests/test_otel_exporter_spans.py \
             tests/test_otel_export.py \
