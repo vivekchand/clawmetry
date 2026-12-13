@@ -57,9 +57,12 @@ def _check_schedule_owner():
     if runtime and runtime != "openclaw":
         return jsonify({"ok": False, "runtime": runtime,
                         "error": "This endpoint cannot manage schedules for this runtime. No schedule was changed."}), 501
-    job_id = body["jobId"] if "jobId" in body else (request.view_args or {}).get("job_id")
-    if "jobId" in body and not isinstance(job_id, str):
+    path_id = (request.view_args or {}).get("job_id")
+    if "jobId" in body and not isinstance(body["jobId"], str):
         return jsonify({"error": "The schedule identifier must be text."}), 400
+    if path_id is not None and "jobId" in body and body["jobId"] != path_id:
+        return jsonify({"error": "The schedule identifier must match the requested path."}), 400
+    job_id = path_id if path_id is not None else body.get("jobId")
     if not job_id:  # creation and the explicitly OpenClaw bulk operation
         return None
     if not isinstance(job_id, str):

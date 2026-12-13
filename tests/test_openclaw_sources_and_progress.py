@@ -448,3 +448,32 @@ def test_replay_session_turn_is_independent_of_rotating_history_file_order(sourc
         sync.sync_sessions({"api_key": "test", "node_id": "test"}, state, {"sessions_dir": str(legacy)})
         state = json.loads(json.dumps(state))
     assert set(visited) == {"first", "openclaw-agent~research~second"}
+
+
+@pytest.mark.parametrize("shape", ["v3", "legacy"])
+@pytest.mark.parametrize("native_format", ["milliseconds", "seconds", "offset"])
+def test_native_local_event_timestamp_is_queryable_in_the_current_iso_window(tmp_path, monkeypatch, shape, native_format):
+    from datetime import datetime, timedelta, timezone
+    from clawmetry import local_store
+    now = datetime.now(timezone.utc)
+    native = (int(now.timestamp() * 1000) if native_format == "milliseconds" else
+              int(now.timestamp()) if native_format == "seconds" else
+              now.astimezone(timezone(timedelta(hours=2))).isoformat())
+    event = {"id": "owned-current-event", "type": "message" if shape == "v3" else "model.completed",
+             "timestamp": native, "message": {"role": "assistant", "content": "authored local fixture"},
+             "data": {"completionText": "authored local fixture"}}
+    monkeypatch.setattr(local_store, "DB_PATH", tmp_path / "isolated.duckdb")
+    store = local_store.LocalStore()
+    monkeypatch.setattr(local_store, "get_store", lambda: store)
+    try:
+        sync._local_ingest_session_batch([event], "owned-session.jsonl", "owned-node", None)
+        store.flush()
+        rows = store.query_events(session_id="owned-session",
+            since=(now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            until=(now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"))
+        assert len(rows) == 1
+        assert rows[0]["ts"].endswith("Z")
+        assert datetime.fromisoformat(rows[0]["ts"].replace("Z", "+00:00")).utcoffset() == timedelta(0)
+        assert rows[0]["data"]["timestamp"] == native
+    finally:
+        store.stop(flush=False)
