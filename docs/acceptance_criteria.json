@@ -3365,6 +3365,12 @@
       "doc": "Promise repair",
       "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
       "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Use durable incremental continuation or fair complete pagination. Cross both limits, append more activity, rotate/restart and show newest events locally and in cloud without losing or double-counting history. Increasing a fixed cap is insufficient."
+    },
+    {
+      "id": "AC-PROM-005.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Preserve per-response model, provider, usage and cache semantics; value each call and reconcile event/model/hour/session totals. Include thinking-only turns, replay, unknown rates and historical repair provenance."
     }
   ]
 }
