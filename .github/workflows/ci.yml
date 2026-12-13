@@ -1224,6 +1224,8 @@ jobs:
           tests/test_node_activity_frontend.py
       - name: Verify shared secret redaction and its persistence boundary
         run: python3 -m pytest tests/test_redaction.py -q --tb=short
+      - name: Organisation key imports preserve legacy ciphertext and reject passphrases
+        run: python3 -m pytest tests/test_org_key.py tests/test_org_key_import_admission.py -q --tb=short
       - name: Run MOAT verifier suite
         run: |
           # Phase 4 open-core move (#2335) deleted the 9 paid runtime

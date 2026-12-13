@@ -6294,13 +6294,16 @@ def _cmd_team(args) -> None:
         return
 
     if action == "set":
-        key = _read_secret_arg(
-            getattr(args, "file", None),
-            prompt="Paste your organisation key: ",
-        )
-        if not key:
-            print("No key provided.")
-            raise SystemExit(1)
+        try:
+            key = _ok.accept_imported_key(_read_secret_arg(
+                getattr(args, "file", None),
+                prompt="Paste your encoded organisation key: ",
+            ))
+        except Exception:
+            message = "Use an encoded organisation key created by ClawMetry."
+            _emit({"action": "set", "ok": False, "error": message},
+                  [message, "Ask your administrator for the key from clawmetry team key create."])
+            raise SystemExit(1) from None
         prev = _ok.get(cfg)
         if prev and _ok.fingerprint(prev) != _ok.fingerprint(key) \
                 and not getattr(args, "force", False):
@@ -6337,18 +6340,24 @@ def _cmd_team(args) -> None:
 
 
 def _read_secret_arg(path, prompt: str) -> str:
-    """Read a secret from a file, from stdin, or from an interactive prompt.
+    """Read a bounded encoded organisation key from file, stdin or prompt.
 
     Never from argv. `clawmetry license --file` exists for the same reason:
     a token on the command line is a token in shell history and in `ps`.
     """
     import sys as _sys
 
+    def bounded_read(stream):
+        value = stream.read(129)
+        if len(value) > 128:
+            raise ValueError("Encoded organisation key input is too long")
+        return value.strip()
+
     if path:
         with open(os.path.expanduser(str(path)), "r", encoding="utf-8") as fh:
-            return fh.read().strip()
+            return bounded_read(fh)
     if not _sys.stdin.isatty():
-        return _sys.stdin.read().strip()
+        return bounded_read(_sys.stdin)
     try:
         import getpass as _gp
 
@@ -9236,7 +9245,7 @@ def main() -> None:
         default=None,
         metavar="PATH",
         help=(
-            "For 'set', read the key from PATH. The key is not accepted as a command-line "
+            "For 'set', read the encoded organisation key from PATH. Passphrases are not accepted. The key is not accepted as a command-line "
             "argument. This keeps it out of shell history and process listings. Without `--file`, "
             "read from stdin or use a prompt that hides the key."
         ),
