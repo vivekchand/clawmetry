@@ -357,10 +357,23 @@ def _coerce_args(shape: str, raw: dict) -> dict:
         sid = raw.get("session_id")
         if not sid:
             raise ValueError("replay_events shape requires session_id")
-        return {
+        args = {
             "session_id": sid,
             "limit": _safe_int(raw.get("limit"), default=2000, lo=1, hi=10000),
+            "after_ts": None,
+            "after_span_id": None,
         }
+        if raw.get("after_ts") is not None or raw.get("after_span_id") is not None:
+            try:
+                import math
+                stamp = float(raw["after_ts"])
+                span = raw["after_span_id"]
+                if not math.isfinite(stamp) or not isinstance(span, str) or not span or len(span) > 4096:
+                    raise ValueError("Invalid replay continuation")
+            except (KeyError, ValueError, TypeError):
+                raise ValueError("Invalid replay continuation") from None
+            args.update(after_ts=stamp, after_span_id=span)
+        return args
     if shape == "session_context":
         sid = raw.get("session_id")
         if not sid:
@@ -453,7 +466,7 @@ def _dispatch(shape: str, args: dict) -> dict:
     store = _store()
     if shape == "health":
         body = store.health()
-    elif shape in ("application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events"):
+    elif shape in ("application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events", "replay_events"):
         # These return a dict directly (nodes/edges/count for agent_graph,
         # rows/has_more/next_before_ts for transcript_page), not a list, so
         # pass them through like health rather than wrapping in {"rows": ...}.
@@ -1136,6 +1149,8 @@ _DAEMON_METHODS = frozenset({
     # was never added — so on daemon installs the replay tree silently came
     # back empty. Same failure mode as the query_cache_metrics drive-by below.
     "query_replay_events",
+    "query_replay_page",
+    "query_replay_presence",
     "reclassify_session_outcome",
     # Issue #1619 Phase 1: LLM-as-judge eval surface. Reads + the persist
     # write all go via the daemon (writer-lock owner) so the dashboard

@@ -3,5 +3,13 @@
   "_shape": "replay_events",
   "_via": "<volatile>",
   "count": 0,
+  "coverage": {
+    "byte_limit": 4194304,
+    "content_complete": true,
+    "scope": "page",
+    "withheld_rows": 0
+  },
+  "has_more": false,
+  "next_cursor": null,
   "rows": []
 }

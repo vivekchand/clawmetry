@@ -2049,5 +2049,6 @@
   "tracing.application_scope": "Showing this application’s recorded requests. Model usage appears only when supplied. Process controls and runtime files need a separate integration.",
   "runtime.your_applications": "Your applications",
   "tracing.detail_unavailable": "This trace is not available for the selected application or recent sync. Refresh the trace list to choose an available request.",
-  "runtime.all_sources": "All sources"
+  "runtime.all_sources": "All sources",
+  "trail.tree_content_partial": "Some event content could not be captured or safely shown. This page is incomplete."
 }

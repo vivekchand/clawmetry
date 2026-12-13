@@ -1277,6 +1277,9 @@ jobs:
             tests/test_cron_runtime_identity.py \
             tests/test_openclaw_control_context.py \
             tests/test_openclaw_replay_events.py \
+            tests/test_replay_privacy_pages.py \
+            tests/test_replay_page_render.py \
+            tests/test_replay_tree_endpoint.py \
             tests/test_capability_gaps.py \
             tests/test_quality_sessions_per_runtime_limit.py \
             tests/test_quality_signals_contract.py \

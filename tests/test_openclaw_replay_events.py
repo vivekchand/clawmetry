@@ -627,9 +627,12 @@ def test_replay_http_next_cursor_retrieves_tail_from_duckdb(store, monkeypatch):
     app = Flask(__name__)
     app.register_blueprint(bp_sessions)
     first = app.test_client().get("/api/replay-tree/many").get_json()
-    assert first["row_count"] == _REPLAY_TREE_MAX_EVENTS and first["has_more"]
+    assert 0 < first["row_count"] <= _REPLAY_TREE_MAX_EVENTS and first["has_more"]
+    assert len(json.dumps(first).encode()) <= 4 * 1024 * 1024
     second = app.test_client().get("/api/replay-tree/many", query_string=first["next_cursor"]).get_json()
-    assert second["row_count"] == 10 and not second["has_more"]
+    assert second["row_count"] + first["row_count"] == len(rows) and not second["has_more"]
+    seen = [item["span_id"] for page in (first, second) for turn in page["turns"] for item in turn["events"]]
+    assert seen == [row["span_id"] for row in rows]
     assert second["next_cursor"] is None
     assert app.test_client().get("/api/replay-tree/many?after_ts=nan&after_span_id=x").status_code == 400
 

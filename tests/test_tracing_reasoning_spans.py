@@ -148,7 +148,8 @@ def test_replay_thinking_rows_reshape():
     ]
     import routes.local_query as LQ
     orig = LQ.local_store_via_daemon
-    LQ.local_store_via_daemon = lambda method, **kw: rows if method == "query_replay_events" else None
+    LQ.local_store_via_daemon = lambda method, **kw: {"rows": rows, "has_more": False,
+        "coverage": {"content_complete": True}} if method == "query_replay_page" else None
     try:
         out = T._replay_thinking_rows("codex:abc")
     finally:
@@ -156,6 +157,23 @@ def test_replay_thinking_rows_reshape():
     assert len(out) == 1
     assert out[0]["event_type"] == "thinking"
     assert out[0]["data"]["content"] == "from replay"
+
+
+def test_reasoning_replay_page_does_not_claim_complete_history(client, monkeypatch):
+    import routes.local_query as local_query
+    import routes.trail as trail
+    rows = [r for r in _family_rows() if r["event_type"] != "thinking"]
+    monkeypatch.setattr(T, "_events_for", lambda **kw: rows)
+    monkeypatch.setattr(T, "hide_clawmetry_session", lambda sid: False)
+    monkeypatch.setattr(trail, "coverage_for_runtime", lambda runtime: {"reasoning": "full"})
+    monkeypatch.setattr(local_query, "local_store_via_daemon", lambda method, **kwargs:
+        {"rows": [{"kind": "thinking", "span_id": "replay-owned", "ts": 1,
+                   "payload": {"text": "owned reasoning"}}],
+         "has_more": True, "coverage": {"content_complete": True}}
+        if method == "query_replay_page" else None)
+    body = client.get("/api/trace/codex:abc").get_json()
+    assert body["reasoning"]["coverage"] == "partial"
+    assert "page" in body["reasoning"]["note"]
 
 
 @pytest.fixture()
