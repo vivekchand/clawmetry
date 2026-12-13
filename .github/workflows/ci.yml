@@ -1101,6 +1101,13 @@ jobs:
         timeout-minutes: 3
         run: python3 -m pytest tests/test_desktop_notify_clickable.py -q --tb=short
 
+      - name: Quality outcome correlation (pure, supported Python versions)
+        timeout-minutes: 2
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_signals_contract.py tests/test_quality_tool_correlation.py
+          -q --tb=short
+
       - name: Assistant Windows process-tree cancellation
         if: runner.os == 'Windows'
         timeout-minutes: 3
@@ -1289,6 +1296,7 @@ jobs:
             tests/test_capability_gaps.py \
             tests/test_quality_sessions_per_runtime_limit.py \
             tests/test_quality_signals_contract.py \
+            tests/test_quality_tool_correlation.py \
             tests/test_quality_runtime_conformance.py \
             tests/test_cohort_compare.py \
             tests/test_agentops_scorecard.py \

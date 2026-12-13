@@ -100,6 +100,8 @@ class NormalizedEvent:
     benign_error: bool = False
     raw_type: str = ""
     session_id: str = ""
+    tool_call_id: str = ""
+    tool_call_id_reported: bool = False
 
     @property
     def is_assistant(self) -> bool:
@@ -224,15 +226,50 @@ def _input_of(tc: dict[str, Any]) -> dict:
     return {}
 
 
-def _tool_calls_of(data: dict[str, Any]) -> list[tuple[str, dict]]:
-    """[(tool_name, input), ...] across BOTH dialects.
+def _identity_of(data: dict, keys: tuple[str, ...]) -> tuple[str, bool]:
+    """Keep exact bounded native references; invalid presence is not absence."""
+    values = [data[key] for key in keys if key in data]
+    if not values:
+        return "", False
+    try:
+        if any(type(value) is not str or not value
+               or len(value) > 256 or len(value.encode("utf-8")) > 256
+               for value in values):
+            return "", True
+    except UnicodeError:
+        return "", True
+    return (values[0] if all(value == values[0] for value in values) else ""), True
+
+
+_RESULT_ID_KEYS = ("tool_call_id", "tool_use_id", "call_id", "toolCallId", "toolUseId")
+_CALL_ID_KEYS = ("id",) + _RESULT_ID_KEYS
+
+
+def _merge_identities(one, two):
+    if not one[1]:
+        return two
+    if not two[1]:
+        return one
+    return (one[0] if one[0] and one[0] == two[0] else ""), True
+
+
+def _envelope_identity_of(data, keys):
+    extra = data.get("extra")
+    return _merge_identities(
+        _identity_of(data, keys),
+        _identity_of(extra, _RESULT_ID_KEYS) if isinstance(extra, dict) else ("", False),
+    )
+
+
+def _tool_call_records_of(data: dict[str, Any]) -> list[tuple[str, dict, str, bool]]:
+    """Name, input and native reference observations across both dialects.
 
     This is the function whose family-shape blindness caused the audit. It now
     reads, in order: the family ``data.tool_calls[]`` list, the family
     ``data.tool_name`` scalar, the OpenClaw v3 flat ``data.name`` + ``input``,
     and the Anthropic block list under ``data.message.content[]``.
     """
-    out: list[tuple[str, dict]] = []
+    out: list[tuple[str, dict, str, bool]] = []
     if not isinstance(data, dict):
         return out
 
@@ -248,27 +285,35 @@ def _tool_calls_of(data: dict[str, Any]) -> list[tuple[str, dict]]:
     if isinstance(tcs, list):
         for tc in tcs:
             if isinstance(tc, dict):
+                identity, reported = _envelope_identity_of(tc, _CALL_ID_KEYS)
                 # OpenAI chat-completions nests the call one level down:
                 # {"type": "function", "function": {"name", "arguments"}}.
                 # hermes / kimi / devin / picoclaw / openworker write it that
                 # way; reading only the top level lost even the tool NAME.
                 fn = tc.get("function")
                 if not tc.get("name") and isinstance(fn, dict):
+                    inner_id, inner_reported = _envelope_identity_of(fn, _CALL_ID_KEYS)
+                    if inner_reported:
+                        if reported and (not inner_id or inner_id != identity):
+                            identity = ""
+                        elif not reported:
+                            identity = inner_id
+                        reported = True
                     tc = fn
                 name = str(tc.get("name") or "").strip()
-                out.append((name, _input_of(tc)))
+                out.append((name, _input_of(tc), identity, reported))
     if out:
         return out
 
     # OpenClaw v3 flat: {"name": "read_file", "input": {...}}
     name = data.get("name")
     if isinstance(name, str) and name:
-        return [(name.strip(), _input_of(data))]
+        return [(name.strip(), _input_of(data), *_envelope_identity_of(data, _CALL_ID_KEYS))]
 
     # family scalar fallback (preserve any input/arguments on data)
     tn = data.get("tool_name")
     if isinstance(tn, str) and tn.strip():
-        return [(tn.strip(), _input_of(data))]
+        return [(tn.strip(), _input_of(data), *_envelope_identity_of(data, _CALL_ID_KEYS))]
 
     # Anthropic block list (nested under message.content or top-level content)
     block_lists: list[Any] = []
@@ -280,10 +325,37 @@ def _tool_calls_of(data: dict[str, Any]) -> list[tuple[str, dict]]:
     for blocks in block_lists:
         for blk in blocks:
             if isinstance(blk, dict) and blk.get("type") in ("tool_use", "tool_call"):
-                out.append((str(blk.get("name") or "").strip(), _input_of(blk)))
+                out.append((str(blk.get("name") or "").strip(), _input_of(blk),
+                            *_envelope_identity_of(blk, _CALL_ID_KEYS)))
         if out:
             break
     return out
+
+
+def _tool_calls_of(data: dict[str, Any]) -> list[tuple[str, dict]]:
+    """Compatibility projection of the dialect reader's name/input pairs."""
+    return [(name, ipt) for name, ipt, _, _ in _tool_call_records_of(data)]
+
+
+def _result_identity_of(data: dict) -> tuple[str, bool, dict | None]:
+    """A result's own event id is not an invocation reference."""
+    identity, reported = _envelope_identity_of(data, _RESULT_ID_KEYS)
+    msg = data.get("message")
+    blocks = msg.get("content") if isinstance(msg, dict) else data.get("content")
+    results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(blocks, list) else []
+    if len(results) > 1:
+        return "", True, None
+    if results:
+        block = results[0]
+        inner_id, inner_reported = _envelope_identity_of(block, _RESULT_ID_KEYS)
+        if inner_reported:
+            if reported and (not inner_id or inner_id != identity):
+                return "", True, block
+            if not reported:
+                identity = inner_id
+            reported = True
+        return identity, reported, block
+    return identity, reported, None
 
 
 def _opt_bool(v: Any) -> bool | None:
@@ -292,10 +364,10 @@ def _opt_bool(v: Any) -> bool | None:
         return None
     if isinstance(v, bool):
         return v
-    if isinstance(v, (int, float)):
-        if not math.isfinite(float(v)):
-            return None
+    if isinstance(v, int):
         return bool(v)
+    if isinstance(v, float):
+        return bool(v) if math.isfinite(v) else None
     if isinstance(v, str):
         s = v.strip().lower()
         if s in ("true", "1", "yes"):
@@ -373,9 +445,9 @@ def normalize_events(rows: Iterable[dict[str, Any]] | None) -> list[NormalizedEv
         # the assumption that made the previous detector blind, and skipping
         # this promotion would rebuild the same blind spot facing the other
         # dialect.
-        calls: list[tuple[str, dict]] = []
+        calls: list[tuple[str, dict, str, bool]] = []
         if kind in ("tool_call", "message"):
-            calls = _tool_calls_of(data)
+            calls = _tool_call_records_of(data)
             if any(c[0] for c in calls) and kind == "message":
                 kind = "tool_call"
 
@@ -388,10 +460,14 @@ def normalize_events(rows: Iterable[dict[str, Any]] | None) -> list[NormalizedEv
         ts = _epoch(r.get("ts"))
         text = _text_of(data)
         sid = str(r.get("session_id") or "")
+        result_id, result_reported, result_block = _result_identity_of(data) if kind == "tool_result" else ("", False, None)
+        if result_block is not None and is_err is None:
+            is_err, block_benign = _error_of(result_block)
+            benign = benign or block_benign
 
         if kind == "tool_call" and len(calls) > 1:
             named_calls = [c for c in calls if c[0]] or calls
-            for idx, (name, ipt) in enumerate(named_calls):
+            for idx, (name, ipt, call_id, reported) in enumerate(named_calls):
                 out.append(NormalizedEvent(
                     kind=kind,
                     ts=ts,
@@ -403,9 +479,11 @@ def normalize_events(rows: Iterable[dict[str, Any]] | None) -> list[NormalizedEv
                     benign_error=benign,
                     raw_type=raw_type,
                     session_id=sid,
+                    tool_call_id=call_id,
+                    tool_call_id_reported=reported,
                 ))
         else:
-            name, ipt = calls[0] if calls else ("", {})
+            name, ipt, call_id, reported = calls[0] if calls else ("", {}, "", False)
             if kind == "tool_result" and not name:
                 name = str(data.get("tool_name") or data.get("name") or "").strip()
             out.append(NormalizedEvent(
@@ -419,6 +497,8 @@ def normalize_events(rows: Iterable[dict[str, Any]] | None) -> list[NormalizedEv
                 benign_error=benign,
                 raw_type=raw_type,
                 session_id=sid,
+                tool_call_id=result_id if kind == "tool_result" else call_id,
+                tool_call_id_reported=result_reported if kind == "tool_result" else reported,
             ))
     out.sort(key=lambda e: (e.ts is None, e.ts or 0.0))
     return out
@@ -608,6 +688,98 @@ def _nonneg_float(v: Any, default: float) -> float:
     return f if math.isfinite(f) and f >= 0 else default
 
 
+def _effective_session_scope(events, session_id="") -> Callable[[NormalizedEvent], str | None]:
+    """Use one ownership rule for outcome joins and repeated-input groups."""
+    scopes = {e.session_id for e in events if e.session_id}
+    fallback = session_id if not scopes or scopes == {session_id} else None
+
+    def scope(e):
+        return e.session_id or fallback
+
+    return scope
+
+
+def _tool_outcomes_by_call(events, *, session_id="") -> dict[int, NormalizedEvent]:
+    """Unique session-scoped outcomes; uncertainty cannot establish failure.
+
+    Keys are in-memory call object identities, not invented native identifiers.
+    Explicit references never fall back to temporal inference. Legacy inference
+    requires a unique outstanding call and consumes each result once.
+    """
+    scope = _effective_session_scope(events, session_id)
+
+    def reported(e):
+        return e.tool_call_id_reported or bool(e.tool_call_id)
+
+    # Stable input order within one timestamp is not native execution order.
+    # See the entire cohort before assigning an anonymous result, including a
+    # call listed after that result at the same instant.
+    cohort_calls = {}
+    for e in events:
+        if e.kind == "tool_call" and scope(e) is not None:
+            cohort_calls.setdefault((scope(e), e.ts), []).append(e)
+    calls, results = {}, {}
+    for e in events:
+        if e.kind not in ("tool_call", "tool_result") or scope(e) is None:
+            continue
+        if reported(e) and e.tool_call_id:
+            bucket = calls if e.kind == "tool_call" else results
+            bucket.setdefault((scope(e), e.tool_call_id), []).append(e)
+
+    matches, result_calls = {}, {}
+    for key, group in calls.items():
+        outcomes = results.get(key, ())
+        if len(group) != 1 or len(outcomes) != 1:
+            continue
+        call, res = group[0], outcomes[0]
+        if call.tool_name and res.tool_name and call.tool_name != res.tool_name:
+            continue
+        matches[id(call)] = res
+        result_calls[id(res)] = call
+
+    # Anonymous overlapping outcomes cannot prove which invocation completed.
+    # Do not infer a drained queue from receipt counts: duplicates or missing
+    # receipts could otherwise lend an old failure to a later call. Explicit
+    # unique matches above remain usable independently of this uncertainty.
+    pending, ambiguous = {}, set()
+    for e in events:
+        owner = scope(e)
+        if owner is None or e.kind not in ("tool_call", "tool_result"):
+            continue
+        active = pending.setdefault(owner, {})
+        # Introduce every call in this timestamp cohort before ANY result in
+        # it. An exact retirement earlier in the row order cannot establish
+        # that a same-time anonymous invocation started afterward.
+        for call in cohort_calls.pop((owner, e.ts), ()):
+            if active:
+                ambiguous.add(owner)
+            active[id(call)] = call
+        if e.kind == "tool_call":
+            continue
+        exact_call = result_calls.get(id(e))
+        if exact_call is not None:
+            active.pop(id(exact_call), None)
+        elif reported(e):
+            # Unknown/malformed/mismatched explicit reference is not a legacy
+            # receipt, even when a call happens to have a nearby timestamp.
+            continue
+        elif active:
+            if len(active) == 1 and owner not in ambiguous:
+                call = next(iter(active.values()))
+                if reported(call):
+                    continue
+                if call.tool_name and e.tool_name and call.tool_name != e.tool_name:
+                    continue
+                if call.ts is not None and e.ts is not None and e.ts > call.ts:
+                    matches[id(call)] = e
+                    active.clear()
+                else:
+                    ambiguous.add(owner)
+            else:
+                ambiguous.add(owner)
+    return matches
+
+
 def _sig_tool_error_rate(events, *, runtime, thresholds, session_id) -> Verdict | None:
     """Real (non-benign) tool failure rate above this runtime's own normal.
 
@@ -657,23 +829,14 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
         return None
     limit = _pos_int(thresholds.get("thrash_repeats", 4), 4)
 
-    # Pair each call with the result that follows it, so "repeated AND failing"
-    # is provable rather than assumed. Binary search over the sorted result
-    # timestamps: a linear rescan per call is O(calls x results), which on a
-    # long session is tens of thousands of comparisons inside the ingest pass.
-    import bisect
-    results = [e for e in events if e.kind == "tool_result" and e.ts is not None]
-    result_ts = [r.ts for r in results]
+    outcomes = _tool_outcomes_by_call(events, session_id=session_id)
+    scope = _effective_session_scope(events, session_id)
 
-    def _next_result(after_ts):
-        if after_ts is None or not results:
-            return None
-        i = bisect.bisect_left(result_ts, after_ts)
-        return results[i] if i < len(results) else None
-
-    by_digest: dict[str, list[NormalizedEvent]] = {}
+    by_digest: dict[tuple[str, str], list[NormalizedEvent]] = {}
     for c in calls:
-        by_digest.setdefault(c.input_digest, []).append(c)
+        owner = scope(c)
+        if owner is not None:
+            by_digest.setdefault((owner, c.input_digest), []).append(c)
 
     # Check every candidate group >= limit so a benign high-count polling loop
     # never masks a genuinely failing thrash loop on another digest.
@@ -684,17 +847,19 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
         return None
     candidates.sort(key=lambda item: -len(item[1]))
 
-    best: tuple[int, int, str, list[NormalizedEvent], list[dict[str, Any]]] | None = None
+    best: tuple[int, int, tuple[str, str], list[NormalizedEvent], list[dict[str, Any]]] | None = None
     for k, group in candidates:
         failing = 0
-        exhibits: list[dict[str, Any]] = []
-        for i, c in enumerate(group):
-            res = _next_result(c.ts)
+        failures: list[dict[str, Any]] = []
+        successes: list[dict[str, Any]] = []
+        for c in group:
+            res = outcomes.get(id(c))
             errored = bool(res and res.is_error and not res.benign_error)
             if errored:
                 failing += 1
-            if i < 12:
-                exhibits.append({
+            evidence = failures if errored else successes
+            if res is not None and res.is_error is not None and len(evidence) < 12:
+                evidence.append({
                     "ts":      c.ts,
                     "tool":    c.tool_name,
                     "file":    c.file_path,
@@ -704,12 +869,13 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
         # formatter run). Require that the repetition is actually going wrong.
         if failing < 2:
             continue
+        exhibits = failures + successes[:12 - len(failures)]
         cand = (len(group), failing, k, group, exhibits)
         if best is None or (cand[0], cand[1]) > (best[0], best[1]):
             best = cand
     if best is None:
         return None
-    _, failing, worst_key, worst, exhibits = best
+    _, failing, (worst_scope, worst_key), worst, exhibits = best
     return Verdict(
         name="tool_thrash",
         runtime=runtime,
@@ -722,7 +888,7 @@ def _sig_tool_thrash(events, *, runtime, thresholds, session_id) -> Verdict | No
                    "source": thresholds.get("_source", "cold-start default")},
         window={"events_examined": len(events), "tool_calls": len(calls)},
         exhibits=exhibits,
-        session_id=session_id,
+        session_id=worst_scope or session_id,
     )
 
 
