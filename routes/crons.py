@@ -32,6 +32,7 @@ from datetime import datetime
 
 from flask import Blueprint, jsonify, request
 from clawmetry.config import is_local_store_read_enabled
+import clawmetry.sync as _sync
 
 bp_crons = Blueprint('crons', __name__)
 
@@ -68,10 +69,9 @@ def _check_schedule_owner():
     if not isinstance(job_id, str):
         return jsonify({"error": "The schedule identifier must be text."}), 400
     from clawmetry.openclaw_schedule_identity import check_schedule_owner
-    from clawmetry.sync import run_openclaw_cron
     refusal = check_schedule_owner(
         job_id, runtime, lambda **kw: _ls_call("query_crons", **kw),
-        lambda: run_openclaw_cron("list", ["--all"], timeout=20))
+        lambda: _sync.run_openclaw_cron("list", ["--all"], timeout=20))
     if refusal:
         return jsonify({"error": refusal[0]}), refusal[1]
     return None
@@ -92,8 +92,7 @@ def _check_schedule_owner():
 def _schedule_to_cron_cli_args(schedule):
     """Thin wrapper over the canonical translator in clawmetry.sync so the
     daemon relay action and these HTTP handlers share one implementation."""
-    from clawmetry.sync import cron_schedule_to_cli_args
-    return cron_schedule_to_cli_args(schedule)
+    return _sync.cron_schedule_to_cli_args(schedule)
 
 
 def _cron_cli_response(res, success_msg):
@@ -644,13 +643,12 @@ def api_cron_fix():
     # Fire-and-forget dispatch on a daemon thread so the dashboard isn't
     # blocked on the agent turn. The agent's session shows up live in Brain.
     import threading, subprocess, os
-    from clawmetry.sync import _get_openclaw_dir, _resolve_openclaw_bin
     from clawmetry.openclaw_control_context import REFUSAL_MESSAGE, UnqualifiedControlContext, native_control_context
     try:
-        _, native_env = native_control_context(_get_openclaw_dir())
+        _, native_env = native_control_context(_sync._get_openclaw_dir())
     except UnqualifiedControlContext:
         return jsonify({"ok": False, "error": REFUSAL_MESSAGE}), 409
-    binp = _resolve_openclaw_bin()
+    binp = _sync._resolve_openclaw_bin()
     if not binp:
         return jsonify({"ok": False,
                         "error": "openclaw CLI not found on this machine"}), 502
@@ -694,8 +692,7 @@ def api_cron_run():
         return jsonify(
             {"error": "Auto-pause active: refusing new session starts", "paused": True}
         ), 429
-    from clawmetry.sync import run_openclaw_cron
-    res = run_openclaw_cron("run", [str(job_id)])
+    res = _sync.run_openclaw_cron("run", [str(job_id)])
     return _cron_cli_response(res, "Job triggered")
 
 
@@ -707,9 +704,8 @@ def api_cron_toggle():
     enabled = data.get("enabled", True)
     if not job_id:
         return jsonify({"error": "Missing jobId"}), 400
-    from clawmetry.sync import run_openclaw_cron
     # v3 CLI has dedicated enable/disable subcommands.
-    res = run_openclaw_cron("enable" if enabled else "disable", [str(job_id)])
+    res = _sync.run_openclaw_cron("enable" if enabled else "disable", [str(job_id)])
     return _cron_cli_response(res, "Job enabled" if enabled else "Job disabled")
 
 
@@ -720,8 +716,7 @@ def api_cron_delete():
     job_id = data.get("jobId", "")
     if not job_id:
         return jsonify({"error": "Missing jobId"}), 400
-    from clawmetry.sync import run_openclaw_cron
-    res = run_openclaw_cron("rm", [str(job_id)])
+    res = _sync.run_openclaw_cron("rm", [str(job_id)])
     return _cron_cli_response(res, "Job deleted")
 
 
@@ -735,7 +730,6 @@ def api_cron_update():
         return jsonify({"error": "Missing jobId"}), 400
     if not patch:
         return jsonify({"error": "Missing patch"}), 400
-    from clawmetry.sync import run_openclaw_cron
     # Translate the patch dict into `openclaw cron edit <id> [flags]`.
     args = [str(job_id)]
     if "name" in patch:
@@ -757,7 +751,7 @@ def api_cron_update():
         args += ["--enable"] if patch["enabled"] else ["--disable"]
     if len(args) == 1:
         return jsonify({"error": "No supported fields in patch"}), 400
-    res = run_openclaw_cron("edit", args)
+    res = _sync.run_openclaw_cron("edit", args)
     return _cron_cli_response(res, "Job updated")
 
 
@@ -776,7 +770,6 @@ def api_cron_create():
         return jsonify(
             {"error": "Auto-pause active: refusing new session starts", "paused": True}
         ), 429
-    from clawmetry.sync import run_openclaw_cron
     sched_args, sched_err = _schedule_to_cron_cli_args(schedule)
     if sched_err:
         return jsonify({"error": sched_err}), 400
@@ -794,7 +787,7 @@ def api_cron_create():
         args += ["--description", str(data["description"])]
     if not enabled:
         args += ["--disabled"]
-    res = run_openclaw_cron("add", args)
+    res = _sync.run_openclaw_cron("add", args)
     return _cron_cli_response(res, f'Job "{name}" created')
 
 
@@ -1088,8 +1081,7 @@ def api_cron_kill(job_id):
     writes). Returns 409 + scope_pending guidance if the device scope is
     pending approval.
     """
-    from clawmetry.sync import run_openclaw_cron
-    res = run_openclaw_cron("disable", [str(job_id)])
+    res = _sync.run_openclaw_cron("disable", [str(job_id)])
     if res.get("ok"):
         return jsonify({"ok": True, "jobId": job_id, "enabled": False,
                         "result": res.get("result")})
@@ -1356,9 +1348,8 @@ def api_cron_kill_all():
     # risks (a) "unknown cron job id" errors for ids that no longer exist
     # and (b) silently disabling jobs that have already been deleted.
     # The CLI's `cron list --all --json` is the gateway's own ground truth.
-    from clawmetry.sync import run_openclaw_cron
     from clawmetry.openclaw_schedule_identity import CATALOGUE_UNAVAILABLE, native_cron_jobs
-    listed = run_openclaw_cron("list", ["--all"], timeout=20)
+    listed = _sync.run_openclaw_cron("list", ["--all"], timeout=20)
     jobs = native_cron_jobs(listed)
     if jobs is None:
         return jsonify({"ok": False, "disabled": 0, "errors": [],
@@ -1375,7 +1366,7 @@ def api_cron_kill_all():
         job_id = job.get("id", "")
         if not job_id:
             continue
-        res = run_openclaw_cron("disable", [str(job_id)])
+        res = _sync.run_openclaw_cron("disable", [str(job_id)])
         if res.get("ok"):
             disabled_count += 1
         else:
