@@ -5,10 +5,12 @@
   "count": 2,
   "rows": [
     {
-      "cost_usd": 0.0,
+      "cost_usd": null,
+      "endpoint_host": "",
       "host": "example.com",
       "id": "7c2f3accb0029052c00782bfdd411b8a",
       "input_tokens": 0,
+      "kind": "",
       "latency_ms": 45.5,
       "library": "httpx",
       "method": "POST",
@@ -21,10 +23,12 @@
       "url": "https://example.com/hook"
     },
     {
-      "cost_usd": 0.0,
+      "cost_usd": null,
+      "endpoint_host": "",
       "host": "api.github.com",
       "id": "bf413b940fd52bde287b89e0b7d4f406",
       "input_tokens": 0,
+      "kind": "",
       "latency_ms": 120.0,
       "library": "requests",
       "method": "GET",

@@ -1900,6 +1900,15 @@ _DDL = [
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS input_tokens INTEGER",
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS output_tokens INTEGER",
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS model VARCHAR",
+    # Which endpoint a model call went to, when SDK capture reports one (an
+    # Azure resource, a declared OpenAI-compatible host). `host` holds the
+    # provider name for model calls, so without this the endpoint is lost.
+    "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS endpoint_host VARCHAR",
+    # What the row is: `llm_call`, `gateway_llm_call` (made inside a LiteLLM
+    # proxy, whose own record holds the price) or `external_api_call`. A model
+    # call with no model name and no usage is otherwise indistinguishable from
+    # a plain outbound request. Empty on rows older than the column.
+    "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS kind VARCHAR",
     # Issue #4813 — canonical replay-event stream. Feeds the runtime-aware
     # replay UI (Task/Agent/Workflow fanouts, subagent DAGs, cascades,
     # per-turn mode changes, approval decisions). Written by adapter
@@ -21311,12 +21320,29 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         import hashlib as _hashlib
         raw_id = ev.get("ts", "") + ev.get("url", "") + ev.get("library", "")
         row_id = _hashlib.sha256(raw_id.encode()).hexdigest()[:32]
+        # SDK capture leaves cost_usd off an event whose price it does not
+        # know. That is stored as NULL: 0.0 here made every reader after the
+        # store add an unknown price into a dollar total as "free".
+        cost = ev.get("cost_usd")
+        if isinstance(cost, bool) or not isinstance(cost, (int, float, str)):
+            cost = None
+        else:
+            try:
+                cost = float(cost)  # a numeric string from another writer counts
+            except (ValueError, OverflowError):
+                cost = None
+            if cost is not None and (cost != cost or abs(cost) == float("inf")):
+                cost = None
+        kind = str(ev.get("type") or "")[:32]
+        if kind == "llm_call" and ev.get("via_gateway"):
+            kind = "gateway_llm_call"
         with self._write_lock:
             self._conn.execute("""
                 INSERT INTO external_api_calls
                     (id, node_id, ts, host, url, method, status_code, latency_ms,
-                     library, source, cost_usd, input_tokens, output_tokens, model)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     library, source, cost_usd, input_tokens, output_tokens, model,
+                     endpoint_host, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO NOTHING
             """, [
                 row_id,
@@ -21329,10 +21355,12 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                 ev.get("latency_ms"),
                 ev.get("library") or "",
                 ev.get("source") or "",
-                float(ev.get("cost_usd") or 0.0),
+                cost,
                 int(ev.get("input_tokens") or 0),
                 int(ev.get("output_tokens") or 0),
                 ev.get("model") or "",
+                str(ev.get("endpoint_host") or "")[:255],
+                kind,
             ])
 
     def ingest_dive_run(
@@ -21747,12 +21775,14 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         attribution — no ABI changes to the interceptor required)."""
         cols = ["id", "node_id", "ts", "host", "url", "method",
                 "status_code", "latency_ms", "library", "source",
-                "cost_usd", "input_tokens", "output_tokens", "model"]
+                "cost_usd", "input_tokens", "output_tokens", "model",
+                "endpoint_host", "kind"]
         if session_id:
             sql = """
                 SELECT e.id, e.node_id, e.ts, e.host, e.url, e.method,
                        e.status_code, e.latency_ms, e.library, e.source,
-                       e.cost_usd, e.input_tokens, e.output_tokens, e.model
+                       e.cost_usd, e.input_tokens, e.output_tokens, e.model,
+                       COALESCE(e.endpoint_host, ''), COALESCE(e.kind, '')
                 FROM external_api_calls e
                 JOIN sessions s ON (
                     e.ts >= s.started_at
@@ -21777,7 +21807,8 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             sql = f"""
                 SELECT id, node_id, ts, host, url, method,
                        status_code, latency_ms, library, source,
-                       cost_usd, input_tokens, output_tokens, model
+                       cost_usd, input_tokens, output_tokens, model,
+                       COALESCE(endpoint_host, ''), COALESCE(kind, '')
                 FROM external_api_calls {where}
                 ORDER BY ts DESC LIMIT ?
             """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders

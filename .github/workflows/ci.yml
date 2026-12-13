@@ -1357,6 +1357,7 @@ jobs:
             tests/test_sdk_activation_and_stats.py \
             tests/test_sdk_usage_accounting.py \
             tests/test_compatible_endpoint_capture.py \
+            tests/test_unknown_call_cost_is_not_zero.py \
             tests/test_interceptor.py \
             tests/test_track_source.py \
             tests/test_snapshot_transcripts_runtime_fair.py \
