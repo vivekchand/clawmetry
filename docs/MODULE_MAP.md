@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-382 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+385 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -283,6 +283,8 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/instrument.py` | medium | ``clawmetry instrument <runtime>`` — switch a runtime's own OpenTelemetry exporter on and point it at the local ClawMetry receiver (WO-57). |
 | `clawmetry/interceptor.py` | medium | Zero-config HTTP interceptor for LLM API cost tracking. |
 | `clawmetry/interceptor_stats.py` | small | In-process counters for what the HTTP interceptor captured. |
+| `clawmetry/interceptor_stream.py` | medium | Pass-through taps that let the interceptor see a streamed reply. |
+| `clawmetry/interceptor_usage.py` | medium | Token usage out of a provider reply, whole or streamed. |
 | `clawmetry/investigation_catalog.py` | small | Bounded persisted session discovery and the entitled error-group seam. |
 | `clawmetry/investigations.py` | medium | Scoped, bounded investigation reads shared by local and encrypted clients. |
 | `clawmetry/latency_tracker.py` | small | Per-endpoint p50/p95 handler-latency tracker (in-memory rolling window). |
