@@ -1558,6 +1558,10 @@
   "trail.view_failed": "This view could not be drawn.",
   "trail.tree_unavailable": "The replay tree is not available here. The Replay view has the full conversation.",
   "trail.tree_empty": "No replay tree yet for this runtime. The Replay view above has the full conversation.",
+  "trail.tree_page_more": "This page shows {n} events. More events are available on the next page.",
+  "trail.tree_page_next": "Next events",
+  "trail.tree_page_previous": "Previous events",
+  "trail.tree_page_error": "Could not load this page. Try again.",
   "trail.tree_truncated": "This session is longer than the replay can show. The first {n} events are listed.",
   "trail.workflow_graph_label": "Workflow graph {name}",
   "trail.workflow_nodes_ran": "{ran} of {total} nodes ran",
@@ -2045,5 +2049,6 @@
   "tracing.application_scope": "Showing this application’s recorded requests. Model usage appears only when supplied. Process controls and runtime files need a separate integration.",
   "runtime.your_applications": "Your applications",
   "tracing.detail_unavailable": "This trace is not available for the selected application or recent sync. Refresh the trace list to choose an available request.",
-  "runtime.all_sources": "All sources"
+  "runtime.all_sources": "All sources",
+  "trail.tree_content_partial": "Some event content could not be captured or safely shown. This page is incomplete."
 }

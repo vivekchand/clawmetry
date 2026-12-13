@@ -925,6 +925,14 @@ def _build_agent_graph(spans):
     return {"nodes": nodes, "edges": edges}
 
 
+class _ReplayThinkingRows(list):
+    """Keep bounded-page provenance alongside the compatibility row list."""
+
+    def __init__(self):
+        super().__init__()
+        self.capture = {"available": False}
+
+
 def _replay_thinking_rows(session_id, limit=4000):
     """``replay_events`` rows of kind ``thinking`` for a session, reshaped as
     event-like dicts ``_build_spans`` understands (``event_type: thinking``,
@@ -934,11 +942,18 @@ def _replay_thinking_rows(session_id, limit=4000):
     none. Empty list on any failure or when the store is unreadable."""
     try:
         from routes.local_query import local_store_via_daemon
-        rows = local_store_via_daemon(
-            "query_replay_events", session_id=session_id, limit=limit) or []
+        page = local_store_via_daemon(
+            "query_replay_page", session_id=session_id, limit=limit)
+        if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+            raise ValueError("Replay page unavailable")
+        rows = page["rows"]
     except Exception:
+        page = None
         rows = []
-    out = []
+    out = _ReplayThinkingRows()
+    if page is not None:
+        out.capture = {"available": True, "has_more": bool(page.get("has_more")),
+                       "content_complete": (page.get("coverage") or {}).get("content_complete") is True}
     for r in rows:
         if not isinstance(r, dict) or (r.get("kind") or "") != "thinking":
             continue
@@ -1003,14 +1018,23 @@ def api_trace(session_id):
         if runtime and _session_runtime(session_id) != runtime:
             return outside_scope()
         spans, roots = _build_spans(rows)
+        replay_capture = None
         if not any(s.get("kind") == "reasoning" for s in spans):
             # No thinking in the raw events: an adapter may have written its
             # reasoning to replay_events instead. Rebuild with those merged in
             # so the causal link still forms.
             replay = _replay_thinking_rows(session_id)
+            replay_capture = getattr(replay, "capture", None)
             if replay:
                 spans, roots = _build_spans(list(rows) + replay)
         summary = _summarize_trace(session_id, rows)
+        reasoning = _reasoning_summary(session_id, spans)
+        if replay_capture is not None:
+            reasoning["replay_capture"] = replay_capture
+            if not replay_capture.get("available"):
+                reasoning.update(coverage="unknown", note="Replay history could not be read. Reconnect the node and try again.")
+            elif replay_capture.get("has_more") or not replay_capture.get("content_complete"):
+                reasoning.update(coverage="partial", note="Reasoning includes one bounded replay page. More history or withheld content may be missing.")
         return jsonify({
             "available": True,
             "trace_id": session_id,
@@ -1018,7 +1042,7 @@ def api_trace(session_id):
             "spans": spans,
             "root_span_ids": roots,
             "agent_graph": _build_agent_graph(spans),
-            "reasoning": _reasoning_summary(session_id, spans),
+            "reasoning": reasoning,
             "source": "events",
         })
 
