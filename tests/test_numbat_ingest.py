@@ -192,9 +192,15 @@ def test_no_node_id_omits_shadow_rows():
 
 
 def test_unknown_agent_snake_cased_for_attribution():
-    rec = _finding(source_agent="kimi-code", session_id="s1")
+    rec = _finding(source_agent="uncatalogued-test-agent", session_id="s1")
     sec = ni.map_records([rec])["security_events"][0]
-    assert sec["session_id"] == "kimi_code:s1"
+    assert sec["session_id"] == "uncatalogued_test_agent:s1"
+
+
+@pytest.mark.parametrize("source_agent", ["kimi", "kimi-cli", "kimi-code"])
+def test_catalogued_kimi_alias_uses_canonical_attribution(source_agent):
+    sec = ni.map_records([_finding(source_agent=source_agent, session_id="s1")])["security_events"][0]
+    assert sec["session_id"] == "kimi:s1"
 
 
 def test_bad_severity_normalized_to_info():
