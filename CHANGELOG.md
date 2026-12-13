@@ -1,6 +1,6 @@
 ## Unreleased
 
-### Fixed: preserve replay, store visibility and quality evidence (#6976, #6979, #6980, #6981, #6982, #6984, #6985, #6986, #6988)
+### Fixed: preserve replay, store visibility and quality evidence (#6976, #6979, #6980, #6981, #6982, #6984, #6985, #6986, #6988, #6990)
 
 - Read current OpenClaw SQLite activity alongside historical transcripts, with separate durable cursors and bounded replay pages. Keep named-agent ownership and privacy settings through replay and legacy content repair.
 - Validate the OpenClaw runtime and native profile before control dispatch. Keep unsupported or ambiguous ownership unavailable, and use only explicit configured Qwen billing routes.
@@ -9,6 +9,7 @@
 - Accept absent optional startup arguments without changing environment precedence. Add restart-aware core capability identity for subsequent extension compatibility checks; this does not enable a new runtime protocol.
 - Require canonical encoded AES keys for new organization-key imports and compute their identifiers without historical passphrase derivation. Preserve existing ciphertext and fingerprints; historical key migration remains separate work.
 - Keep quality warnings tied to the correct tool call and session, including parallel calls. Preserve uncertainty when older records lack a safe match, and handle large numeric error flags without raising.
+- Retry a device pairing audit row on the next poll when its write fails, instead of skipping it for the rest of the daemon's lifetime. Successful rows stay deduplicated.
 - Verified targeted regressions, independent source review, isolated OpenClaw ingest and restart, and migration compatibility on three DuckDB versions. Full runtime, hosted and physical-device qualification remain tracked separately.
 
 ### Fixed: protect session content and bind Cursor controls to the intended session (#6971, #6972, #6973)
