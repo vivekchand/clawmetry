@@ -5001,8 +5001,17 @@ def _parse_v3_event(
 
 
 def _native_event_timestamp(value):
-    """Use a UTC query key while retaining native time in the raw payload."""
+    """Normalize known instants without changing node-local naive times."""
+    from datetime import datetime
     from clawmetry.native_journal import instant
+    if isinstance(value, str):
+        try:
+            if datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is None:
+                # The shared calendar contract treats zone-less native time
+                # as local. Giving it a UTC suffix changes its calendar day.
+                return value
+        except ValueError:
+            pass
     parsed = instant(value)
     return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z") if parsed is not None else str(value)
 
