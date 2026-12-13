@@ -40,6 +40,21 @@ except Exception:
 del _preloaded_core_modules
 
 
+def _track_requested(environ=_os.environ) -> bool:
+    """``CLAWMETRY_TRACK=1`` asks for the HTTP interceptor on package import."""
+    truthy = ("1", "true", "yes")
+    if str(environ.get("CLAWMETRY_NO_INTERCEPT", "")).strip().lower() in truthy:
+        return False
+    return str(environ.get("CLAWMETRY_TRACK", "")).strip().lower() in truthy
+
+
+if _track_requested():
+    try:
+        from clawmetry import interceptor as _interceptor  # noqa: F401  (patches on import)
+    except Exception:
+        pass  # never break ``import clawmetry``
+
+
 def main():
     """CLI entry point — delegates to dashboard.main()."""
     import sys
