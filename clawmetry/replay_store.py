@@ -311,8 +311,9 @@ def query_replay_page(store, *, session_id, limit=2000, after_ts=None, after_spa
     params.append(limit + 1)
     # Native size checks prevent oversized historical bodies/identities from
     # crossing the driver. Windowing caps total source bytes before fetching.
-    sql = """
-      WITH candidates AS (
+    # Only fixed clauses/placeholder counts compose SQL; every value is bound.
+    sql = ("WITH candidates AS (\n"  # nosec B608
+      """
         SELECT *, octet_length(encode(span_id))+coalesce(octet_length(encode(parent_span_id)),0)+
           octet_length(encode(session_id))+octet_length(encode(runtime))+octet_length(encode(kind)) AS meta_bytes,
           coalesce(octet_length(payload),0)+coalesce(octet_length(mode),0)+coalesce(octet_length(approval),0) AS body_bytes
@@ -334,7 +335,7 @@ def query_replay_page(store, *, session_id, limit=2000, after_ts=None, after_spa
           CASE WHEN body_bytes <= 1048576 THEN approval ELSE NULL END,
           created_at, body_bytes > 1048576, meta_bytes > 20480,ordinal,candidate_count
         FROM sized WHERE used <= 4194304 ORDER BY ts,span_id
-    """  # nosec B608: where contains fixed clauses with bound parameters only
+    """)
     generation = store._conn_generation
     cursor = store._conn.cursor()
     used = 64 * 1024
@@ -407,7 +408,8 @@ def query_replay_presence(store, *, session_id, span_ids):
     ids = _lookup_ids(span_ids)
     if not ids:
         return []
-    query = "SELECT span_id FROM replay_events WHERE session_id=? AND span_id IN (" + ",".join("?" for _ in ids) + ") ORDER BY span_id"
+    # The bounded placeholder count is structural; native identities are bound.
+    query = "SELECT span_id FROM replay_events WHERE session_id=? AND span_id IN (" + ",".join("?" for _ in ids) + ") ORDER BY span_id"  # nosec B608
     return [row[0] for row in store._fetch(query, [session_id] + ids)]
 
 

@@ -183,7 +183,8 @@ class SessionContentMixin:
         version = redaction.SESSION_REDACTION_VERSION
         with self._write_lock:
             rows = self._conn.execute(
-                "SELECT agent_type,session_id,title,metadata,intent,cwd,git_branch,intent_source,"
+                # The projection is a fixed module constant; values are bound.
+                "SELECT agent_type,session_id,title,metadata,intent,cwd,git_branch,intent_source,"  # nosec B608
                 "eval_reason,eval_rubric,faithfulness_detail,"
                 + _MODE_PROJECTION + ",redaction_version "
                 "FROM sessions WHERE COALESCE(redaction_version,0) < ? "

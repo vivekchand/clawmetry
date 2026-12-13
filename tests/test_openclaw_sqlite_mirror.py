@@ -409,22 +409,23 @@ def test_mirror_strict_failure_withholds_fields_and_explicit_optout_is_respected
 def test_legacy_cache_migration_is_bounded_and_atomic_after_failure(openclaw_home, monkeypatch):
     import time
     from clawmetry.openclaw_mirror_privacy import migrate_cache
-    secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    # Manufactured credential-shaped bytes confined to this owned legacy fixture.
+    inert_canary = "ghp_" + "A" * 40
     out = ocs.mirror_sessions_dir()
     out.mkdir(parents=True)
     record = _event(0, "assistant")
-    record["message"]["content"] = secret
+    record["message"]["content"] = inert_canary
     legacy = out / f"{SID}.jsonl"
     legacy.write_text("".join(json.dumps(dict(record, id=f"legacy-{i}")) + "\n" for i in range(3)))
     index = out / "sessions.json"
-    index.write_text(json.dumps({"agent:main:main": {"sessionId": SID, "subject": secret}}))
+    index.write_text(json.dumps({"agent:main:main": {"sessionId": SID, "subject": inert_canary}}))
     state = {}
     def budget():
         return {"rows": 1, "bytes": 4 * 1024 * 1024, "deadline": time.monotonic() + 8}
     assert not migrate_cache(out, state, budget())
-    assert secret in legacy.read_text()  # no partial replacement of published history
+    assert inert_canary in legacy.read_text()  # no partial replacement of published history
     for stage in out.glob(".cm-scrub-*"):
-        assert secret not in stage.read_text()
+        assert inert_canary not in stage.read_text()
     original_replace = os.replace
     monkeypatch.setattr(os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("retry")))
     with pytest.raises(OSError):
@@ -434,7 +435,7 @@ def test_legacy_cache_migration_is_bounded_and_atomic_after_failure(openclaw_hom
     for _ in range(8):
         if migrate_cache(out, state, budget()):
             break
-    assert secret not in legacy.read_text() and secret not in index.read_text()
+    assert inert_canary not in legacy.read_text() and inert_canary not in index.read_text()
     assert len(_lines(legacy)) == 3
     assert json.loads(index.read_text())["agent:main:main"]["sessionId"] == SID
     assert not list(out.glob(".cm-scrub-*"))

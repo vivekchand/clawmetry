@@ -140,7 +140,9 @@ def ingest_source(store, sid, path, *, state_db=None, limit=5000, byte_limit=MAX
                 return 0, False, 0, 0
             if table_present:
                 if "through" not in side:
-                    side["through"] = int(conn.execute("SELECT COALESCE(MAX(rowid),0) FROM " + table).fetchone()[0])
+                    max_query = ("SELECT COALESCE(MAX(rowid),0) FROM operator_approvals" if phase == 1
+                                 else "SELECT COALESCE(MAX(rowid),0) FROM subagent_runs")
+                    side["through"] = int(conn.execute(max_query).fetchone()[0])
                 row_limit = max(1, min(NATIVE_RECORDS_PER_PAGE, limit, byte_limit // ((64 * 1024) if phase == 1 else (1024 * 1024 + 64 * 1024))))
                 native_rows = (sources.approvals(native, sources.session_key(native),
                     after_rowid=side.get("after", 0), through_rowid=side["through"], limit=row_limit)

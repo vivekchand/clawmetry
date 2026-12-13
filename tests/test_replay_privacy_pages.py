@@ -26,6 +26,15 @@ def event(span="owned-span", **kwargs):
             "kind": "tool.call", "ts": 100.0, "payload": {"name": "read"}, **kwargs}
 
 
+def test_native_identity_sql_punctuation_is_bound_as_a_value(store):
+    identity = "owned'); DELETE FROM replay_events; SELECT ('tail"
+    store.ingest_replay_events([event(identity, session_id=identity), event("other")])
+    page = store.query_replay_page(session_id=identity, span_ids=[identity])
+    assert [row["span_id"] for row in page["rows"]] == [identity]
+    assert store.query_replay_presence(session_id=identity, span_ids=[identity]) == [identity]
+    assert store._conn.execute("SELECT count(*) FROM replay_events").fetchone()[0] == 2
+
+
 @pytest.mark.parametrize("kind,field", [("tool.call", "payload"),
                                        ("mode.changed", "mode"),
                                        ("approval.requested", "approval")])
