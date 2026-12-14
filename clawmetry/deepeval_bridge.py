@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -62,13 +63,23 @@ SUPPORTED_METRICS: dict[str, str] = {
     "conversation-completeness": "conversational",
 }
 
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return max(minimum, default)
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return max(minimum, default)
+
+
 # Env knobs. Rate limit is separate from the answer-quality judge cap: this
 # engine can run several judge calls per session.
-RATE_LIMIT_PER_HOUR = int(os.environ.get("CLAWMETRY_DEEPEVAL_RATE_LIMIT", "50"))
-MAX_OUTPUT_CHARS = int(os.environ.get("CLAWMETRY_DEEPEVAL_MAX_OUTPUT", "4000"))
-MAX_TURNS = int(os.environ.get("CLAWMETRY_DEEPEVAL_MAX_TURNS", "40"))
-MAX_TOOL_CALLS = int(os.environ.get("CLAWMETRY_DEEPEVAL_MAX_TOOLS", "50"))
-JUDGE_MAX_TOKENS = int(os.environ.get("CLAWMETRY_DEEPEVAL_JUDGE_MAX_TOKENS", "1500"))
+RATE_LIMIT_PER_HOUR = _env_int("CLAWMETRY_DEEPEVAL_RATE_LIMIT", 50, minimum=1)
+MAX_OUTPUT_CHARS = _env_int("CLAWMETRY_DEEPEVAL_MAX_OUTPUT", 4000, minimum=1)
+MAX_TURNS = _env_int("CLAWMETRY_DEEPEVAL_MAX_TURNS", 40, minimum=2)
+MAX_TOOL_CALLS = _env_int("CLAWMETRY_DEEPEVAL_MAX_TOOLS", 50, minimum=0)
+JUDGE_MAX_TOKENS = _env_int("CLAWMETRY_DEEPEVAL_JUDGE_MAX_TOKENS", 1500, minimum=1)
 
 # The env contract that keeps DeepEval fully local. Forced (not setdefault):
 # the privacy posture is not user-tunable through this code path.
@@ -139,17 +150,36 @@ def _deepeval_ns() -> dict[str, Any]:
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
+def _decode_first_json_object(text: str) -> dict[str, Any] | None:
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start == -1:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            return obj
+        pos = start + 1
+
+
 def _extract_json(raw: str) -> Any:
     """Pull the first JSON object out of a judge reply that may wrap it in
     prose or a code fence (small local models routinely do)."""
-    m = _FENCE_RE.search(raw or "")
-    if m:
-        raw = m.group(1)
-    start = (raw or "").find("{")
-    end = (raw or "").rfind("}")
-    if start == -1 or end <= start:
+    if not isinstance(raw, str) or not raw:
         raise ValueError("no JSON object in judge reply")
-    return json.loads(raw[start:end + 1])
+    for match in _FENCE_RE.finditer(raw):
+        obj = _decode_first_json_object(match.group(1))
+        if obj is not None:
+            return obj
+    obj = _decode_first_json_object(raw)
+    if obj is not None:
+        return obj
+    raise ValueError("no JSON object in judge reply")
 
 
 _JUDGE_CLS: type | None = None
@@ -252,7 +282,7 @@ def _build_single_turn_case(rows: list, ns: dict[str, Any]):
     if not actual:
         return None
     tools = []
-    for tc in eval_input.tool_calls[:MAX_TOOL_CALLS]:
+    for tc in eval_input.tool_calls[:max(0, MAX_TOOL_CALLS)]:
         name = tc.get("name")
         if not name:
             continue
@@ -261,9 +291,10 @@ def _build_single_turn_case(rows: list, ns: dict[str, Any]):
             name=str(name),
             input_parameters=args if isinstance(args, dict) else {},
         ))
+    max_chars = max(1, MAX_OUTPUT_CHARS)
     return ns["LLMTestCase"](
-        input=_redact(first_user)[:MAX_OUTPUT_CHARS] or "(no prompt captured)",
-        actual_output=_redact(actual)[:MAX_OUTPUT_CHARS],
+        input=_redact(first_user)[:max_chars] or "(no prompt captured)",
+        actual_output=_redact(actual)[:max_chars],
         tools_called=tools,
     )
 
@@ -272,12 +303,26 @@ def _build_conversational_case(rows: list, ns: dict[str, Any]):
     """ConversationalTestCase from the session's chronological turns."""
     from clawmetry import deterministic_evaluators as de
 
+    if MAX_TURNS < 2:
+        return None
     turns = de.turns_from_stored_rows(rows)
-    if len(turns) < 2 or not any(t["role"] == "user" for t in turns):
+    if (
+        len(turns) < 2
+        or not any(t["role"] == "user" for t in turns)
+        or not any(t["role"] == "assistant" for t in turns)
+    ):
         return None
     tail = turns[-MAX_TURNS:]
+    if not any(t["role"] == "user" for t in tail):
+        last_user = next(
+            t for t in reversed(turns[:-MAX_TURNS]) if t["role"] == "user"
+        )
+        tail = [last_user] + turns[-(MAX_TURNS - 1):]
+    if not any(t["role"] == "assistant" for t in tail):
+        return None
+    max_chars = max(1, MAX_OUTPUT_CHARS)
     return ns["ConversationalTestCase"](turns=[
-        ns["Turn"](role=t["role"], content=_redact(t["content"])[:MAX_OUTPUT_CHARS])
+        ns["Turn"](role=t["role"], content=_redact(t["content"])[:max_chars])
         for t in tail
     ])
 
@@ -344,8 +389,10 @@ def score_session_deepeval(
 
     if not eval_runner.is_enabled():
         return []
-    slugs = [s for s in (metrics or list(SUPPORTED_METRICS))
-             if s in SUPPORTED_METRICS]
+    raw_metrics = list(SUPPORTED_METRICS) if metrics is None else metrics
+    slugs = list(dict.fromkeys(
+        s for s in raw_metrics if isinstance(s, str) and s in SUPPORTED_METRICS
+    ))
     if not slugs:
         return []
     if not is_available():
@@ -402,7 +449,15 @@ def score_session_deepeval(
         try:
             metric = _build_metric(slug, judge, ns)
             metric.measure(case)
-            score = float(metric.score) if metric.score is not None else None
+            raw_score = metric.score
+            if raw_score is None:
+                score = None
+            elif isinstance(raw_score, bool):
+                raise ValueError("boolean metric score")
+            else:
+                score = float(raw_score)
+                if not math.isfinite(score):
+                    raise ValueError("non-finite metric score")
             from clawmetry.english import explanation_or_fallback
             results.append({
                 **base,
@@ -467,9 +522,11 @@ def score_pending_deepeval(*, batch_size: int = 5, store: Any = None) -> int:
     """Scheduler entry: run the env-configured metrics over sessions that
     have no deepeval verdicts yet. Returns sessions touched. All the guards
     (enabled/available/key/rate) live in ``score_session_deepeval``."""
-    metrics = [s.strip() for s in
-               os.environ.get("CLAWMETRY_DEEPEVAL_METRICS", "").split(",")
-               if s.strip() and s.strip() in SUPPORTED_METRICS]
+    metrics = list(dict.fromkeys(
+        s.strip()
+        for s in os.environ.get("CLAWMETRY_DEEPEVAL_METRICS", "").split(",")
+        if s.strip() and s.strip() in SUPPORTED_METRICS
+    ))
     if not metrics:
         return 0
     if not (is_available() and _judge_ready()):
@@ -489,6 +546,9 @@ def score_pending_deepeval(*, batch_size: int = 5, store: Any = None) -> int:
         sid = sess.get("session_id")
         if not sid:
             continue
-        if score_session_deepeval(sid, metrics=metrics, store=s):
+        results = score_session_deepeval(sid, metrics=metrics, store=s)
+        if any(r.get("skip_reason") not in ("no_input", "rate_limit") for r in results):
             touched += 1
+        if any(r.get("skip_reason") == "rate_limit" for r in results):
+            break
     return touched

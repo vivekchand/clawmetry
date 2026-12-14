@@ -458,3 +458,183 @@ def test_real_deepeval_judge_class_builds():
     from deepeval.models.base_model import DeepEvalBaseLLM
     assert isinstance(judge, DeepEvalBaseLLM)
     assert ns["LLMTestCase"] is not None
+
+
+def test_env_int_handles_blank_malformed_and_non_positive_values(monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_RATE_LIMIT", "")
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_MAX_OUTPUT", "not-an-int")
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_MAX_TURNS", "0")
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_MAX_TOOLS", "-5")
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_JUDGE_MAX_TOKENS", "0")
+    sys.modules.pop("clawmetry.deepeval_bridge", None)
+    try:
+        import clawmetry.deepeval_bridge as deb
+        assert deb.RATE_LIMIT_PER_HOUR == 50
+        assert deb.MAX_OUTPUT_CHARS == 4000
+        assert deb.MAX_TURNS == 2
+        assert deb.MAX_TOOL_CALLS == 0
+        assert deb.JUDGE_MAX_TOKENS == 1
+    finally:
+        sys.modules.pop("clawmetry.deepeval_bridge", None)
+
+
+def test_extract_json_handles_trailing_braces_and_earlier_non_json_fences(bridge):
+    deb, _ = bridge
+    assert deb._extract_json(
+        'Here is the verdict: {"verdict": "ok"}\nNote: {placeholder} ignored.'
+    ) == {"verdict": "ok"}
+    assert deb._extract_json(
+        'Checked:\n```\nfoo()\n```\n```json\n{"verdict": "ok"}\n```'
+    ) == {"verdict": "ok"}
+    assert deb._extract_json('Prefix {not json}: {"verdict": "ok"}') == {
+        "verdict": "ok"
+    }
+    with pytest.raises(ValueError):
+        deb._extract_json(None)
+    with pytest.raises(ValueError):
+        deb._extract_json("no json object here")
+
+
+def test_conversational_case_requires_assistant_turn_and_anchors_user_on_truncation(
+    bridge, monkeypatch
+):
+    deb, recorder = bridge
+    user_only = _FakeStore([
+        {"event_type": "message", "ts": "2026-08-03T12:00:01+00:00",
+         "data": {"role": "user", "content": "first question"}},
+        {"event_type": "message", "ts": "2026-08-03T12:00:02+00:00",
+         "data": {"role": "user", "content": "follow-up before reply"}},
+    ])
+    res_user_only = deb.score_session_deepeval(
+        "s-user-only", metrics=["conversation-completeness"],
+        store=user_only, judge_call=_ok_judge,
+    )
+    assert len(res_user_only) == 1
+    assert res_user_only[0]["skipped"] is True
+    assert res_user_only[0]["skip_reason"] == "no_input"
+    assert recorder.measured_cases == []
+    assert user_only.persisted == []
+
+    long_rows = [
+        {"event_type": "message", "ts": "2026-08-03T12:00:00+00:00",
+         "data": {"role": "user", "content": "deploy staging"}},
+    ] + [
+        {"event_type": "message", "ts": f"2026-08-03T12:00:0{i + 1}+00:00",
+         "data": {"role": "assistant", "content": f"step {i}"}}
+        for i in range(6)
+    ]
+    monkeypatch.setattr(deb, "MAX_TURNS", 3)
+    long_store = _FakeStore(long_rows)
+    res_long = deb.score_session_deepeval(
+        "s-long", metrics=["conversation-completeness"],
+        store=long_store, judge_call=_ok_judge,
+    )
+    assert len(res_long) == 1 and res_long[0]["skipped"] is False
+    assert len(recorder.measured_cases) == 1
+    _, conv_case = recorder.measured_cases[0]
+    assert [(t.role, t.content) for t in conv_case.turns] == [
+        ("user", "deploy staging"),
+        ("assistant", "step 4"),
+        ("assistant", "step 5"),
+    ]
+
+    monkeypatch.setattr(deb, "MAX_TURNS", 0)
+    res_zero = deb.score_session_deepeval(
+        "s-zero", metrics=["conversation-completeness"],
+        store=long_store, judge_call=_ok_judge,
+    )
+    assert len(res_zero) == 1
+    assert res_zero[0]["skip_reason"] == "no_input"
+
+
+def test_score_session_respects_empty_metrics_deduplicates_and_rejects_nonfinite_scores(
+    bridge, monkeypatch
+):
+    deb, recorder = bridge
+    store = _FakeStore(_real_shape_rows())
+
+    assert deb.score_session_deepeval(
+        "s-empty", metrics=[], store=store, judge_call=_ok_judge,
+    ) == []
+    assert recorder.measured_cases == []
+    assert store.persisted == []
+
+    dup_results = deb.score_session_deepeval(
+        "s-dup",
+        metrics=["argument-correctness", "argument-correctness"],
+        store=store,
+        judge_call=_ok_judge,
+    )
+    assert len(dup_results) == 1
+    assert len(recorder.measured_cases) == 1
+    assert len(store.persisted) == 1
+
+    for bad_score in (float("nan"), float("inf"), True):
+        bad_store = _FakeStore(_real_shape_rows())
+
+        class _BadScoreMetric:
+            def __init__(self, *a, **kw):
+                self.score = bad_score
+                self.reason = "bad score"
+
+            def measure(self, case):
+                return self.score
+
+            def is_successful(self):
+                return True
+
+        monkeypatch.setattr(deb, "_build_metric", lambda slug, judge, ns: _BadScoreMetric())
+        bad_results = deb.score_session_deepeval(
+            "s-bad", metrics=["argument-correctness"],
+            store=bad_store, judge_call=_ok_judge,
+        )
+        assert len(bad_results) == 1
+        assert bad_results[0]["skipped"] is True
+        assert bad_results[0]["skip_reason"] == "judge_error"
+        assert bad_results[0]["score"] is None
+        assert bad_results[0]["passed"] is None
+        assert len(bad_store.persisted) == 1
+        assert bad_store.persisted[0]["score"] is None
+
+
+def test_score_pending_ignores_unpersisted_skips_and_stops_after_rate_limit(
+    bridge, monkeypatch
+):
+    deb, _ = bridge
+    monkeypatch.setattr(deb, "is_available", lambda: True)
+    monkeypatch.setattr(deb, "_judge_ready", lambda: True)
+    monkeypatch.setenv(
+        "CLAWMETRY_DEEPEVAL_METRICS",
+        "argument-correctness, argument-correctness",
+    )
+
+    seen_calls = []
+
+    def fake_score(sid, *, metrics=None, store=None, **kw):
+        seen_calls.append((sid, list(metrics or [])))
+        if sid == "s-no-input":
+            return [{"session_id": sid, "skipped": True, "skip_reason": "no_input"}]
+        if sid == "s-ok":
+            return [{"session_id": sid, "skipped": False, "skip_reason": None, "score": 0.9}]
+        if sid == "s-rate-limit":
+            return [{"session_id": sid, "skipped": True, "skip_reason": "rate_limit"}]
+        raise AssertionError(f"unexpected scoring call after rate limit for {sid}")
+
+    monkeypatch.setattr(deb, "score_session_deepeval", fake_score)
+
+    class _PendingStore(_FakeStore):
+        def query_sessions_missing_eval_metrics(self, **kw):
+            return [
+                {"session_id": "s-no-input"},
+                {"session_id": "s-ok"},
+                {"session_id": "s-rate-limit"},
+                {"session_id": "s-after-limit"},
+            ]
+
+    touched = deb.score_pending_deepeval(store=_PendingStore([]))
+    assert touched == 1
+    assert seen_calls == [
+        ("s-no-input", ["argument-correctness"]),
+        ("s-ok", ["argument-correctness"]),
+        ("s-rate-limit", ["argument-correctness"]),
+    ]
