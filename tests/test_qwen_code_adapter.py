@@ -589,3 +589,186 @@ def test_settings_extra_ignores_whitespace_only_values(tmp_path, monkeypatch):
     assert extra["telemetryEnabled"] is True
     assert extra["enabledModels"] == ["qwen3:8b"]
     assert _settings_mcp_servers() == [{"name": "github"}]
+
+
+# ── a session that changes model is priced per call (P-037 / CAT-02) ─────────
+
+
+def _assistant(ts, model, prompt, candidates, cached=0):
+    rec = {
+        "type": "assistant",
+        "timestamp": ts,
+        "message": {"role": "model", "parts": [{"text": "ok"}]},
+        "usageMetadata": {
+            "promptTokenCount": prompt,
+            "candidatesTokenCount": candidates,
+            "cachedContentTokenCount": cached,
+            "totalTokenCount": prompt + candidates,
+        },
+    }
+    if model is not None:
+        rec["model"] = model
+    return rec
+
+
+def _one_session(tmp_path, records):
+    projects = tmp_path / "projects"
+    _write_chat(projects, "-tmp-p", "s", records)
+    sessions = QwenCodeAdapter(projects_dir=str(projects)).list_sessions()
+    assert len(sessions) == 1
+    return sessions[0]
+
+
+def test_a_session_that_switches_model_is_priced_per_call(tmp_path):
+    from clawmetry.adapters.cost import derive_cost_usd
+
+    big = derive_cost_usd("gpt-5", 100000, 100000, 0, 0)
+    small = derive_cost_usd("gpt-5-mini", 100000, 100000, 0, 0)
+    assert big and small and big != small, "the two models must price differently"
+
+    s = _one_session(tmp_path, [
+        _assistant("2026-05-25T10:00:00Z", "gpt-5", 100000, 100000),
+        _assistant("2026-05-25T10:01:00Z", "gpt-5-mini", 100000, 100000),
+    ])
+    assert s.cost_usd == pytest.approx(big + small)
+    # The old rule priced both calls at the last model.
+    assert s.cost_usd != pytest.approx(derive_cost_usd("gpt-5-mini", 200000, 200000, 0, 0))
+    assert s.model == "gpt-5-mini"
+    assert (s.input_tokens, s.output_tokens) == (200000, 200000)
+    assert s.cost_status == "derived"
+    assert s.extra["costUsdUnavailable"] is False
+
+
+def test_the_order_of_the_models_does_not_change_the_cost(tmp_path):
+    a = _one_session(tmp_path / "a", [
+        _assistant("2026-05-25T10:00:00Z", "gpt-5", 100000, 5000),
+        _assistant("2026-05-25T10:01:00Z", "gpt-5-mini", 3000, 100000),
+    ])
+    b = _one_session(tmp_path / "b", [
+        _assistant("2026-05-25T10:00:00Z", "gpt-5-mini", 3000, 100000),
+        _assistant("2026-05-25T10:01:00Z", "gpt-5", 100000, 5000),
+    ])
+    assert a.cost_usd == pytest.approx(b.cost_usd)
+    assert a.model != b.model
+
+
+def test_a_single_model_session_costs_what_it_did_before(tmp_path):
+    from clawmetry.adapters.cost import derive_cost_usd
+
+    s = _one_session(tmp_path, [
+        _assistant("2026-05-25T10:00:00Z", "gpt-5", 1200, 300, cached=400),
+        _assistant("2026-05-25T10:01:00Z", "gpt-5", 2500, 800, cached=100),
+    ])
+    assert s.cost_usd == pytest.approx(derive_cost_usd("gpt-5", 3700, 1100, 500, 0))
+    assert s.cache_read_tokens == 500
+
+
+def test_a_call_without_a_model_uses_the_one_in_use_at_the_time(tmp_path):
+    from clawmetry.adapters.cost import derive_cost_usd
+
+    s = _one_session(tmp_path, [
+        _assistant("2026-05-25T10:00:00Z", None, 100000, 0),          # before any name
+        _assistant("2026-05-25T10:01:00Z", "gpt-5", 100000, 0),
+        _assistant("2026-05-25T10:02:00Z", "  ", 100000, 0),          # blank: still gpt-5
+        _assistant("2026-05-25T10:03:00Z", "gpt-5-mini", 100000, 0),
+        _assistant("2026-05-25T10:04:00Z", None, 100000, 0),          # still gpt-5-mini
+    ])
+    want = (3 * derive_cost_usd("gpt-5", 100000, 0, 0, 0)
+            + 2 * derive_cost_usd("gpt-5-mini", 100000, 0, 0, 0))
+    assert s.cost_usd == pytest.approx(want)
+
+
+def test_one_call_that_cannot_be_priced_leaves_the_session_cost_unknown(tmp_path, monkeypatch):
+    import clawmetry.adapters.qwen_code as qwen_mod
+
+    real = qwen_mod.derive_cost_usd
+    monkeypatch.setattr(
+        qwen_mod, "derive_cost_usd",
+        lambda model, *a, **kw: None if model == "house-model" else real(model, *a, **kw))
+    s = _one_session(tmp_path, [
+        _assistant("2026-05-25T10:00:00Z", "gpt-5", 100000, 100000),
+        _assistant("2026-05-25T10:01:00Z", "house-model", 100000, 100000),
+    ])
+    assert s.cost_usd is None, "a partial sum must not be shown as the total"
+    assert s.cost_status == "tokens_only"
+    assert s.extra["costUsdUnavailable"] is True
+    assert s.input_tokens == 200000
+
+
+def test_no_usage_and_no_model_stay_unknown(tmp_path):
+    no_usage = _one_session(tmp_path / "a", [
+        {"type": "assistant", "timestamp": "2026-05-25T10:00:00Z", "model": "gpt-5",
+         "message": {"role": "model", "parts": [{"text": "ok"}]}},
+    ])
+    assert no_usage.cost_usd is None and no_usage.extra["costUsdUnavailable"] is True
+    no_model = _one_session(tmp_path / "b", [_assistant("2026-05-25T10:00:00Z", None, 500, 100)])
+    assert no_model.cost_usd is None and no_model.cost_status == "tokens_only"
+    zero = _one_session(tmp_path / "c", [_assistant("2026-05-25T10:00:00Z", "gpt-5", 0, 0)])
+    assert zero.cost_usd is None
+
+
+def test_a_local_model_is_a_real_zero_and_not_unavailable(tmp_path):
+    from clawmetry.adapters.cost import derive_cost_usd
+
+    if derive_cost_usd("ollama/qwen3", 1000, 1000, 0, 0) != 0.0:
+        pytest.skip("this pricing table does not treat the model as local")
+    s = _one_session(tmp_path, [_assistant("2026-05-25T10:00:00Z", "ollama/qwen3", 1000, 1000)])
+    assert s.cost_usd == 0.0
+    assert s.cost_status == "derived"
+    assert s.extra["costUsdUnavailable"] is False
+
+
+def test_the_cost_sum_never_raises_on_bad_rows():
+    import clawmetry.adapters.qwen_code as qwen_mod
+
+    assert qwen_mod._sum_call_costs([]) is None
+    assert qwen_mod._sum_call_costs([["gpt-5", "x", None, 0]]) is None
+    assert qwen_mod._sum_call_costs([["gpt-5"]]) is None
+
+
+def test_a_cache_only_call_is_billable(tmp_path):
+    """A call that reports only cached input is still a priced call (the
+    table values it at zero for this vendor), not a missing cost."""
+    s = _one_session(tmp_path, [_assistant("2026-05-25T10:00:00Z", "gpt-5", 0, 0, cached=500000)])
+    assert s.cost_usd is not None
+    assert s.cost_status == "derived"
+    assert s.cache_read_tokens == 500000
+
+
+def test_the_sum_is_rounded_like_each_call(tmp_path):
+    s = _one_session(tmp_path, [
+        _assistant(f"2026-05-25T10:{i:02d}:00Z", "gpt-5", 1237 + i, 311 + i) for i in range(40)
+    ])
+    assert s.cost_usd == round(s.cost_usd, 8)
+
+
+def test_a_generic_rate_estimate_is_not_offered_as_known_spend(tmp_path):
+    """A model with no known rate is valued at the table's generic default.
+    The figure is still shown as before, but the session stays flagged so a
+    reader that sums spend does not count it."""
+    import clawmetry.adapters.qwen_code as qwen_mod
+
+    assert qwen_mod._is_generic_rate("acme-private-7") is True
+    assert qwen_mod._is_generic_rate("gpt-5") is False
+    unknown = _one_session(tmp_path / "a", [_assistant("2026-05-25T10:00:00Z", "acme-private-7", 100000, 100000)])
+    assert unknown.cost_usd and unknown.cost_status == "derived"
+    assert unknown.extra["costUsdUnavailable"] is True
+    mixed = _one_session(tmp_path / "b", [
+        _assistant("2026-05-25T10:00:00Z", "gpt-5", 100000, 100000),
+        _assistant("2026-05-25T10:01:00Z", "acme-private-7", 100000, 100000),
+    ])
+    assert mixed.extra["costUsdUnavailable"] is True
+    known = _one_session(tmp_path / "c", [_assistant("2026-05-25T10:00:00Z", "gpt-5", 100000, 100000)])
+    assert known.extra["costUsdUnavailable"] is False
+
+
+def test_an_unreadable_rate_basis_counts_as_generic(monkeypatch):
+    import clawmetry.adapters.qwen_code as qwen_mod
+    import clawmetry.providers_pricing as pricing
+
+    def boom(*a, **kw):
+        raise RuntimeError("no basis")
+
+    assert qwen_mod._is_generic_rate("gpt-5") is False
+    monkeypatch.setattr(pricing, "rate_basis", boom)
+    assert qwen_mod._is_generic_rate("gpt-5") is True
