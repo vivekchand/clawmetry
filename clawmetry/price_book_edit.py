@@ -72,8 +72,7 @@ def _parse_at(text):
     raw = str(text).strip()
     if not raw:
         return None
-    if raw.endswith(("Z", "z")):
-        raw = raw[:-1] + "+00:00"
+    raw = pb._normalize_iso_datetime(raw)
     try:
         dt = datetime.fromisoformat(raw)
     except (TypeError, ValueError):

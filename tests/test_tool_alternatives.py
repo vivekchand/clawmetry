@@ -286,3 +286,74 @@ def test_brain_history_pipeline_wires_in_alternatives(monkeypatch):
     # Same indirection brain.py uses — proves the import contract is stable.
     br._annotate_tool_alternatives(events)
     assert events[1].get("tool_alternatives", {}).get("chosen") == "create_event"
+
+
+def test_logprobs_chosen_score_skips_leading_whitespace_and_empty_alt_prefix():
+    """Whitespace tokens and prefix tokens with no valid alts must not hijack chosen_score or shadow real tool tokens."""
+    events = [
+        {
+            "type": "AGENT",
+            "logprobs": {
+                "content": [
+                    _logprob_entry(" ", 0.999, top=[("\n", 0.001)]),
+                    _logprob_entry("c", 0.95, top=[("{", 0.05)]),
+                    _logprob_entry(
+                        "create_event",
+                        0.62,
+                        top=[("send_email", 0.25), (" read_file", 0.10), ("read_file", 0.08)],
+                    ),
+                ]
+            },
+        },
+        {"event_type": "tool.call", "tool_name": "create_event"},
+    ]
+    out = extract_tool_alternatives(events)
+    assert len(out) == 1
+    row = out[0]
+    assert row["source"] == "logprobs"
+    assert row["chosen_score"] == round(0.62, 4)
+    assert [a["name"] for a in row["alternatives"]] == ["send_email", "read_file"]
+
+
+def test_thinking_narration_finds_matching_decision_after_unrelated_earlier_match():
+    """An earlier unrelated 'chose X over Y' sentence must not hide a later matching tool decision."""
+    events = [
+        {
+            "type": "AGENT",
+            "thinking": (
+                "I chose brevity over verbosity for this reply. "
+                "For the action, I chose `create_event` over send_email, send_email, and ask_user because a calendar invite fits best."
+            ),
+        },
+        {"event_type": "tool.call", "tool_name": "create_event"},
+    ]
+    out = extract_tool_alternatives(events)
+    assert len(out) == 1
+    row = out[0]
+    assert row["source"] == "thinking"
+    assert [a["name"] for a in row["alternatives"]] == ["send_email", "ask_user"]
+
+
+def test_tool_result_and_tool_error_events_are_not_treated_as_tool_calls():
+    """tool.result and tool.error rows carrying tool_name must not produce duplicate tool_alternatives."""
+    events = [
+        {
+            "type": "AGENT",
+            "logprobs": {
+                "content": [
+                    _logprob_entry("create_event", 0.85, top=[("send_email", 0.15)]),
+                ]
+            },
+        },
+        {"event_type": "tool.call", "tool_name": "create_event"},
+        {"event_type": "tool.result", "tool_name": "create_event"},
+        {"event_type": "tool.error", "tool_name": "create_event"},
+        {"event_type": "tool.call", "tool_name": "   "},
+    ]
+    out = extract_tool_alternatives(events)
+    assert [r["event_index"] for r in out] == [1]
+    annotate_tool_alternatives(events)
+    assert "tool_alternatives" in events[1]
+    assert "tool_alternatives" not in events[2]
+    assert "tool_alternatives" not in events[3]
+    assert "tool_alternatives" not in events[4]
