@@ -6,7 +6,7 @@
 # kept in the reference so the line stays readable, and Dependabot's docker
 # ecosystem (.github/dependabot.yml) advances the digest -- without that, a
 # digest pin would freeze this image at today's CVEs forever.
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 
 LABEL maintainer="ClawMetry Contributors"
 LABEL description="Real-time observability dashboard for OpenClaw AI agents"
