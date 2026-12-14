@@ -552,6 +552,28 @@ class TestBenchEdgeCaseRegressions:
         assert not any(s["type"] == "subagent" for s in trace["stations"])
         assert any(u["type"] == "subagent" for u in trace["unobserved"])
 
+    def test_flow_trace_compact_offsets_and_trailing_untimestamped_assistant_preserve_reply(self):
+        from clawmetry.flow_trace import _epoch_of
+
+        assert _epoch_of("2026-09-01T12:00:00+0200") == _epoch_of("2026-09-01T10:00:00+00:00")
+        events = [
+            {"id": "u1", "session_id": "openclaw:r", "event_type": "message",
+             "ts": "2026-09-01T10:00:00+00:00", "data": {"role": "user", "content": "hi"}},
+            {"id": "u2", "session_id": "openclaw:r", "event_type": "message",
+             "ts": None, "data": {"role": "user", "content": "again"}},
+            {"id": "a1", "session_id": "openclaw:r", "event_type": "message",
+             "ts": "2026-09-01T10:00:05+00:00", "data": {"role": "assistant", "content": "done"}},
+            {"id": "a2", "session_id": "openclaw:r", "event_type": "message",
+             "ts": None, "data": {"role": "assistant", "content": "note"}},
+        ]
+        trace = build_flow_trace(
+            {"session_id": "openclaw:r"}, events, [], runtime="openclaw", now=1788256810.0,
+        )
+        reply = next((s for s in trace["stations"] if s["type"] == "reply"), None)
+        assert reply is not None
+        assert reply["latency_secs"] == 5.0
+        assert sum(1 for h in trace["hops"] if h["type"] == "origin") == 1
+
     def test_workload_profiles_handles_windows_paths_garbage_rows_and_nonfinite_spend(self):
         assert classify_session({"cwd": r"C:\Users\dev\projects\myapp", "metadata": {}}) == "coding"
         assert classify_session({"cwd": r"C:\Users\dev\Desktop\\", "metadata": {}}) == "general"
