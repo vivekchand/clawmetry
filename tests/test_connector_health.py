@@ -178,3 +178,44 @@ def test_degraded_when_flapping(monkeypatch):
 
 def test_unknown_when_no_signals(monkeypatch):
     assert _verdict(monkeypatch, [])["state"] == "unknown"
+
+
+def test_degraded_when_flapping_within_current_minute(monkeypatch):
+    """Sub-minute disconnects produce mins_ago == 0, which must count toward
+    flapping rather than falling back to 1e9 via ``0 or 1e9``."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rows = [
+        {"provider": "telegram", "kind": "recovered", "ts": now_iso, "raw": ""},
+        {"provider": "telegram", "kind": "disconnect", "ts": now_iso, "raw": ""},
+        {"provider": "telegram", "kind": "disconnect", "ts": now_iso, "raw": ""},
+        {"provider": "telegram", "kind": "disconnect", "ts": now_iso, "raw": ""},
+    ]
+    v = _verdict(monkeypatch, rows)
+    assert v["state"] == "degraded"
+    assert v["mins_ago"] == 0
+
+
+def test_mins_since_handles_naive_compact_offset_fractional_and_invalid_ts():
+    import clawmetry.connector_health as ch
+
+    now = datetime(2026, 5, 13, 4, 30, 0, tzinfo=timezone.utc)
+    assert ch._mins_since("2026-05-13T04:20:00", now) == 10
+    assert ch._mins_since("2026-05-13T04:20:00z", now) == 10
+    assert ch._mins_since("2026-05-13T06:20:00+0200", now) == 10
+    assert ch._mins_since("2026-05-13T04:20:00.5Z", now) == 9
+    assert ch._mins_since("2026-05-13T04:20:00.123456789+00:00", now) == 9
+
+    for bad in (None, "", "   ", "not-a-date", True, False):
+        assert ch._mins_since(bad, now) is None
+
+    res = ch.classify_connector_liveness(
+        ["telegram"],
+        [
+            {"provider": "telegram", "kind": "recovered", "ts": "2026-05-13T04:29:00", "raw": ""},
+            {"provider": "telegram", "kind": "disconnect", "ts": None, "raw": ""},
+            {"provider": "telegram", "kind": "disconnect", "ts": "bad", "raw": ""},
+            {"provider": "telegram", "kind": "disconnect", "ts": "", "raw": ""},
+        ],
+        now=now,
+    )
+    assert res[0]["state"] == "ok"
