@@ -597,7 +597,8 @@ def _report_if_ingest_stalled() -> None:
         step = _STALL_WATCH.get("current_step") or "unknown"
         log.warning("daemon_ingest_stalled: last completed sync %.0fs ago (stuck in: %s)", age, step)
         _fr.report_daemon_failure("daemon_ingest_stalled",
-                                  version=_get_version())
+                                  version=_get_version(),
+                                  stall_step=step)
     except Exception as e:  # noqa: BLE001 - the watchdog must never die
         log.debug("stall check skipped: %s", e)
 

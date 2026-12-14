@@ -170,7 +170,8 @@ def last_sync_age_secs():
         return None
 
 
-def daemon_failure_payload(failure_class: str, version: str = "") -> dict:
+def daemon_failure_payload(failure_class: str, version: str = "",
+                           stall_step: str = "") -> dict:
     """The COMPLETE report. Pure, so the privacy contract is testable key by
     key: every value here is an aggregate over a closed enum, a platform name,
     or a version string.
@@ -179,6 +180,11 @@ def daemon_failure_payload(failure_class: str, version: str = "") -> dict:
     column names (the aggregate groups by them) and carry the daemon's own
     interpreter and wheel version, which is exactly the diagnostic those
     columns exist to give.
+
+    ``stall_step`` is the ``_STALL_WATCH["current_step"]`` value at the time a
+    ``daemon_ingest_stalled`` fires — a closed enum of ingest-phase names
+    (e.g. ``"sync_sessions"``, ``"sync_crons"``).  Empty string for all other
+    failure classes.  Capped at 32 chars; carries no path, user or host data.
     """
     fc = _normalize_failure_class(failure_class)
     pyver = platform.python_version()
@@ -200,6 +206,7 @@ def daemon_failure_payload(failure_class: str, version: str = "") -> dict:
         "os": platform.system() or "unknown",
         "os_version": platform.release() or "",
         "arch": platform.machine() or "",
+        "stall_step": str(stall_step or "")[:32],
     }
 
 
@@ -259,7 +266,8 @@ def _send(payload: dict) -> None:
 
 
 def report_daemon_failure(failure_class: str, version: str = "",
-                          blocking: bool = False) -> bool:
+                          blocking: bool = False,
+                          stall_step: str = "") -> bool:
     """Report that the daemon could not do its job. Returns whether a report
     was sent.
 
@@ -268,13 +276,16 @@ def report_daemon_failure(failure_class: str, version: str = "",
     day. ``blocking`` is for callers that exit immediately afterwards: a
     background thread would be killed by the interpreter shutting down and the
     report would never leave the machine.
+
+    ``stall_step`` should be the ``_STALL_WATCH["current_step"]`` name when
+    reporting ``daemon_ingest_stalled``; empty for all other classes.
     """
     if _suppressed():
         return False
     fc = _normalize_failure_class(failure_class)
     if _recently_reported(fc):
         return False
-    payload = daemon_failure_payload(fc, version)
+    payload = daemon_failure_payload(fc, version, stall_step=stall_step)
     if not payload.get("install_id"):
         return False
     # Stamped before the send, not after: a POST that hangs for its full
