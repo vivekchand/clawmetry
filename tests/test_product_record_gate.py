@@ -132,9 +132,21 @@ def test_the_npm_dependabot_shape_passes(monkeypatch):
     ["yarn.lock"],
     ["pnpm-lock.yaml"],
     ["desktop/requirements-dev.txt"],  # the pip half, exempt all along
+    ["Dockerfile"],
+    ["deploy/self-hosted/Dockerfile.release"],
 ])
 def test_dependency_files_skip_the_gate(paths, monkeypatch):
     assert _verdict("", paths, monkeypatch) == 0
+
+
+def test_dockerfile_dependabot_shape_passes(monkeypatch):
+    """The exact file list of #7044 (python docker image bump) was stuck."""
+    assert _verdict("", ["Dockerfile"], monkeypatch) == 0
+
+
+def test_dockerfile_release_dependabot_shape_passes(monkeypatch):
+    """The exact file list of #7046 (self-hosted deploy image bump) was stuck."""
+    assert _verdict("", ["deploy/self-hosted/Dockerfile.release"], monkeypatch) == 0
 
 
 @pytest.mark.parametrize("path", [
