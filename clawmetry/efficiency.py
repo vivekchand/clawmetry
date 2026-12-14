@@ -61,8 +61,23 @@ _NUM_FIELDS = (
 )
 
 
+def _parse_days(days: Any, default: int = 30) -> int:
+    """Parse positive integer window length; fall back to ``default``."""
+    if isinstance(days, bool):
+        return default
+    if isinstance(days, float) and not math.isfinite(days):
+        return default
+    try:
+        iv = int(days)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return iv if iv > 0 else default
+
+
 def _num(value: Any) -> float:
     """Coerce any value to a non-negative finite float (bad input -> 0.0)."""
+    if isinstance(value, bool):
+        return 0.0
     try:
         f = float(value)
     except (TypeError, ValueError):
@@ -77,9 +92,13 @@ def _coerce_row(row: Any) -> dict[str, Any] | None:
     if not isinstance(row, dict):
         log.warning("efficiency: skipping non-dict row %r", type(row).__name__)
         return None
+    raw_rt = row.get("runtime")
+    rt = "" if isinstance(raw_rt, bool) else str(raw_rt or "").strip()
+    raw_model = row.get("model")
+    model = "" if isinstance(raw_model, bool) else str(raw_model or "").strip()
     out: dict[str, Any] = {
-        "runtime": str(row.get("runtime") or "openclaw"),
-        "model": str(row.get("model") or ""),
+        "runtime": rt or "openclaw",
+        "model": model,
     }
     for k in _NUM_FIELDS:
         out[k] = _num(row.get(k))
@@ -199,7 +218,7 @@ def _build_scope(rows: list[dict[str, Any]], days: int) -> dict[str, Any]:
     cache_write = sum(a["cache_write"] for a in per_model.values())
     cost_usd = sum(a["cost_usd"] for a in per_model.values())
     calls = sum(a["calls"] for a in per_model.values())
-    days_with_data = int(max((r["days_with_data"] for r in rows), default=0))
+    days_with_data = min(days, int(max((r["days_with_data"] for r in rows), default=0)))
     factor = _MONTH_DAYS / max(1, days_with_data)
 
     # ── metrics ──────────────────────────────────────────────────────────
@@ -248,11 +267,13 @@ def _build_scope(rows: list[dict[str, Any]], days: int) -> dict[str, Any]:
                 ) * (1.0 - roi_m)
                 if wasted > 0:
                     warm_wasted_window_usd += wasted
-                    warm_models.append({
-                        "model": model,
-                        "cache_roi": round(roi_m, 4),
-                        "wasted_window_usd": round(wasted, 6),
-                    })
+                    wasted_r = round(wasted, 6)
+                    if wasted_r > 0:
+                        warm_models.append({
+                            "model": model,
+                            "cache_roi": round(roi_m, 4),
+                            "wasted_window_usd": wasted_r,
+                        })
         # model_downgrade: short-output high-volume traffic on a model with a
         # cheaper same-provider sibling in the shared downgrade map.
         target = downgrade_model_name(model, default_auto_downgrade_map())
@@ -263,29 +284,30 @@ def _build_scope(rows: list[dict[str, Any]], days: int) -> dict[str, Any]:
             and (agg["tokens_out"] / agg["calls"]) < _DOWNGRADE_MAX_AVG_OUT
         ):
             t_in, t_out = _rates_for(target)
-            target_cost = (
-                agg["tokens_in"] * t_in
-                + agg["tokens_out"] * t_out
-                + agg["cache_read"] * t_in * _CACHE_READ_MULT
-                + agg["cache_write"] * t_in * _CACHE_WRITE_MULT
-            ) / 1e6
-            saving = agg["cost_usd"] - target_cost
-            if saving > 0:
-                actions.append({
-                    "id": "model_downgrade",
-                    "model": model,
-                    "savings_monthly_usd": saving * factor,
-                    # Token math is exact; substituting the model is the
-                    # hypothesis — still not flagged as an estimate per spec.
-                    "estimate": False,
-                    "data": {
-                        "target_model": target,
-                        "calls": int(agg["calls"]),
-                        "avg_tokens_out": round(agg["tokens_out"] / agg["calls"], 2),
-                        "window_cost_usd": round(agg["cost_usd"], 6),
-                        "target_window_cost_usd": round(target_cost, 6),
-                    },
-                })
+            if t_in > 0 or t_out > 0:
+                target_cost = (
+                    agg["tokens_in"] * t_in
+                    + agg["tokens_out"] * t_out
+                    + agg["cache_read"] * t_in * _CACHE_READ_MULT
+                    + agg["cache_write"] * t_in * _CACHE_WRITE_MULT
+                ) / 1e6
+                saving = agg["cost_usd"] - target_cost
+                if saving > 0:
+                    actions.append({
+                        "id": "model_downgrade",
+                        "model": model,
+                        "savings_monthly_usd": saving * factor,
+                        # Token math is exact; substituting the model is the
+                        # hypothesis, still not flagged as an estimate per spec.
+                        "estimate": False,
+                        "data": {
+                            "target_model": target,
+                            "calls": int(agg["calls"]),
+                            "avg_tokens_out": round(agg["tokens_out"] / agg["calls"], 2),
+                            "window_cost_usd": round(agg["cost_usd"], 6),
+                            "target_window_cost_usd": round(target_cost, 6),
+                        },
+                    })
     if (
         avg_context_tokens is not None
         and avg_context_tokens > _CONTEXT_TRIM_THRESHOLD_TOKENS
@@ -302,6 +324,7 @@ def _build_scope(rows: list[dict[str, Any]], days: int) -> dict[str, Any]:
             },
         })
     if warm_wasted_window_usd > 0:
+        warm_models.sort(key=lambda m: -m["wasted_window_usd"])
         actions.append({
             "id": "cache_warm",
             "savings_monthly_usd": warm_wasted_window_usd * factor,
@@ -312,7 +335,7 @@ def _build_scope(rows: list[dict[str, Any]], days: int) -> dict[str, Any]:
             },
         })
 
-    # ── monthly scaling + the 0.9 sanity cap ─────────────────────────────
+    # Monthly scaling + the 0.9 sanity cap.
     projected_monthly_cost_usd = cost_usd * factor
     total_savings = sum(a["savings_monthly_usd"] for a in actions)
     cap = _SAVINGS_CAP_FRACTION * projected_monthly_cost_usd
@@ -320,11 +343,11 @@ def _build_scope(rows: list[dict[str, Any]], days: int) -> dict[str, Any]:
         scale = cap / total_savings
         for a in actions:
             a["savings_monthly_usd"] *= scale
-        # Anything scaled down to nothing isn't worth showing.
-        actions = [a for a in actions if a["savings_monthly_usd"] > 0]
-    actions.sort(key=lambda a: -a["savings_monthly_usd"])
     for a in actions:
         a["savings_monthly_usd"] = round(a["savings_monthly_usd"], 6)
+    # Anything rounded or scaled down to nothing isn't worth showing.
+    actions = [a for a in actions if a["savings_monthly_usd"] > 0]
+    actions.sort(key=lambda a: -a["savings_monthly_usd"])
 
     return {
         "schema": 1,
@@ -369,12 +392,7 @@ def build_efficiency_slice(rows: list[dict], days: int = 30) -> dict:
     Pure; never raises. Garbage rows / fields coerce to zeros; empty input
     returns the honest ``insufficient_data`` shape.
     """
-    try:
-        days_i = int(days)
-    except (TypeError, ValueError):
-        days_i = 30
-    if days_i <= 0:
-        days_i = 30
+    days_i = _parse_days(days, default=30)
     try:
         clean: list[dict[str, Any]] = []
         for row in (rows or []):

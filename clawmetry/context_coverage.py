@@ -51,6 +51,7 @@ reporting. Failure should land on the cautious side.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 # Signals, in the order the UI should present them (cheapest/most universal
@@ -133,17 +134,31 @@ UNSUPPORTED_COMPACTION = frozenset({
 UNSUPPORTED_UTILIZATION = frozenset({"picoclaw", "cursor"})
 
 
+def _nonneg_count(value: Any) -> int:
+    """Coerce an observed signal count to a non-negative int; 0 on bool/bad input."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    try:
+        iv = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return iv if iv > 0 else 0
+
+
 def declared_support(runtime: str, signal: str) -> bool:
     """Can ``runtime`` produce ``signal`` at all?
 
-    Unknown runtimes are assumed capable — see the module docstring on why
+    Unknown runtimes are assumed capable: see the module docstring on why
     the conservative default is "we should have seen it" rather than
     "we're blind".
     """
-    rt = (runtime or "").lower()
-    if signal == "compaction":
+    rt = str(runtime or "").strip().lower()
+    sig = str(signal or "").strip().lower()
+    if sig == "compaction":
         return rt not in UNSUPPORTED_COMPACTION
-    if signal == "utilization":
+    if sig == "utilization":
         return rt not in UNSUPPORTED_UTILIZATION
     # Overflow is read out of error text, which is not adapter-specific.
     return True
@@ -156,7 +171,7 @@ def verdict(runtime: str, signal: str, observed_count: int) -> str:
     store, the runtime plainly supports it, whatever this module believes.
     That ordering is what stops a stale denylist from hiding real data.
     """
-    if observed_count > 0:
+    if _nonneg_count(observed_count) > 0:
         return "observed"
     return "supported_none_seen" if declared_support(runtime, signal) else "unsupported"
 
@@ -164,17 +179,19 @@ def verdict(runtime: str, signal: str, observed_count: int) -> str:
 def explain(runtime: str, signal: str, v: str) -> str:
     """One line a UI can put next to the number. Empty when nothing needs
     saying (the count speaks for itself)."""
-    if v != "unsupported":
+    if str(v or "").strip().lower() != "unsupported":
         return ""
-    if signal == "compaction":
+    rt = str(runtime or "").strip()
+    sig = str(signal or "").strip().lower()
+    if sig == "compaction":
         return (
-            f"{runtime} does not record compaction events. A zero here means "
+            f"{rt} does not record compaction events. A zero here means "
             "ClawMetry cannot see them, not that none happened. Window "
             "utilization below is still measured."
         )
-    if signal == "utilization":
+    if sig == "utilization":
         return (
-            f"{runtime} does not record per-turn token counts in its session "
+            f"{rt} does not record per-turn token counts in its session "
             "store, so window utilization cannot be computed from the "
             "transcript."
         )
@@ -186,10 +203,14 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     ``rows`` is what ``LocalStore.query_context_coverage`` returns.
     """
-    total = len(rows)
+    valid = [r for r in (rows or []) if isinstance(r, dict)]
+    total = len(valid)
     full = sum(
-        1 for r in rows
-        if all(r.get(s, {}).get("verdict") != "unsupported" for s in SIGNALS)
+        1 for r in valid
+        if all(
+            (r.get(s) if isinstance(r.get(s), dict) else {}).get("verdict") != "unsupported"
+            for s in SIGNALS
+        )
     )
     return {
         "runtimes": total,

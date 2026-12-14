@@ -1,5 +1,83 @@
 ## Unreleased
 
+### Starter includes anomaly detection and the cost optimizer
+- The Starter plan lists anomaly detection and the cost optimizer, but with enforcement on a Starter account was refused both and told to upgrade to Pro. Starter is now allowed both. A free install is still refused and is pointed at Starter. Pro, trial and Enterprise are unchanged, and custom alerts and alert webhooks stay in Pro.
+- Value change in the entitlement API: for `anomaly_detection` and `cost_optimizer` the minimum tier is now `cloud_starter` where it was `cloud_pro`, and both rows move into the Starter group of the feature catalogue.
+- Installs in grace mode (the default) see no difference: every feature was already allowed.
+
+### Qwen Code: a session that switches model is priced per call
+- A Qwen Code session used to price its whole token total at the last model it saw, so a session that moved between a large and a small model was wrong in either direction. Each call is now priced at its own model and the results are summed.
+- A session with one model keeps its cost to within rounding. Two cases change because a per-request rule was being applied to the session total: the long-context input tier and the cached-input clamp now apply per call.
+- `extra.costUsdUnavailable` was always true for Qwen Code, even beside a derived cost. It is now false when the cost rests on known rates, and stays true when the cost is unknown or any call was valued at the generic default rate.
+
+### Fixed: a model call with no known price is shown as not priced, never as $0 or a guessed figure (#7020, #7023)
+
+- SDK capture no longer gives a model it cannot place a generic rate (1 and 3 USD per million tokens). A private deployment name, an embedding or audio model, or an OpenRouter id from a family the pricing table does not list is now recorded with no cost and counted in `clawmetry.track.get_stats()["unpriced_calls"]`. Listed models, a recognised provider's baseline for an unlisted model, and fine-tunes of listed models are priced exactly as before. Expect a lower `cost_usd` total if you call such models: the old figure was not their price.
+- The dashboard stores a call with no price as unknown. It used to store `0.0`, so the Overview "Out-loop sources" card added it into a dollar total as free. The card now prints "N not priced" beside each source and in its total.
+- The stored call keeps which endpoint it went to (`endpoint_host`) and what it was (`kind`: `llm_call`, `gateway_llm_call`, `external_api_call`). A call made inside a LiteLLM proxy is priced by the gateway's own record and is not reported as unpriced.
+- Value change in the read API: `external_calls` rows (`/api/local/external-calls`, `/api/q/1/external_calls`) now return `cost_usd: null` where they returned `0.0` for a call with no known price, and gain `endpoint_host` and `kind`. A client that decodes `cost_usd` as a required number needs to accept null.
+- Rows stored before this release keep their `0.0`; they cannot be told apart from a real zero.
+- Interceptor tests no longer append fake calls to the developer's real `~/.clawmetry/intercepted.jsonl`, and two test files that had been failing outside CI now run in it (#7022).
+- Verified with regression tests on Python 3.9 and the local default, including the full lane from a captured event through the daemon's file tail to the read row, the card's sums and text run in Node, a database written by the previous release opened by this one, two independent reviews (one comparing 29,640 priced events against the previous code), and required CI on Linux, macOS and Windows. Not verified: the card in a real browser, a live LiteLLM proxy.
+
+### Fixed: SDK capture counts model calls to OpenAI-compatible endpoints (#7013)
+
+- A chat completion sent to `platform.openinfer.io` is recorded as a model call with its provider, model and token counts. It was recorded as a plain external call with none of them.
+- `CLAWMETRY_INTERCEPT_LLM_HOSTS=host[:port][=name],...` names other OpenAI-compatible endpoints, such as a gateway or a server you run. Only their model calls are read (`/chat/completions`, `/responses`, `/completions`, `/embeddings`). See `docs/SDK_TRACKING.md`.
+- These calls are recorded without a cost and count as unpriced in `clawmetry.track.get_stats()`. A model served by another endpoint does not cost what the vendor that named it charges.
+- Calls to Anthropic, OpenAI, Azure OpenAI, Google and OpenRouter are classified and priced exactly as before.
+- Verified with regression tests through the real patched `requests` and `httpx` clients, whole and streamed, on Python 3.9 and the local default, an independent review with a 1,620 event comparison against the previous release, and required CI on Linux, macOS and Windows. Not verified: a live call to OpenInfer. Known gap: the dashboard store still writes a missing cost as 0.0 for these calls.
+
+### Security: a reverse proxy on the same machine is no longer treated as a local caller (#7010)
+
+- The dashboard lets a caller on the same machine in without a token, and refuses that shortcut when the request carries `X-Forwarded-For`, `X-Real-IP` or `Forwarded`. The web server (waitress 3 and newer) removed `X-Forwarded-For` and `Forwarded` before that check ran, so the refusal never happened for those two headers.
+- Who was exposed: an install behind a reverse proxy on the same machine that did not forward the public `Host` (for example nginx `proxy_pass http://127.0.0.1:8900;` with no `proxy_set_header Host`). Anyone who could reach the proxy could call `/api/*` without the token and read the gateway token. A proxy that forwards the public `Host` was not affected.
+- The same applies to the OTLP receiver on port 4318, which is fixed the same way.
+- After upgrading, a proxied dashboard asks for the gateway token. A proxy that sends none of those headers and rewrites `Host` to the upstream address still cannot be told apart from a local caller: forward the public `Host` or one of the headers.
+- Verified with regression tests that run the real server over a socket on Python 3.9 and the local default, an independent review that reproduced the exposure and the fix against the real dashboard, and required CI on Linux, macOS and Windows. Not verified: a real nginx, Caddy or Apache in front.
+
+### Fixed: documented budget, query and custom ingest calls work as published (#7004, #7005)
+
+- `PUT /api/agents/<id>/budget` accepts the documented `daily_usd` and `monthly_usd` fields. It used to ignore them, store no limit and answer 200, which removed a budget that was already set.
+- A budget update changes only the sides it names. `{"daily_usd": 7}` used to clear the monthly limit. Send `null` to clear a side, or `DELETE` to remove the budget.
+- A budget body with no budget field, a body that is not a JSON object, two spellings that disagree, or an amount that is not a finite number is refused with 400 and changes nothing. An empty object used to clear both sides.
+- `GET /api/local/runtimes` and `GET /api/local/models` exist. The docs showed them, but only `POST /api/local/query` served those shapes.
+- The custom run endpoints (`/api/v1/runs/*`) accept the documented `X-ClawMetry-Token` and `x-clawmetry-key` from another machine. The dashboard's auth check refused both before the route ran, so a remote push needed the OpenClaw gateway token instead.
+- An ingest key can push runs and events but cannot read a run back. A local caller needs no credential, as before.
+- Revoking an API key takes effect even while the key is in use. A request arriving at the same moment could write the revoked key back as live.
+- Verified with regression tests on the real routes and auth check over temporary stores, Python 3.9 and the local default, an independent review of each change, and required CI on Linux, macOS and Windows. Not verified: a real remote host against a running install, the Pro run routes with an ingest key (needs the next clawmetry-pro wheel), and the cross-process key lock on Windows.
+
+### Fixed: OpenTelemetry export, SDK capture and custom run storage match their documentation (#6994, #6995, #6996, #6997, #6998)
+
+- `GET /api/otel/export` returns the stored sessions and events with their real times. It read a response key that was never set, so it answered with no records, and event times were exported as 1970.
+- The periodic OTLP exporter delivers every stored event. It pages oldest first from a position saved on disk, moves on only after the collector accepts a page, and continues after a restart. It used to send only the newest 500 events behind an in-memory timestamp, so a busy node lost everything behind that page.
+- A destination with no saved position starts 24 hours back. Set `CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS=all` to send everything retained. A page the collector refuses with 400, 413 or 422 on three ticks running is skipped and counted in `pages_rejected`; server and network errors are retried without limit.
+- Exported session spans carry the session's real runtime in the span name and `gen_ai.system`. They were always `openclaw`. Update collector queries that match on the old name.
+- `CLAWMETRY_TRACK=1` turns on SDK capture when the program imports `clawmetry`, and `clawmetry.track.get_stats()` returns what was captured: calls, tokens, cost, unpriced and unreported calls, dropped writes. `clawmetry.track.reset_stats()` is new. `CLAWMETRY_NO_INTERCEPT` still wins.
+- SDK capture accounts for streamed replies, the OpenAI Responses shape and cache counters, through httpx (sync and async) and requests. A streamed reply reaches the caller unchanged and is recorded when the stream ends. A call whose provider sent no usage has no cost and is counted as unreported, never as zero cost.
+- The store gains a confirmed contract for custom runs (`custom_run_start`, `custom_run_append`, `custom_run_end`, `custom_run_get`). One run keeps one runtime and one session, the documented flat token fields are counted and priced, and an append answers with the ids that are stored. The Pro ingest routes move onto it in their next release; until then `/api/v1/runs/*` behaves as before.
+- Event rows are stamped when they are committed, so a reader paging in ingest order cannot pass a batch that was still waiting for the write lock.
+- Verified with regression tests against real temporary stores and a local collector on Python 3.9 and 3.12, independent review of each change, and required CI on Linux, macOS and Windows. Not verified: real collector vendors, real provider traffic through the stream capture, and Windows for the capture paths.
+
+### Fixed: preserve replay, store visibility and quality evidence (#6976, #6979, #6980, #6981, #6982, #6984, #6985, #6986, #6988, #6990)
+
+- Read current OpenClaw SQLite activity alongside historical transcripts, with separate durable cursors and bounded replay pages. Keep named-agent ownership and privacy settings through replay and legacy content repair.
+- Validate the OpenClaw runtime and native profile before control dispatch. Keep unsupported or ambiguous ownership unavailable, and use only explicit configured Qwen billing routes.
+- Refresh cached event lists, aggregates and SpendFlow after committed pruning. Keep rollback and empty deletion behavior, and prevent an older concurrent read from repopulating deleted results.
+- Preserve large lifetime token totals with an atomic BIGINT migration that retains supported indexes and rolls back on unsupported dependencies. Keep per-runtime SpendFlow thinking-token conventions and response deduplication.
+- Accept absent optional startup arguments without changing environment precedence. Add restart-aware core capability identity for subsequent extension compatibility checks; this does not enable a new runtime protocol.
+- Require canonical encoded AES keys for new organization-key imports and compute their identifiers without historical passphrase derivation. Preserve existing ciphertext and fingerprints; historical key migration remains separate work.
+- Keep quality warnings tied to the correct tool call and session, including parallel calls. Preserve uncertainty when older records lack a safe match, and handle large numeric error flags without raising.
+- Retry a device pairing audit row on the next poll when its write fails, instead of skipping it for the rest of the daemon's lifetime. Successful rows stay deduplicated.
+- Verified targeted regressions, independent source review, isolated OpenClaw ingest and restart, and migration compatibility on three DuckDB versions. Full runtime, hosted and physical-device qualification remain tracked separately.
+
+### Fixed: protect session content and bind Cursor controls to the intended session (#6971, #6972, #6973)
+
+- Apply configured redaction to session titles, metadata and evaluation details before persistence and to legacy query projections. Repair older stored content through bounded daemon maintenance while preserving identifiers and explicit raw capture settings.
+- Keep Cursor per-turn model observations and native session identities. Recheck process identity after native binding; refuse unqualified control protocols, ambiguous ownership, shared editor conversations and reused processes.
+- Preserve the fresh empty-store heartbeat contract and include DuckDB in the locked API test environments. Add a reusable bounded JSONL reader with strict cursor validation; runtime activation and full long-history qualification require separate changes.
+- Verified targeted baseline failures, repaired regressions, independent source review, cross-repository compatibility and required CI on Linux, macOS and Windows. This slice covers session content and process binding. Runtime activation, long-history and hosted qualification remain separate delivery steps.
+
 ### Fixed: use persisted runtime observations in the local Agents roster (#6885)
 
 - Read runtime observations from the current node's saved collector heartbeat. Keep original timestamps and report unknown status when evidence is missing, invalid or expired.

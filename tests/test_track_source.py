@@ -9,7 +9,8 @@ Covers the full flow the named-source feature ships across 0.12.402-405:
   4. snapshot   — _build_external_calls keeps source-tagged calls only
 """
 import importlib
-import os, sys
+import os
+import sys
 
 import pytest
 
@@ -129,16 +130,23 @@ def test_cost_picks_most_specific_model_match():
 def test_cost_version_boundary_no_false_match():
     # "gpt-4" must NOT price "gpt-4.1"/"gpt-4.5" (different versions) as classic
     # gpt-4 ($30/$60); they fall through to the canonical table instead.
-    assert abs(I._estimate_cost("gpt-4.1", 1_000_000, 0) - 2.5) < 1e-6   # openai baseline, not 30
+    # The canonical table's own figure for gpt-4.1, whatever it currently is:
+    # the point is that classic gpt-4's 30 is not applied to it.
+    from clawmetry.providers_pricing import estimate_event_cost_usd
+    assert I._estimate_cost("gpt-4.1", 1_000_000, 0) == pytest.approx(
+        estimate_event_cost_usd("gpt-4.1", 1_000_000, 0))
+    assert I._estimate_cost("gpt-4.1", 1_000_000, 0) < 30.0
     assert abs(I._estimate_cost("gpt-4", 1_000_000, 0) - 30.0) < 1e-6    # classic still 30
     assert abs(I._estimate_cost("gpt-4-turbo", 1_000_000, 0) - 10.0) < 1e-6
-    assert abs(I._estimate_cost("claude-opus-4-8", 1_000_000, 0) - 15.0) < 1e-6
+    # a "-" suffix is still a match: the model is priced from this table
+    assert I._estimate_cost("claude-opus-4-8", 1_000_000, 0) in {
+        v["input"] for k, v in I._PRICING.items() if k.startswith("claude-opus-4")}
 
 
 def test_cost_fallback_prices_models_outside_local_table():
     # The interceptor's small _PRICING table predates models like o3 / grok /
-    # gemini-2.5; out-loop cost must NOT silently read $0 for them — the
-    # providers_pricing fallback returns a conservative non-zero estimate.
+    # gemini-2.5: a model the canonical table can place is priced from it.
+    # (One it cannot place is left unpriced; see tests/test_interceptor.py.)
     for m in ("o3", "grok-2", "gemini-2.5-pro", "gpt-5"):
         c = I._estimate_cost(m, 1000, 500)
         assert c and c > 0, (m, c)

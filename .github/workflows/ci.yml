@@ -43,7 +43,7 @@ jobs:
       - name: Install locked test dependencies
         run: pip install --require-hashes -r .github/requirements/ci-api-tests.txt
       - name: Verify mandatory masking and local restoration
-        run: python -m pytest tests/test_assessment_privacy.py tests/test_redaction_pii.py -q --tb=short
+        run: python -m pytest tests/test_assessment_privacy.py tests/test_redaction_pii.py tests/test_session_content_redaction.py tests/test_empty_heartbeat_contract.py tests/test_device_pairing_privacy.py tests/test_aggregate_token_capacity.py -q --tb=short
 
   # The v2 React bundle is built from source into the published wheel, but
   # until this job existed that build ran ONLY in publish.yml and
@@ -275,6 +275,9 @@ jobs:
       - name: Notarization diagnostics preserve secrets and publication gates
         run: python3 -m pytest tests/test_notary_diagnostics.py -q
 
+      - name: Core startup identity stays pinned across package updates
+        run: python3 -m pytest tests/test_core_startup_identity.py -q
+
       # The CI scripts that fetch an operator-supplied URL screen its scheme
       # before urlopen, which otherwise also opens file:, ftp: and data:.
       # Listed by name because the ratchet is right -- a test file no
@@ -286,7 +289,7 @@ jobs:
       # Listed by name because the ratchet is right -- a test file no
       # workflow names is a test that never runs.
       - name: Report-a-bug dialog, route and GitHub bridge
-        run: python3 -m pytest tests/test_bug_report.py tests/test_bug_report_sync_script.py -q
+        run: python3 -m pytest tests/test_bug_report.py tests/test_bug_report_sync_script.py tests/test_detect_config_optional_args.py -q
 
       # The free install's one announcement pill: where it points, that its
       # copy and en.json agree, and that its dismiss key is fresh and is the
@@ -422,6 +425,9 @@ jobs:
       # a loud runtime starve quiet ones out of the response. Pins both.
       - name: /api/runtime-summary reads the deduped uncapped rollup
         run: python3 -m pytest tests/test_runtime_summary_uncapped_dedup.py -q
+
+      - name: Bounded native JSONL page and restart boundaries
+        run: python3 -m pytest tests/test_native_pages.py -q
 
       # Guards that e2e-nightly.yml exports the gateway token via the
       # setup-openclaw action, not a hardcoded literal. The user's 2026-05-17
@@ -1018,8 +1024,8 @@ jobs:
       - name: The sync cycle isolates every ingest call
         run: python3 -m pytest tests/test_sync_cycle_fault_isolation.py -q
 
-      - name: Billing detection honors CLAUDE_CONFIG_DIR and exact export prefixes
-        run: python3 -m pytest tests/test_billing_detection.py -q
+      - name: Billing route identity preserves source boundaries
+        run: python3 -m pytest tests/test_billing_detection.py tests/test_billing_route_identity.py -q
 
       - name: Portable system uptime, memory, and CPU helpers
         run: python3 -m pytest tests/test_uptime_portable.py -q
@@ -1094,6 +1100,20 @@ jobs:
       - name: Desktop notification backends (native, all three OS)
         timeout-minutes: 3
         run: python3 -m pytest tests/test_desktop_notify_clickable.py -q --tb=short
+
+      - name: Quality outcome correlation (pure, supported Python versions)
+        timeout-minutes: 2
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_signals_contract.py tests/test_quality_tool_correlation.py
+          -q --tb=short
+
+      - name: Pairing audit write retries (owned store)
+        timeout-minutes: 2
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_device_pairing_retry.py
+          -q --tb=short
 
       - name: Assistant Windows process-tree cancellation
         if: runner.os == 'Windows'
@@ -1218,6 +1238,8 @@ jobs:
           tests/test_node_activity_frontend.py
       - name: Verify shared secret redaction and its persistence boundary
         run: python3 -m pytest tests/test_redaction.py -q --tb=short
+      - name: Organisation key imports preserve legacy ciphertext and reject passphrases
+        run: python3 -m pytest tests/test_org_key.py tests/test_org_key_import_admission.py -q --tb=short
       - name: Run MOAT verifier suite
         run: |
           # Phase 4 open-core move (#2335) deleted the 9 paid runtime
@@ -1270,10 +1292,18 @@ jobs:
             tests/test_bench_route.py \
             tests/test_openclaw_quality_at_ingest.py \
             tests/test_openclaw_sqlite_mirror.py \
+            tests/test_openclaw_sources_and_progress.py \
+            tests/test_cron_runtime_identity.py \
+            tests/test_openclaw_control_context.py \
             tests/test_openclaw_replay_events.py \
+            tests/test_replay_privacy_pages.py \
+            tests/test_replay_mode_context.py \
+            tests/test_replay_page_render.py \
+            tests/test_replay_tree_endpoint.py \
             tests/test_capability_gaps.py \
             tests/test_quality_sessions_per_runtime_limit.py \
             tests/test_quality_signals_contract.py \
+            tests/test_quality_tool_correlation.py \
             tests/test_quality_runtime_conformance.py \
             tests/test_cohort_compare.py \
             tests/test_agentops_scorecard.py \
@@ -1284,6 +1314,14 @@ jobs:
             tests/test_session_live_state.py \
             tests/test_outcome_trend.py \
             tests/test_otel_export_sessions_shape.py \
+            tests/test_custom_run_contract.py \
+            tests/test_run_ingest_credentials.py \
+            tests/test_proxied_loopback_under_waitress.py \
+            tests/test_documented_api_examples.py \
+            tests/test_otel_exporter_backlog.py \
+            tests/test_otel_exporter_spans.py \
+            tests/test_otel_export.py \
+            tests/test_otel_pull_export_time.py \
             tests/test_query_contract_drift.py \
             tests/test_public_api_keys.py \
             tests/test_ingest_key.py \
@@ -1316,6 +1354,13 @@ jobs:
             tests/test_cost_basis_remaining_surfaces.py \
             tests/test_transcript_local_store.py \
             tests/test_interceptor_daemon_tail.py \
+            tests/test_sdk_activation_and_stats.py \
+            tests/test_sdk_usage_accounting.py \
+            tests/test_compatible_endpoint_capture.py \
+            tests/test_unknown_call_cost_is_not_zero.py \
+            tests/test_interceptor.py \
+            tests/test_track_source.py \
+            tests/test_track.py \
             tests/test_snapshot_transcripts_runtime_fair.py \
             tests/test_moat_perf_benchmark.py \
             tests/test_runtime_detection_snapshot.py \
@@ -1375,6 +1420,8 @@ jobs:
             tests/test_cloud_guard_signals_slices.py \
             tests/test_guard_live_probe.py \
             tests/test_process_control.py \
+            tests/test_cursor_cli_control_identity.py \
+            tests/test_cursor_intended_session.py \
             tests/test_process_control_windows.py \
             tests/test_chatgpt_desktop_coverage.py \
             tests/test_fleet_install.py \
@@ -1385,6 +1432,7 @@ jobs:
             tests/test_detectors_rate_limited_blocked_crashed.py \
             tests/test_detectors.py \
             tests/test_incident_lifecycle.py tests/test_activity_replay.py tests/test_activity_live_client.py \
+            tests/test_prune_cache_visibility.py \
             tests/test_incident_evidence.py tests/test_investigation_reads.py tests/test_investigation_catalog.py tests/test_investigation_client.py tests/test_investigation_routes.py \
             tests/test_detectors_behavioural.py \
             tests/test_detectors_ngram.py \
@@ -1536,6 +1584,8 @@ jobs:
             tests/test_entitlement*.py \
             tests/test_entitlements*.py \
             tests/test_entitlement_has_capacity_batch.py \
+            tests/test_anomaly_detection_route_gates.py \
+            tests/test_cost_optimizer_route_gates.py \
             tests/test_required_tier_canonical.py \
             tests/test_tier_catalog.py \
             tests/test_tier_cli.py \
@@ -2510,6 +2560,10 @@ jobs:
           # `-e .` stays unpinned -- it is this repo's working tree, the code
           # under test. See that file's header for the boundary.
           pip install -e .
+      # Runs here, and with unittest, because this is the job that installs
+      # httpx and it has no pytest. Before the kill-switch: it needs no key.
+      - name: SDK capture accounts streamed usage through httpx
+        run: python -m unittest discover -s tests -p test_sdk_usage_accounting_httpx.py -v
       - name: Check kill-switch
         id: gate
         env:

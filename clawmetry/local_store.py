@@ -49,6 +49,8 @@ from clawmetry import ccr as _ccr  # reversible event-payload compression (#2843
 from clawmetry import event_shape as _event_shape  # v15 typed event columns
 from clawmetry import nonsecret_hash as _nsh
 from clawmetry.trail_store import TrailStoreMixin  # intent / back-fill / git join
+from clawmetry.custom_runs import CustomRunsMixin  # daemon-confirmed custom run contract (P-012..P-015)
+from clawmetry.otel_export_store import OtelExportStoreMixin  # ingest-ordered export paging (P-021)
 from clawmetry.local_store_agent_meta import AgentMetaMixin  # agent meta label surface (short module for Drift Bot)
 from clawmetry.local_store_projects import ProjectsMixin  # project attribution + budgets (REQ-OBS-PRJ-001)
 from clawmetry.activity_store import ActivityStoreMixin, ACTIVITY_DDL
@@ -58,6 +60,7 @@ from clawmetry.security_ingest_store import SecurityIngestStoreMixin, SECURITY_I
 from clawmetry.application_archive_store import ApplicationArchiveStoreMixin, ARCHIVE_DDL
 from clawmetry.investigations import InvestigationStoreMixin
 from clawmetry.investigation_catalog import InvestigationCatalogMixin
+from clawmetry.session_content import SessionContentMixin, redact_content_projection
 # REQ-OBS-OIA-001: a value the store cannot hold is refused on its own, not a
 # store failure (span batch retry, OTLP record refusal, event token count).
 from clawmetry.store_errors import (  # noqa: F401  (re-exported for tests)
@@ -782,10 +785,11 @@ _DDL = [
         last_active_at  VARCHAR,
         ended_at        VARCHAR,
         status          VARCHAR,
-        total_tokens    INTEGER DEFAULT 0,
+        total_tokens    BIGINT DEFAULT 0,
         cost_usd        DOUBLE DEFAULT 0,
         message_count   INTEGER DEFAULT 0,
         metadata        BLOB,
+        redaction_version INTEGER DEFAULT 0,
         updated_at      BIGINT NOT NULL,
         -- Issue #1614 — outcome label set by clawmetry.outcome_classifier.
         -- Nullable: legacy rows + rows written before the classifier ran stay
@@ -910,6 +914,7 @@ _DDL = [
         session_id     VARCHAR PRIMARY KEY,
         runtime        VARCHAR,
         title          VARCHAR,
+        redaction_version INTEGER DEFAULT 0,
         status         VARCHAR,
         started_at     VARCHAR,
         last_activity  VARCHAR,
@@ -1054,6 +1059,7 @@ _DDL = [
         PRIMARY KEY (agent_type, cron_id)
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_crons_identity ON crons(cron_id)",
     # Phase 3 of #1032 — alert rules. Authored in the cloud UI, relayed to the
     # local DuckDB via heartbeat-piggyback, then read by the in-process alert
     # evaluator. owner_hash binds each rule to the cm_ token that owns it
@@ -1115,7 +1121,7 @@ _DDL = [
         task              VARCHAR,
         status            VARCHAR,
         cost_usd          DOUBLE DEFAULT 0,
-        token_count       INTEGER DEFAULT 0,
+        token_count       BIGINT DEFAULT 0,
         data              BLOB,
         updated_at        BIGINT NOT NULL,
         PRIMARY KEY (agent_type, subagent_id)
@@ -1894,6 +1900,15 @@ _DDL = [
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS input_tokens INTEGER",
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS output_tokens INTEGER",
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS model VARCHAR",
+    # Which endpoint a model call went to, when SDK capture reports one (an
+    # Azure resource, a declared OpenAI-compatible host). `host` holds the
+    # provider name for model calls, so without this the endpoint is lost.
+    "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS endpoint_host VARCHAR",
+    # What the row is: `llm_call`, `gateway_llm_call` (made inside a LiteLLM
+    # proxy, whose own record holds the price) or `external_api_call`. A model
+    # call with no model name and no usage is otherwise indistinguishable from
+    # a plain outbound request. Empty on rows older than the column.
+    "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS kind VARCHAR",
     # Issue #4813 — canonical replay-event stream. Feeds the runtime-aware
     # replay UI (Task/Agent/Workflow fanouts, subagent DAGs, cascades,
     # per-turn mode changes, approval decisions). Written by adapter
@@ -3098,6 +3113,8 @@ def _session_phase_row(row) -> dict:
 # Idempotent: safe to call on a v2 store.
 
 _MIGRATIONS_V2 = [
+    ("sessions", "redaction_version", "INTEGER DEFAULT 0"),
+    ("rollup_session", "redaction_version", "INTEGER DEFAULT 0"),
     # Existing 0.12.164 stores have `events` without agent_type — backfill it
     # to 'openclaw' (the only agent that wrote anything in v1).
     ("events", "agent_type", "VARCHAR DEFAULT 'openclaw'"),
@@ -3920,11 +3937,22 @@ def invalidate_aggregate_cache() -> None:
 _READ_CACHE: dict = {}
 _READ_CACHE_MAX = 32
 _READ_CACHE_HITS = {"hit": 0, "miss": 0}
+_PRUNE_CACHE_GENERATION = 0
 
 
 def invalidate_read_cache() -> None:
     with _AGG_CACHE_LOCK:
         _READ_CACHE.clear()
+
+
+def _invalidate_pruned_event_caches() -> None:
+    """Discard event views after a committed deletion, including late fills."""
+    global _PRUNE_CACHE_GENERATION
+    with _AGG_CACHE_LOCK:
+        _PRUNE_CACHE_GENERATION += 1
+        _AGG_CACHE.clear()
+        _READ_CACHE.clear()
+        _SPEND_FLOW_CACHE.clear()
 
 
 def _bucket_iso(value: Any, secs: float) -> Any:
@@ -4428,7 +4456,7 @@ def _runtime_of_session_id(session_id: str, fallback: str = "openclaw") -> str:
     return fallback or "openclaw"
 
 
-class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
+class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
     """Thread-safe local event store with a background batched flusher.
 
     `read_only=True` opens the DuckDB in RO mode — read paths work the same,
@@ -4570,11 +4598,29 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         self._phase_hashes: dict[str, tuple[str, int]] | None = None
         self._history_maintenance_at = 0.0
         self._history_maintenance_done = False
+        self._session_redaction_pending = True
+        self._session_redaction_at = 0.0
+        self._session_redaction_cursor = None
+        self._replay_redaction_cursor = None
+        self._replay_redaction_pending = True
+        self._replay_redaction_at = 0.0
         self._last_oom_reopen_ts: float | None = None
         self._conn = _open_connection(read_only=read_only)
         if not read_only:
             try:
                 self._migrate()
+                try:
+                    result = self.sweep_session_content(limit=200)
+                    self._session_redaction_cursor = result["cursor"]
+                    self._session_redaction_pending = result["pending"]
+                except Exception:
+                    log.exception("local store: session content repair failed (will retry)")
+                try:
+                    result = self.repair_replay_content(limit=100)
+                    self._replay_redaction_cursor = result["cursor"]
+                    self._replay_redaction_pending = result["pending"]
+                except Exception:
+                    log.warning("Replay content repair failed; bounded maintenance will retry")
                 try:
                     self.initialize_application_history()
                     self._history_maintenance_done = self.backfill_span_conversations(limit=500) == 0
@@ -5091,6 +5137,15 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                         migration_failed = True
                         _migration_err = str(exc)
                         log.exception("local store: scoped policy latch migration failed")
+                # Check capacity on every boot, including an already stamped
+                # legacy schema. The owning transaction retains all data and
+                # indexes if widening fails; no partially ready store can ingest.
+                from clawmetry.aggregate_capacity import migrate_aggregate_tokens
+                try:
+                    migrate_aggregate_tokens(self._conn)
+                except Exception:
+                    log.error("local store: aggregate token capacity migration failed; startup will retry")
+                    raise
                 # Step 4: stamp the version — ONLY if every gated migration
                 # succeeded. Stamping after a swallowed failure is the #1602
                 # silent-half-state bug.
@@ -5216,14 +5271,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         try:
             t_rows = self._fetch(f"""
                 SELECT agent_type, side, model, runtime_version,
-                       CAST(turn_ms / 86400000 AS BIGINT) AS day, COUNT(*)
+                       CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) AS day, COUNT(*)
                 FROM signal_turns
                 WHERE turn_ms >= ?{rt_clause}
                 GROUP BY 1, 2, 3, 4, 5
             """, params)  # nosec B608 - the only interpolation is {rt_clause}, one of two string literals chosen by a bool in this method; the runtime label binds as a ? placeholder
             m_rows = self._fetch(f"""
                 SELECT agent_type, signal, model, runtime_version,
-                       CAST(turn_ms / 86400000 AS BIGINT) AS day, COUNT(*)
+                       CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) AS day, COUNT(*)
                 FROM signal_matches
                 WHERE turn_ms >= ?{rt_clause}
                 GROUP BY 1, 2, 3, 4, 5
@@ -5436,7 +5491,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         try:
             t_rows = self._fetch("""
                 SELECT agent_type, side,
-                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(turn_ms / 86400000 AS BIGINT) END AS bucket,
+                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) END AS bucket,
                        COUNT(*), ANY_VALUE(node_id)
                 FROM signal_turns
                 WHERE turn_ms >= ? AND turn_ms <= ?
@@ -5444,7 +5499,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             """, [short_start, hist_start, now])
             m_rows = self._fetch("""
                 SELECT agent_type, signal,
-                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(turn_ms / 86400000 AS BIGINT) END AS bucket,
+                       CASE WHEN turn_ms >= ? THEN -1 ELSE CAST(FLOOR(turn_ms / 86400000.0) AS BIGINT) END AS bucket,
                        COUNT(*)
                 FROM signal_matches
                 WHERE turn_ms >= ? AND turn_ms <= ?
@@ -5949,7 +6004,10 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 "local_store: ingest_session() called on read-only store"
             )
         prepared: list[tuple[str, str, dict[str, Any]]] = []
+        from clawmetry import redaction as _redaction
+        redaction_version = 0 if _redaction._disabled() else _redaction.SESSION_REDACTION_VERSION
         for session in sessions:
+            session = _redaction.redact_session(session)
             sid = session.get("session_id")
             if not sid:
                 raise ValueError("session must include 'session_id'")
@@ -5959,6 +6017,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             return 0
         now_ms = int(time.time() * 1000)
         with self._write_lock:
+            self._rescrub_session_conflicts_locked(sorted({p[1] for p in prepared}))
             # #5496 — skip rows whose content matches the last write. The
             # hash covers every column we send except ``updated_at``; the
             # ON CONFLICT COALESCEs below are deterministic given the same
@@ -5967,7 +6026,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             if cache is not None:
                 kept: list[tuple[str, str, dict[str, Any]]] = []
                 for atype, sid, session in prepared:
-                    h = _content_hash(_session_content_parts(session))
+                    h = _session_content_hash(session, redaction_version)
                     if cache.get((atype, sid)) == h:
                         continue
                     kept.append((atype, sid, session))
@@ -6004,7 +6063,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 upsert_params.append(
                     [atype, sid] + parts[2:14] + [now_ms] + parts[14:16]
                     + [_intent, _intent_src]
-                    + [_content_hash(parts)]
+                    + [_session_content_hash(session, redaction_version), redaction_version]
                 )
             with _txn(self._conn):
                 # Upsert: replace if (agent_type, session_id) exists.
@@ -6013,8 +6072,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                         agent_type, session_id, node_id, agent_id, workspace_id,
                         title, started_at, last_active_at, ended_at, status,
                         total_tokens, cost_usd, message_count, metadata, updated_at,
-                        cwd, git_branch, intent, intent_source, content_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cwd, git_branch, intent, intent_source, content_hash, redaction_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (agent_type, session_id) DO UPDATE SET
                         node_id        = excluded.node_id,
                         agent_id       = excluded.agent_id,
@@ -6040,7 +6099,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                         intent_source  = CASE WHEN sessions.intent IS NULL
                                               THEN excluded.intent_source
                                               ELSE sessions.intent_source END,
-                        content_hash   = excluded.content_hash
+                        content_hash   = excluded.content_hash,
+                        redaction_version = excluded.redaction_version
                 """, upsert_params)
                 try:
                     self._mirror_session_rollups_locked(prepared, prev_map)
@@ -6050,7 +6110,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                     )
             if cache is not None:
                 for row in upsert_params:
-                    cache[(row[0], row[1])] = row[-1]
+                    cache[(row[0], row[1])] = row[-2]
         return len(prepared)
 
     # Trail: session intent, typed-event back-fill and per-session git
@@ -13311,6 +13371,16 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             self._flusher_stop.wait(FLUSH_INTERVAL_SECS)
             try:
                 self._flush_now()
+                if self._session_redaction_pending and time.monotonic() - self._session_redaction_at >= 5:
+                    self._session_redaction_at = time.monotonic()
+                    result = self.sweep_session_content(cursor=self._session_redaction_cursor, limit=200)
+                    self._session_redaction_cursor = result["cursor"]
+                    self._session_redaction_pending = result["pending"]
+                if self._replay_redaction_pending and time.monotonic() - self._replay_redaction_at >= 5:
+                    self._replay_redaction_at = time.monotonic()
+                    result = self.repair_replay_content(cursor=self._replay_redaction_cursor, limit=100)
+                    self._replay_redaction_cursor = result["cursor"]
+                    self._replay_redaction_pending = result["pending"]
                 if not self._history_maintenance_done and time.monotonic() - self._history_maintenance_at >= 5:
                     self._history_maintenance_at = time.monotonic()
                     self.initialize_application_history()
@@ -13695,6 +13765,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         (OR IGNORE stays as a belt-and-braces guard only)."""
         if not rows16:
             return
+        # ``created_at`` is the commit-order stamp readers page on
+        # (clawmetry/otel_export_store.py). ``_event_to_row`` fills it before
+        # the write lock is taken, and a flush can then wait seconds for that
+        # lock while a direct insert commits with a later stamp, which would
+        # put this batch behind a cursor that has already passed it. Stamped
+        # again here, under the lock, so stamps follow commit order.
+        committed_at = int(time.time() * 1000)
+        rows16 = [r[:12] + (committed_at,) + r[13:] for r in rows16]
         ncols = self._EVENT_INSERT_NCOLS
         row_ph = "(" + ",".join("?" * ncols) + ")"
         chunk_rows = 200  # 4000 bind params per statement, well within limits
@@ -14131,6 +14209,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         _ck = ("spend_flow", days_i, rt_key)
         if _SPEND_FLOW_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
+                prune_generation = _PRUNE_CACHE_GENERATION
                 hit = _SPEND_FLOW_CACHE.get(_ck)
                 if hit is not None and (time.monotonic() - hit[0]) < _SPEND_FLOW_CACHE_TTL:
                     return hit[1]
@@ -14179,7 +14258,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             out = build_spend_flow_slice([], days=days_i)
         if _SPEND_FLOW_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
-                _SPEND_FLOW_CACHE[_ck] = (time.monotonic(), out)
+                if prune_generation == _PRUNE_CACHE_GENERATION:
+                    _SPEND_FLOW_CACHE[_ck] = (time.monotonic(), out)
         return out
 
     def query_rollup_runtime_daily(
@@ -15379,11 +15459,19 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         since: str | None = None,
         until: str | None = None,
         limit: int = 100,
+        session_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """One row per distinct session_id seen, with start/end timestamps,
-        event count, and total cost."""
+        event count, and total cost. ``session_ids`` narrows to those
+        sessions (an empty list matches none)."""
         clauses: list[str] = ["session_id IS NOT NULL"]
         params: list[Any] = []
+        if session_ids is not None:
+            wanted = [str(s) for s in session_ids if s][:2000]
+            if not wanted:
+                return []
+            clauses.append("session_id IN (" + ",".join("?" * len(wanted)) + ")")
+            params.extend(wanted)
         if agent_id:
             clauses.append("agent_id = ?")
             params.append(agent_id)
@@ -15882,6 +15970,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
     def query_crons(
         self,
         *,
+        cron_id: str | None = None,
         agent_type: str | None = None,
         agent_id: str | None = None,
         enabled_only: bool = False,
@@ -15890,6 +15979,9 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         """Cron jobs registered with the agent gateway."""
         clauses: list[str] = []
         params: list[Any] = []
+        if cron_id is not None:
+            clauses.append("cron_id = ?")
+            params.append(cron_id)
         if agent_type:
             clauses.append("agent_type = ?"); params.append(agent_type)
         if agent_id:
@@ -16894,170 +16986,32 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         return out
 
     def ingest_replay_events(self, rows: Iterable[dict[str, Any]]) -> int:
-        """Upsert canonical replay events (#4813) keyed on ``span_id``.
+        """Store bounded, sanitized derived replay copies through the daemon."""
+        from clawmetry.replay_store import ingest_replay_events
+        return ingest_replay_events(self, rows)
 
-        Rows come from an adapter ``iter_replay_events`` mapper through the
-        sync daemon. Each row is checked with ``replay_schema.validate``;
-        an invalid row is skipped and logged, never raised, so one bad
-        record cannot block a session's replay. Free-text payload fields
-        pass through the same secret redaction as events and spans before
-        they rest in DuckDB plaintext. A re-delivered span_id overwrites
-        its row (a mapper re-reading a grown transcript yields the same
-        ids) and keeps the original ``created_at``. Returns the number of
-        rows written."""
-        if self._read_only:
-            raise RuntimeError(
-                "local_store: ingest_replay_events() called on read-only store"
-            )
-        from clawmetry import replay_schema as _rs
-        redact = None
-        try:
-            from clawmetry import redaction as _redaction
-            if not _redaction._disabled():
-                redact = _redaction.redact_text
-        except Exception:
-            redact = None  # partial install: never block ingest
+    def query_replay_events(self, *, session_id: str, limit: int = 2000,
+                            after_ts=None, after_span_id=None, span_ids=None) -> list:
+        """Compatibility list for one bounded replay page; use page for continuation."""
+        return self.query_replay_page(session_id=session_id, limit=limit,
+            after_ts=after_ts, after_span_id=after_span_id, span_ids=span_ids)["rows"]
 
-        def _scrub(value: Any) -> Any:
-            if redact is None:
-                return value
-            if isinstance(value, str):
-                return redact(value)
-            if isinstance(value, dict):
-                return {k: _scrub(v) for k, v in value.items()}
-            if isinstance(value, list):
-                return [_scrub(v) for v in value]
-            return value
+    def query_replay_page(self, *, session_id: str, limit: int = 2000,
+                          after_ts=None, after_span_id=None, span_ids=None) -> dict:
+        """Byte-bounded canonical replay with explicit continuation and coverage."""
+        from clawmetry.replay_store import query_replay_page
+        return query_replay_page(self, session_id=session_id, limit=limit,
+            after_ts=after_ts, after_span_id=after_span_id, span_ids=span_ids)
 
-        now = int(time.time() * 1000)
-        params: list[list[Any]] = []
-        latest_mode: dict[str, tuple[float, dict[str, Any]]] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            errors = _rs.validate(row)
-            if errors:
-                log.debug("replay event %s skipped: %s",
-                          row.get("span_id"), "; ".join(errors))
-                continue
-            params.append([
-                str(row["span_id"]),
-                (str(row["parent_span_id"])
-                 if row.get("parent_span_id") else None),
-                str(row["session_id"]),
-                str(row["runtime"]),
-                str(row["kind"]),
-                float(row["ts"]),
-                _to_blob(_scrub(row.get("payload")) or {}),
-                _to_blob(row.get("mode")),
-                _to_blob(row.get("approval")),
-                now,
-            ])
-            if row["kind"] == _rs.KIND_MODE_CHANGED:
-                # Latest mode per session in this batch (#4814). ``>=`` so
-                # that of two events in the same second the later one in
-                # transcript order wins.
-                sid = str(row["session_id"])
-                ts = float(row["ts"])
-                if sid not in latest_mode or ts >= latest_mode[sid][0]:
-                    latest_mode[sid] = (ts, row.get("mode") or {})
-        if not params:
-            return 0
-        with self._write_lock:
-            self._conn.executemany("""
-                INSERT INTO replay_events (
-                    span_id, parent_span_id, session_id, runtime, kind, ts,
-                    payload, mode, approval, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (span_id) DO UPDATE SET
-                    parent_span_id = excluded.parent_span_id,
-                    session_id     = excluded.session_id,
-                    runtime        = excluded.runtime,
-                    kind           = excluded.kind,
-                    ts             = excluded.ts,
-                    payload        = excluded.payload,
-                    mode           = excluded.mode,
-                    approval       = excluded.approval
-            """, params)
-            for sid, (ts, mode) in latest_mode.items():
-                # Project the session's current mode onto its sessions row
-                # (#4814) so the list can show it without loading the tree.
-                # A missing row is a no-op; the mapper re-yields the same
-                # events on the next pass. Never moves backwards in time.
-                # The WHERE also skips an unchanged row: a re-read transcript
-                # must not rewrite the session row every daemon cycle.
-                perm = _clean_str(mode.get("permission"), 64)
-                sandbox = _clean_str(mode.get("sandbox"), 64)
-                collab = _clean_str(mode.get("collaboration"), 64)
-                try:
-                    self._conn.execute(
-                        "UPDATE sessions SET mode_permission = ?, "
-                        "mode_sandbox = ?, mode_collaboration = ?, "
-                        "mode_resolved_at = ? WHERE session_id = ? AND "
-                        "(mode_resolved_at IS NULL OR mode_resolved_at < ? "
-                        " OR (mode_resolved_at = ? AND ("
-                        "  mode_permission IS DISTINCT FROM ? OR "
-                        "  mode_sandbox IS DISTINCT FROM ? OR "
-                        "  mode_collaboration IS DISTINCT FROM ?)))",
-                        [perm, sandbox, collab, ts, sid, ts, ts,
-                         perm, sandbox, collab],
-                    )
-                except Exception:
-                    log.debug("local store: session mode update failed "
-                              "for %s", sid, exc_info=True)
-        return len(params)
+    def query_replay_presence(self, *, session_id: str, span_ids: list) -> list:
+        """Exact bounded identity lookup independent of replay body sizes."""
+        from clawmetry.replay_store import query_replay_presence
+        return query_replay_presence(self, session_id=session_id, span_ids=span_ids)
 
-    def query_replay_events(
-        self,
-        *,
-        session_id: str,
-        limit: int = 2000,
-    ) -> list[dict[str, Any]]:
-        """Read canonical replay-event rows for one session (#4813).
-
-        Returned rows are in ``ts`` ascending, then ``span_id`` ascending
-        order — replay is played forward, and the tie-break by span_id
-        gives a deterministic order when many events share the same
-        millisecond (adapter emissions in a tight loop).
-
-        BLOB columns (``payload``, ``mode``, ``approval``) are decoded
-        back to JSON dicts where valid so ``/api/replay-tree`` can hand
-        rows to the tree-builder without a second decode. The endpoint
-        layer (routes/sessions.py) then groups the flat list into
-        turns/delegations/workflows/approvals.
-
-        Empty list is the expected shape until adapter ``iter_replay_events``
-        implementations start writing (per-runtime issues #4815, #4816, +
-        13 Pro adapters). Not an error.
-        """
-        sql = """
-            SELECT span_id, parent_span_id, session_id, runtime, kind, ts,
-                   payload, mode, approval, created_at
-            FROM replay_events
-            WHERE session_id = ?
-            ORDER BY ts ASC, span_id ASC
-            LIMIT ?
-        """
-        cols = ["span_id", "parent_span_id", "session_id", "runtime", "kind",
-                "ts", "payload", "mode", "approval", "created_at"]
-        out: list[dict[str, Any]] = []
-        for r in self._fetch(sql, [session_id, int(limit)]):
-            d = dict(zip(cols, r))
-            for blob_col in ("payload", "mode", "approval"):
-                raw = d.get(blob_col)
-                if raw is None:
-                    continue
-                try:
-                    text = (raw.decode("utf-8")
-                            if isinstance(raw, (bytes, bytearray)) else raw)
-                    try:
-                        d[blob_col] = json.loads(text)
-                    except (ValueError, TypeError):
-                        d[blob_col] = text
-                except UnicodeDecodeError:
-                    d[blob_col] = None
-            out.append(d)
-        return out
+    def repair_replay_content(self, *, cursor=None, limit: int = 100) -> dict:
+        """Repair one daemon-owned bounded page without changing replay identity."""
+        from clawmetry.replay_store import repair_replay_content
+        return repair_replay_content(self, cursor=cursor, limit=limit)
 
     def query_approvals(
         self,
@@ -17893,6 +17847,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         in Phase 2; keeping the latest-only shape here matches what the
         overview tile + sessions list want to render today.)
         """
+        from clawmetry.redaction import redact_session
+        safe = redact_session({"eval_reason": reason, "eval_rubric": rubric})
         with self._write_lock:
             try:
                 self._conn.execute(
@@ -17905,8 +17861,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                            eval_rubric       = ?
                      WHERE session_id        = ?
                     """,
-                    [float(score), reason or "", judge_model or "",
-                     int(scored_at), rubric or "default", session_id],
+                    [float(score), safe["eval_reason"] or "", judge_model or "",
+                     int(scored_at), safe["eval_rubric"] or "default", session_id],
                 )
             except Exception:
                 log.exception("local store: persist_eval_score failed for %s",
@@ -17929,6 +17885,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         and the catalogue can surface it. ``detail`` is a small JSON string with
         the unsupported-claim list; ``score`` is 0-1.
         """
+        from clawmetry.redaction import redact_session
+        safe = redact_session({"faithfulness_detail": detail})
         with self._write_lock:
             try:
                 self._conn.execute(
@@ -17939,7 +17897,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                            faithfulness_scored_at = ?
                      WHERE session_id             = ?
                     """,
-                    [float(score), detail or "", int(scored_at), session_id],
+                    [float(score), safe["faithfulness_detail"] or "", int(scored_at), session_id],
                 )
             except Exception:
                 log.exception(
@@ -20504,6 +20462,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         _ck = (agent_id, since, until, runtime)
         if _AGG_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
+                prune_generation = _PRUNE_CACHE_GENERATION
                 _hit = _AGG_CACHE.get(_ck)
                 if _hit is not None and (time.monotonic() - _hit[0]) < _AGG_CACHE_TTL:
                     return _hit[1]
@@ -20582,7 +20541,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                  for r in self._fetch(sql, params)]
         if _AGG_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
-                _AGG_CACHE[_ck] = (time.monotonic(), _rows)
+                if prune_generation == _PRUNE_CACHE_GENERATION:
+                    _AGG_CACHE[_ck] = (time.monotonic(), _rows)
         return _rows
 
     def activity_heatmap(
@@ -20808,6 +20768,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         key = _read_cache_key(method, kw)
         now = time.monotonic()
         with _AGG_CACHE_LOCK:
+            prune_generation = _PRUNE_CACHE_GENERATION
             hit = _READ_CACHE.get(key)
             if hit is not None and (now - hit[0]) < _AGG_CACHE_TTL:
                 _READ_CACHE_HITS["hit"] += 1
@@ -20815,6 +20776,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         rows = compute()
         with _AGG_CACHE_LOCK:
             _READ_CACHE_HITS["miss"] += 1
+            if prune_generation != _PRUNE_CACHE_GENERATION:
+                return rows
             if len(_READ_CACHE) >= _READ_CACHE_MAX:
                 for k in [k for k, v in _READ_CACHE.items() if (now - v[0]) >= _AGG_CACHE_TTL]:
                     _READ_CACHE.pop(k, None)
@@ -21002,6 +20965,9 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                                 """,
                                 [rows_to_drop],
                             )
+                            # The native Count is only for cache visibility;
+                            # preserve the existing public rowcount fallback.
+                            actual_deleted = cur.fetchone()[0]
                             # DuckDB returns rowcount=-1 for DELETE in some
                             # versions; if so, trust our planned count.
                             try:
@@ -21011,6 +20977,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                             deleted = rc if rc is not None and rc >= 0 else rows_to_drop
                             if deleted:
                                 self._invalidate_activity_locked()
+                        if actual_deleted:
+                            _invalidate_pruned_event_caches()
         # CHECKPOINT forces DuckDB to merge WAL → main file, reclaiming space
         # similarly to SQLite VACUUM. Cheaper than full VACUUM on large DBs.
         with self._write_lock:
@@ -21042,13 +21010,16 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         et = (event_type or "").strip()
         if not et:
             raise ValueError("event_type is required")
-        with self._write_lock, _txn(self._conn):
-            before = self._conn.execute(
-                "SELECT COUNT(*) FROM events WHERE event_type = ?", [et]
-            ).fetchone()[0]
-            self._conn.execute("DELETE FROM events WHERE event_type = ?", [et])
+        with self._write_lock:
+            with _txn(self._conn):
+                before = self._conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE event_type = ?", [et]
+                ).fetchone()[0]
+                self._conn.execute("DELETE FROM events WHERE event_type = ?", [et])
+                if before:
+                    self._invalidate_activity_locked()
             if before:
-                self._invalidate_activity_locked()
+                _invalidate_pruned_event_caches()
         return {"deleted_rows": int(before), "event_type": et}
 
     def delete_security_events_by_id_prefix(self, prefix: str) -> dict[str, Any]:
@@ -21136,6 +21107,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 if deleted:
                     self._invalidate_activity_locked()
                 self._prune_incidents_locked(cutoff_ms)
+            if deleted:
+                _invalidate_pruned_event_caches()
             # Best-effort CHECKPOINT so the on-disk file reflects the
             # delete; mirrors the post-DELETE pattern in ``_vacuum_locked``.
             try:
@@ -21347,12 +21320,29 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         import hashlib as _hashlib
         raw_id = ev.get("ts", "") + ev.get("url", "") + ev.get("library", "")
         row_id = _hashlib.sha256(raw_id.encode()).hexdigest()[:32]
+        # SDK capture leaves cost_usd off an event whose price it does not
+        # know. That is stored as NULL: 0.0 here made every reader after the
+        # store add an unknown price into a dollar total as "free".
+        cost = ev.get("cost_usd")
+        if isinstance(cost, bool) or not isinstance(cost, (int, float, str)):
+            cost = None
+        else:
+            try:
+                cost = float(cost)  # a numeric string from another writer counts
+            except (ValueError, OverflowError):
+                cost = None
+            if cost is not None and (cost != cost or abs(cost) == float("inf")):
+                cost = None
+        kind = str(ev.get("type") or "")[:32]
+        if kind == "llm_call" and ev.get("via_gateway"):
+            kind = "gateway_llm_call"
         with self._write_lock:
             self._conn.execute("""
                 INSERT INTO external_api_calls
                     (id, node_id, ts, host, url, method, status_code, latency_ms,
-                     library, source, cost_usd, input_tokens, output_tokens, model)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     library, source, cost_usd, input_tokens, output_tokens, model,
+                     endpoint_host, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO NOTHING
             """, [
                 row_id,
@@ -21365,10 +21355,12 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
                 ev.get("latency_ms"),
                 ev.get("library") or "",
                 ev.get("source") or "",
-                float(ev.get("cost_usd") or 0.0),
+                cost,
                 int(ev.get("input_tokens") or 0),
                 int(ev.get("output_tokens") or 0),
                 ev.get("model") or "",
+                str(ev.get("endpoint_host") or "")[:255],
+                kind,
             ])
 
     def ingest_dive_run(
@@ -21783,12 +21775,14 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         attribution — no ABI changes to the interceptor required)."""
         cols = ["id", "node_id", "ts", "host", "url", "method",
                 "status_code", "latency_ms", "library", "source",
-                "cost_usd", "input_tokens", "output_tokens", "model"]
+                "cost_usd", "input_tokens", "output_tokens", "model",
+                "endpoint_host", "kind"]
         if session_id:
             sql = """
                 SELECT e.id, e.node_id, e.ts, e.host, e.url, e.method,
                        e.status_code, e.latency_ms, e.library, e.source,
-                       e.cost_usd, e.input_tokens, e.output_tokens, e.model
+                       e.cost_usd, e.input_tokens, e.output_tokens, e.model,
+                       COALESCE(e.endpoint_host, ''), COALESCE(e.kind, '')
                 FROM external_api_calls e
                 JOIN sessions s ON (
                     e.ts >= s.started_at
@@ -21813,7 +21807,8 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             sql = f"""
                 SELECT id, node_id, ts, host, url, method,
                        status_code, latency_ms, library, source,
-                       cost_usd, input_tokens, output_tokens, model
+                       cost_usd, input_tokens, output_tokens, model,
+                       COALESCE(endpoint_host, ''), COALESCE(kind, '')
                 FROM external_api_calls {where}
                 ORDER BY ts DESC LIMIT ?
             """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
@@ -21853,16 +21848,20 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
         on a 4.4 GB store with 8 readers and a writer: p50 0.21 s -> 0.06 s,
         p95 1.02 s -> 0.44 s, 2.7x the throughput, single-reader cost
         unchanged."""
+        def read():
+            cursor = self._read_cursor().execute(sql, params)
+            return redact_content_projection(cursor.fetchall(), cursor.description)
+
         try:
             gen = self._conn_generation
             try:
-                return self._read_cursor().execute(sql, params).fetchall()
+                return read()
             except Exception as first:
                 # A recovery closed the parent (and with it this cursor)
                 # between our generation read and the execute: refresh once.
                 if gen == self._conn_generation or _is_fatal_db_state(first):
                     raise
-                return self._read_cursor().execute(sql, params).fetchall()
+                return read()
         except Exception as exc:
             # An invalidated handle fails every read the same way. Until
             # 2026-09-02 only the flush path knew how to recover, so a daemon
@@ -21875,7 +21874,7 @@ class LocalStore(ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeAct
             _report_fatal_db_once(exc)
             if not self.recover_invalidated_db(exc, seen_generation=gen):
                 raise
-            return self._read_cursor().execute(sql, params).fetchall()
+            return read()
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -22223,6 +22222,12 @@ def _event_to_row(e: dict[str, Any], usage: dict[str, Any] | None = None) -> tup
         # v15 Trail typed columns, stamped on every new row (clawmetry.event_shape).
         role, block_kind, tool_name, is_error,
     )
+
+
+def _session_content_hash(session: dict[str, Any], redaction_version: int) -> str:
+    intent = _clean_intent(session.get("intent"))
+    source = (_clean_str(session.get("intent_source")) or "adapter") if intent else None
+    return _content_hash(_session_content_parts(session) + [intent, source, redaction_version])
 
 
 def _session_content_parts(session: dict[str, Any]) -> list[Any]:

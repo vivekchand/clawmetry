@@ -816,7 +816,7 @@ def test_cursor_ide_session_never_resolves_to_a_pid(tmp_path, monkeypatch):
 
 def test_cursor_cli_session_is_recognised(tmp_path, monkeypatch):
     """A session present in Cursor's CLI chat store IS a CLI session, so it
-    gets a real resolution attempt (here: no process, honest not-found)."""
+    gets a guarded resolution attempt; unqualified identity stays unknown."""
     chats = tmp_path / "chats" / "d10a1c600d91eeb605acc62dd97e0ff8" / "sid-1"
     chats.mkdir(parents=True)
     (chats / "meta.json").write_text('{"cwd": "/proj"}')
@@ -825,7 +825,8 @@ def test_cursor_cli_session_is_recognised(tmp_path, monkeypatch):
     assert info["ok"] is False
     assert info.get("unsupported") is not True
     assert info["reason"] in ("cursor_cli_session_process_not_found",
-                              "no_matching_process", "ambiguous_candidates")
+                              "no_matching_process", "ambiguous_candidates",
+                              "cursor_cli_session_identity_not_verified")
 
 
 def test_cursor_path_traversal_session_id_refused(tmp_path, monkeypatch):

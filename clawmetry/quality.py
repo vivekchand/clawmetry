@@ -25,7 +25,35 @@ Three rules now hold, and each one is load-bearing:
 
 from __future__ import annotations
 
+import math
 from typing import Any
+
+_WEIGHT_FLOOR = 0.05
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _nonneg_cost(val: Any) -> float:
+    c = _finite_float(val)
+    return c if (c is not None and c > 0.0) else 0.0
+
+
+def _weighted_avg(scored: list[tuple[dict[str, Any], dict[str, Any], float]]) -> float:
+    weighted, weights = 0.0, 0.0
+    for r, _a, s in scored:
+        w = max(_WEIGHT_FLOOR, _nonneg_cost(r.get("cost_usd")))
+        weighted += s * w
+        weights += w
+    return (weighted / weights) if weights else (
+        sum(s for _, _, s in scored) / len(scored))
 
 # Verdict → the "what went wrong" pattern label, and the per-session story.
 # Plain English, present tense, no ML vocabulary.
@@ -61,11 +89,8 @@ _VERDICT_WEIGHT: dict[str, float] = {
 
 def grade_for(score: float | None) -> str:
     """0.0..1.0 → A / B / C / D / F. None or invalid → '—' (no grade yet)."""
-    if score is None:
-        return "—"
-    try:
-        s = float(score)
-    except (TypeError, ValueError):
+    s = _finite_float(score)
+    if s is None:
         return "—"
     if s >= 0.90:
         return "A"
@@ -85,22 +110,25 @@ def session_score(assessment: dict[str, Any] | None) -> float | None:
     one" and the caller must exclude it from the average rather than treat it
     as a pass — the exact substitution that made the old grade meaningless.
     """
-    if not assessment or not assessment.get("measurable"):
+    if not isinstance(assessment, dict) or not assessment.get("measurable"):
         return None
-    verdicts = assessment.get("verdicts") or []
+    raw_verdicts = assessment.get("verdicts")
+    verdicts = [v for v in raw_verdicts if isinstance(v, dict)] if isinstance(raw_verdicts, list) else []
     if not verdicts:
         return 1.0
     worst = 0.0
     for v in verdicts:
         w = _VERDICT_WEIGHT.get(v.get("verdict") or "", 0.5)
-        conf = float(v.get("confidence") or 0.5)
+        raw_conf = _finite_float(v.get("confidence"))
+        conf = 0.5 if raw_conf is None else max(0.0, min(1.0, raw_conf))
         worst = max(worst, w * conf)
     return max(0.0, min(1.0, 1.0 - worst))
 
 
 def story_for(assessment: dict[str, Any] | None) -> str:
     """Plain-English one-liner for a rough run, taken from its top verdict."""
-    verdicts = (assessment or {}).get("verdicts") or []
+    raw_verdicts = assessment.get("verdicts") if isinstance(assessment, dict) else None
+    verdicts = [v for v in raw_verdicts if isinstance(v, dict)] if isinstance(raw_verdicts, list) else []
     if not verdicts:
         return "Nothing went obviously wrong."
     name = verdicts[0].get("verdict") or ""
@@ -120,12 +148,7 @@ def _title_or_id(row: dict[str, Any]) -> str:
 
 
 def _fmt_cost(cost: float | None) -> str:
-    if cost is None:
-        return "$0.00"
-    try:
-        c = float(cost)
-    except (TypeError, ValueError):
-        return "$0.00"
+    c = _nonneg_cost(cost)
     if c >= 0.01:
         return f"${c:.2f}"
     return "<$0.01" if c > 0 else "$0.00"
@@ -144,20 +167,26 @@ def compute_report_card(
 
     Never raises. Empty input yields an honest "nothing to grade yet".
     """
-    rows = rows or []
-    assessments = assessments or {}
+    if isinstance(rows, (str, bytes, dict)) or rows is None:
+        clean_rows: list[dict[str, Any]] = []
+    else:
+        clean_rows = [r for r in rows if isinstance(r, dict)]
+    assess_map = assessments if isinstance(assessments, dict) else {}
+    cap_patterns = max(0, max_patterns) if isinstance(max_patterns, int) and not isinstance(max_patterns, bool) else 6
+    cap_rough = max(0, max_rough_runs) if isinstance(max_rough_runs, int) and not isinstance(max_rough_runs, bool) else 5
 
     scored: list[tuple[dict, dict, float]] = []
     unmeasured: list[tuple[dict, dict]] = []
-    for r in rows:
-        a = assessments.get(str(r.get("session_id") or "")) or {}
+    for r in clean_rows:
+        raw_a = assess_map.get(str(r.get("session_id") or ""))
+        a = raw_a if isinstance(raw_a, dict) else {}
         s = session_score(a)
         if s is None:
             unmeasured.append((r, a))
         else:
             scored.append((r, a, s))
 
-    total = len(rows)
+    total = len(clean_rows)
     graded = len(scored)
 
     if graded == 0:
@@ -181,30 +210,21 @@ def compute_report_card(
     # and it is how a window with $171 of rough runs was scoring an A.
     # The floor keeps zero-cost sessions counting for something so a free
     # runtime is not silently ungraded.
-    _FLOOR = 0.05
-    weighted, weights = 0.0, 0.0
-    for r, _a, s in scored:
-        try:
-            w = max(_FLOOR, float(r.get("cost_usd") or 0))
-        except (TypeError, ValueError):
-            w = _FLOOR
-        weighted += s * w
-        weights += w
-    avg_score = (weighted / weights) if weights else (
-        sum(s for _, _, s in scored) / graded)
+    avg_score = _weighted_avg(scored)
     grade = grade_for(avg_score)
 
     clean = [(r, a) for (r, a, s) in scored if not (a.get("verdicts") or [])]
     rough = [(r, a, s) for (r, a, s) in scored if (a.get("verdicts") or [])]
 
-    # Rank rough runs by cost — the operator's real priority is what the
+    # Rank rough runs by cost: the operator's real priority is what the
     # failure cost them, not how confident we are about it.
     rough_sorted = sorted(
-        rough, key=lambda t: -float(t[0].get("cost_usd") or 0))
+        rough, key=lambda t: -_nonneg_cost(t[0].get("cost_usd")))
 
     by_pattern: dict[str, dict[str, Any]] = {}
     for r, a, _s in rough:
-        top = (a.get("verdicts") or [{}])[0]
+        raw_v = a.get("verdicts")
+        top = next((v for v in raw_v if isinstance(v, dict)), {}) if isinstance(raw_v, list) else {}
         name = top.get("verdict") or ""
         label = _VERDICT_COPY.get(name, {}).get(
             "label", "Ended without a clean result")
@@ -212,25 +232,17 @@ def compute_report_card(
             "label": label, "verdict": name, "count": 0, "cost": 0.0,
         })
         p["count"] += 1
-        try:
-            p["cost"] += float(r.get("cost_usd") or 0)
-        except (TypeError, ValueError):
-            pass
+        p["cost"] += _nonneg_cost(r.get("cost_usd"))
 
-    patterns = sorted(by_pattern.values(), key=lambda p: -p["cost"])[:max_patterns]
+    patterns = sorted(by_pattern.values(), key=lambda p: -p["cost"])[:cap_patterns]
     for p in patterns:
         p["cost_display"] = _fmt_cost(p["cost"])
         p.pop("cost", None)
 
-    rough_total_cost = 0.0
-    for r, _a, _s in rough:
-        try:
-            rough_total_cost += float(r.get("cost_usd") or 0)
-        except (TypeError, ValueError):
-            pass
+    rough_total_cost = sum(_nonneg_cost(r.get("cost_usd")) for r, _a, _s in rough)
 
     rough_runs_out: list[dict[str, Any]] = []
-    for r, a, s in rough_sorted[:max_rough_runs]:
+    for r, a, s in rough_sorted[:cap_rough]:
         verdicts = a.get("verdicts") or []
         rough_runs_out.append({
             "session_id":   r.get("session_id"),
@@ -252,12 +264,7 @@ def compute_report_card(
         vs_prior = "up" if delta > 0.03 else ("down" if delta < -0.03 else "same")
 
     n_clean, n_rough = len(clean), len(rough)
-    total_cost = 0.0
-    for r, _a, _s in scored:
-        try:
-            total_cost += float(r.get("cost_usd") or 0)
-        except (TypeError, ValueError):
-            pass
+    total_cost = sum(_nonneg_cost(r.get("cost_usd")) for r, _a, _s in scored)
     rough_share = (rough_total_cost / total_cost) if total_cost > 0 else 0.0
 
     # The headline reads the money, not just the letter. "Did good work" over
@@ -319,13 +326,17 @@ def compute_report_card(
 
 
 def _avg_score(rows, assessments) -> float | None:
-    """Mean score over gradeable sessions only. None when none are."""
-    if not rows:
+    """Cost-weighted mean score over gradeable sessions only. None when none are."""
+    if isinstance(rows, (str, bytes, dict)) or not rows:
         return None
-    assessments = assessments or {}
-    vals = []
+    assess_map = assessments if isinstance(assessments, dict) else {}
+    scored: list[tuple[dict[str, Any], dict[str, Any], float]] = []
     for r in rows:
-        s = session_score(assessments.get(str(r.get("session_id") or "")) or {})
+        if not isinstance(r, dict):
+            continue
+        raw_a = assess_map.get(str(r.get("session_id") or ""))
+        a = raw_a if isinstance(raw_a, dict) else {}
+        s = session_score(a)
         if s is not None:
-            vals.append(s)
-    return sum(vals) / len(vals) if vals else None
+            scored.append((r, a, s))
+    return _weighted_avg(scored) if scored else None

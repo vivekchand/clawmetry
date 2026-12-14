@@ -38,7 +38,8 @@
     "AC-ASIMOV-",
     "AC-RPC-CP-",
     "AC-CHATGPT-",
-    "AC-BRAND-"
+    "AC-BRAND-",
+    "AC-PROM-"
   ],
   "external_prefixes": {
     "AC-CLOUD-": "clawmetry-cloud",
@@ -3340,6 +3341,90 @@
       "doc": "First custom application Costs view",
       "doc_id": "docs/product-records/application-costs-first-view.md",
       "text": "Real newly instrumented work shall be verified through receiver, writer, local and encrypted hosted Costs and trace drill-down. The published wheel and production browser must pass before this increment is done."
+    },
+    {
+      "id": "AC-PROM-010.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Resolve actual adapter and persisted CLI IDs to the intended disposable process. Keep shared-editor, ambiguous, exited, foreign-owned and recycled-PID cases refused. Verify actual safe pause/resume/stop outcomes in supported environments."
+    },
+    {
+      "id": "AC-PROM-011.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Retain native per-turn models when present through storage and both UIs; absent model information remains unknown. Test mixed-model native bubbles and do not infer a full switch history from one configured model."
+    },
+    {
+      "id": "AC-PROM-017.1",
+      "doc": "Session content privacy",
+      "doc_id": "promise-repair-20261212",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Apply the declared content policy to every session text/metadata path before persistence, query, sync and export. Preserve safe IDs, diagnostic fields and opt-out semantics; add boundary tests with inert synthetic secrets and migration/redaction provenance."
+    },
+    {
+      "id": "AC-PROM-004.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Use durable incremental continuation or fair complete pagination. Cross both limits, append more activity, rotate/restart and show newest events locally and in cloud without losing or double-counting history. Increasing a fixed cap is insufficient."
+    },
+    {
+      "id": "AC-PROM-001.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Ingest historical JSONL and current SQLite concurrently with stable identity, correct agent attribution, bounded catch-up and deduplication. Prove newest SQL events appear after restart without deleting archives."
+    },
+    {
+      "id": "AC-PROM-002.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Auto-discover every supported named-agent store, preserve distinct agent/session identities and independent cursors, and test main-plus-named and named-only deployments through store and UI."
+    },
+    {
+      "id": "AC-PROM-003.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Advance only over durable or explicitly quarantined progress. Retry transient failures, including failed middle rows, without duplicates or permanent starvation after restart."
+    },
+    {
+      "id": "AC-PROM-046.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Use an authoritative runtime/job identity for every schedule operation. Implement supported native Hermes management or explicitly refuse it; never send an operation to another runtime. Test identical job IDs on two runtimes, ownership, missing capability, and safe create/update/run/delete against disposable jobs."
+    },
+    {
+      "id": "AC-PROM-008.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Carry rate provenance and priced coverage through storage, totals, alerts, budgets and exports. Keep unknown unpriceable unless a distinct baseline estimate is explicitly selected and labeled; never call a generic fallback a known model rate."
+    },
+    {
+      "id": "AC-PROM-005.1",
+      "doc": "Promise repair",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/issues/2948",
+      "text": "When the documented scenario is exercised on the current delivered artifact, the system shall meet this outcome: Preserve per-response model, provider, usage and cache semantics; value each call and reconcile event/model/hour/session totals. Include thinking-only turns, replay, unknown rates and historical repair provenance."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.1",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "After a successful nonempty type, age or size event deletion returns, subsequent event-list, on-demand event aggregate and spend-flow reads shall reflect the remaining committed events without waiting for cache expiry. Surviving runtime/session scopes shall remain correct."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.2",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "A read computation that began before deletion shall not repopulate any of those caches with pre-deletion data after the deletion commits. An already-running read may return its own earlier snapshot; later reads shall not inherit it from cache."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.3",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "A deletion transaction that rolls back shall preserve stored events and usable preexisting cache results. An empty deletion shall not discard valid event-query caches unnecessarily."
+    },
+    {
+      "id": "AC-OBS-RET-CACHE-001.4",
+      "doc": "Committed event cache visibility",
+      "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
+      "text": "After fresh post-deletion results populate caches, repeated reads shall reuse them under the existing TTLs. The repair shall add no database scan, polling loop, dependency, persistent schema or raw-source read."
     }
   ]
 }

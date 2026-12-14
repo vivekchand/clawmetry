@@ -595,7 +595,35 @@ def test_activate_and_version_in_effect_guard_malformed_inputs():
     assert status == 200
     assert pe.activate(pb.load_price_book(), now="not-a-datetime") is None
 
+    assert pb._normalize_iso_datetime(" 2026-09-10T08:00:00z ".strip()) == "2026-09-10T08:00:00+00:00"
+    assert pb._normalize_iso_datetime("2026-09-10T10:00:00+0200") == "2026-09-10T10:00:00+02:00"
+    assert pb._normalize_iso_datetime("2026-09-10T08:00:00.5Z") == "2026-09-10T08:00:00.500000+00:00"
+    assert (
+        pb._normalize_iso_datetime("2026-09-10T08:00:00.123456789+00:00")
+        == "2026-09-10T08:00:00.123456+00:00"
+    )
+    assert pb._normalize_iso_datetime("2026-09-10T08:00:00.5") == "2026-09-10T08:00:00.500000"
+
     assert pe._parse_at(" 2026-09-10T08:00:00z ") == V1_AT
+    assert pe._parse_at("2026-09-10T10:00:00+0200") == V1_AT
+    assert pe._parse_at("2026-09-10T08:00:00.5Z") == datetime(
+        2026, 9, 10, 8, 0, 0, 500_000, tzinfo=timezone.utc
+    )
+    assert pe._parse_at("2026-09-10T08:00:00.123456789+00:00") == datetime(
+        2026, 9, 10, 8, 0, 0, 123_456, tzinfo=timezone.utc
+    )
+    assert pb.parse_observed_at("2026-09-10T10:00:00+0200") == V1_AT
+    assert pb.parse_observed_at("2026-09-10T08:00:00.5z") == datetime(
+        2026, 9, 10, 8, 0, 0, 500_000, tzinfo=timezone.utc
+    )
+    assert pb.parse_observed_at("2026-09-10T08:00:00.5") == datetime(
+        2026, 9, 10, 8, 0, 0, 500_000, tzinfo=timezone.utc
+    )
+    assert pb._parse_book_time("2026-09-10T10:00:00+0200")[0] == V1_AT
+    assert pb._parse_book_time("2026-09-10T08:00:00.5z")[0] == datetime(
+        2026, 9, 10, 8, 0, 0, 500_000, tzinfo=timezone.utc
+    )
+    assert pb._parse_book_time("2026-09-10T08:00:00.5")[0] is None
     assert pe.version_in_effect(datetime(2026, 9, 10, 10, 0), pe.timeline()) is None
     valid_row = {"version": "pb1-" + "a" * 20, "activated_at": "2026-09-10T08:00:00Z"}
     assert pe.version_in_effect(V2_AT, [None, {"activated_at": "bad"}, valid_row]) == valid_row

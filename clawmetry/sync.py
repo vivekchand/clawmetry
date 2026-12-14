@@ -3535,6 +3535,71 @@ def _list_session_jsonls(sessions_dir) -> list[str]:
     return out
 
 
+def _openclaw_source_agent(sid):
+    from clawmetry.openclaw_sources import native_identity
+    return native_identity(sid)[0]
+
+
+def _openclaw_session_sources(paths=None, state=None):
+    from clawmetry.openclaw_sources import discover
+    legacy = (paths or {}).get("_legacy_sessions_dir") or (paths or {}).get("sessions_dir")
+    if not legacy:
+        legacy = os.path.join(_get_openclaw_dir(), "agents", "main", "sessions")
+    if paths is not None:
+        paths.setdefault("_legacy_sessions_dir", legacy)
+    return discover(_get_openclaw_dir(), legacy, state)
+
+
+def _openclaw_source_files(paths=None, state=None):
+    out = []
+    for source in _openclaw_session_sources(paths, state):
+        for path in _list_session_jsonls(source["directory"]):
+            try:
+                out.append((source, path, os.path.getmtime(path)))
+            except OSError:
+                continue
+    out.sort(key=lambda item: (-item[2], item[1]))
+    return out
+
+
+def _openclaw_combined_index(paths=None):
+    """Daemon snapshot projection with the same IDs used by durable ingest."""
+    from clawmetry.openclaw_sources import read_index, session_id
+    combined = {}
+    for source in _openclaw_session_sources(paths):
+        for key, metadata in read_index(source).items():
+            if not isinstance(metadata, dict):
+                continue
+            row = dict(metadata)
+            if row.get("sessionId"):
+                row["sessionId"] = session_id(source["agent"], row["sessionId"])
+            if row.get("sessionFile"):
+                basename = _canonical_session_file(row["sessionFile"])
+                row["sessionFile"] = session_id(source["agent"], basename[:-6]) + ".jsonl"
+            row["_source_agent"] = source["agent"]
+            previous = combined.get(key)
+            try:
+                current_stamp = float(row.get("updatedAt") or 0)
+            except (TypeError, ValueError):
+                current_stamp = 0
+            try:
+                old_stamp = float((previous or {}).get("updatedAt") or 0)
+            except (TypeError, ValueError):
+                old_stamp = 0
+            if previous is None or current_stamp >= old_stamp:
+                combined[key] = row
+    return combined
+
+
+def _openclaw_source_subagent(source, fname):
+    from clawmetry.openclaw_sources import read_index, session_id
+    for key, metadata in read_index(source).items():
+        if ":subagent:" in key and isinstance(metadata, dict):
+            if os.path.basename(metadata.get("sessionFile") or "") == fname:
+                return session_id(source["agent"], key.rsplit(":", 1)[-1])
+    return None
+
+
 def _canonical_session_file(name: str) -> str:
     """Return the canonical `<session_id>.jsonl` form for a session path.
 
@@ -3555,36 +3620,20 @@ def sync_sessions(config: dict, state: dict, paths: dict) -> int:
     if not _sync_allowed():
         return 0
     _record_sync_progress("sessions", 0)
-    sessions_dir = _openclaw_sessions_dir(paths, state)
+    from clawmetry.openclaw_sources import session_id as _source_session_id
+    from clawmetry.native_journal import read_page, matches, MAX_PAGE_BYTES, MAX_RECORD_BYTES
+    source_files = _openclaw_source_files(paths, state)
     api_key = config["api_key"]
     enc_key = config.get("encryption_key")
     node_id = config["node_id"]
     last_ids: dict = state.setdefault("last_event_ids", {})
+    offsets = state.setdefault("openclaw_history_offsets", {})
     total = 0
+    scanned = 0
+    byte_budget = MAX_PAGE_BYTES
+    deadline = time.monotonic() + 8.0
 
-    # Build file-basename → subagent_id map from sessions.json index.
-    # Each sub-agent session has a *different* UUID as its key vs. its .jsonl filename.
-    # Without this mapping the cloud UI cannot correlate blobs → sub-agent sessions.
-    file_to_subagent_id: dict[str, str] = {}
-    index_path = os.path.join(sessions_dir, "sessions.json")
-    if os.path.isfile(index_path):
-        try:
-            with open(index_path) as _fi:
-                _idx = json.load(_fi)
-            for _k, _meta in _idx.items():
-                if ":subagent:" in _k and isinstance(_meta, dict):
-                    _sf = _meta.get("sessionFile", "")
-                    if _sf:
-                        _fn = os.path.basename(_sf)  # e.g. "00b5b41b-…jsonl"
-                        file_to_subagent_id[_fn] = _k.split(":")[
-                            -1
-                        ]  # e.g. "317db68b-…"
-        except Exception:
-            pass
-
-    jsonl_files = _list_session_jsonls(sessions_dir)
-    # Sort newest-first so recent sessions sync before old ones
-    jsonl_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    jsonl_files = [item[1] for item in source_files]
 
     # OpenClaw 2026.9.x+ keeps live transcripts in SQLite; _openclaw_sessions_dir
     # above mirrors them back to .jsonl. Still nothing to read while the state
@@ -3592,64 +3641,58 @@ def sync_sessions(config: dict, state: dict, paths: dict) -> int:
     if not jsonl_files and _openclaw_state_sqlite().exists():
         _warn_sqlite_migration_once()
 
-    for fpath in jsonl_files:
-        if total >= MAX_EVENTS_PER_CYCLE:
+    turn = int(state.get("openclaw_file_turn", 0)) % max(1, len(source_files))
+    source_files = source_files[turn:] + source_files[:turn]
+    source_count = len(source_files)
+    for source, fpath, _mtime in source_files:
+        if scanned >= MAX_EVENTS_PER_CYCLE or time.monotonic() >= deadline:
             break  # continue next cycle; progress is saved per-file
 
         fname = os.path.basename(fpath)
         # Cloud keys session rows on the canonical `<uuid>.jsonl`. For an
         # archived `<uuid>.jsonl.reset.<ts>` we want events to land under
         # the same session row, not spawn a per-archive ghost.
-        cloud_fname = _canonical_session_file(fname)
-        last_line = last_ids.get(fname, 0)
-        batch: list[dict] = []
-        subagent_id = file_to_subagent_id.get(cloud_fname) or file_to_subagent_id.get(fname)
-
+        cloud_fname = _source_session_id(source["agent"], _canonical_session_file(fname)[:-6]) + ".jsonl"
+        cursor_key = source["key"] + "/" + fname
+        # Legacy line-only state is replayed once: its source provenance
+        # was ambiguous, and seeking by byte keeps large backfills bounded.
+        last_line = last_ids.get(cursor_key, 0) if cursor_key in offsets else 0
+        offset = int(offsets.get(cursor_key, 0))
+        fingerprints = state.setdefault("openclaw_source_files", {})
         try:
-            with open(fpath, "r", errors="replace") as f:
-                new_lines = list(islice(f, last_line, None))
-
-            line_cursor = last_line
-            for i, raw in enumerate(new_lines, start=last_line):
-                raw = raw.strip()
-                if not raw:
-                    line_cursor = i + 1
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except Exception:
-                    line_cursor = i + 1
-                    continue
-
-                # Full content — encrypted before leaving machine
-                batch.append(obj)
-                line_cursor = i + 1
-
-                if len(batch) >= BATCH_SIZE:
-                    _flush_session_batch(
-                        batch, cloud_fname, api_key, enc_key, node_id, subagent_id
-                    )
-                    total += len(batch)
-                    batch = []
-                    # Save progress after each batch so restarts don't re-upload
-                    last_ids[fname] = line_cursor
-                    if total >= MAX_EVENTS_PER_CYCLE:
-                        break
-
+            stat = os.stat(fpath)
+        except OSError:
+            continue
+        previous = fingerprints.get(cursor_key) or {}
+        subagent_id = _openclaw_source_subagent(source, _canonical_session_file(fname))
+        try:
+            cursor = dict(previous)
+            cursor["offset"] = offset
+            page = read_page(fpath, cursor, records=min(BATCH_SIZE, MAX_EVENTS_PER_CYCLE - scanned),
+                             byte_limit=byte_budget)
+            candidate = page["cursor"]
+            batch = page["records"]
+            scanned += page["records_read"]
+            byte_budget -= page["bytes_read"]
             if batch:
-                _flush_session_batch(
-                    batch, cloud_fname, api_key, enc_key, node_id, subagent_id
-                )
+                _flush_session_batch(batch, cloud_fname, api_key, enc_key, node_id, subagent_id)
                 total += len(batch)
-
-            # line_cursor tracks our furthest position in the file (inclusive
-            # of lines we skipped as blank/malformed), so it is always the
-            # correct "next start offset". The previous `len(all_lines)` ref
-            # was stale from a pre-islice implementation that read the whole
-            # file — it raised NameError on every call, spamming warnings
-            # and preventing the cursor from advancing past the last BATCH_SIZE
-            # flush.
-            last_ids[fname] = line_cursor
+            check_offset = int((candidate.get("scan") or {}).get("position", candidate["offset"]))
+            anchor = (candidate.get("scan") or {}).get("anchor", candidate["anchor"])
+            if not matches(fpath, anchor, check_offset):
+                raise RuntimeError("Native journal changed during persistence; retrying source")
+            if page["coverage"]:
+                coverage = state.setdefault("openclaw_source_coverage", {}).setdefault(cursor_key, {})
+                for item in page["coverage"]:
+                    coverage[str(item["generation"]) + ":" + str(item["start"])] = item
+                log.warning("OpenClaw source has %d withheld or malformed records; coverage is partial", len(page["coverage"]))
+            fingerprints[cursor_key] = candidate
+            offsets[cursor_key] = candidate["offset"]
+            last_ids[cursor_key] = (last_line if candidate["generation"] == previous.get("generation", 0) else 0) + page["records_read"]
+            if byte_budget < MAX_RECORD_BYTES + 1:
+                break
+            if page["records_read"] and candidate["offset"] < stat.st_size:
+                source_files.append((source, fpath, _mtime))
 
         except Exception as e:
             log.warning(f"Session sync error ({fname}): {e}")
@@ -3658,10 +3701,27 @@ def sync_sessions(config: dict, state: dict, paths: dict) -> int:
     # (they would mint phantom sessions) are the ONLY place OpenClaw writes
     # what the agent was given. Read just that event type out of them.
     try:
-        total += _sync_trajectory_context(sessions_dir, state, node_id)
+        for source in _openclaw_session_sources(paths):
+            total += _sync_trajectory_context(source["directory"], state, node_id,
+                                              source_agent=source["agent"])
     except Exception as _e:
         log.debug("trajectory context sync skipped: %s", _e)
 
+    try:
+        from clawmetry import local_store as _ls_replay
+        replay_store = _ls_replay.get_store() if _ls_replay.is_writer_owner() else None
+        from clawmetry.openclaw_sources import session_id as _replay_sid
+        # History rotates its file order separately. Use a stable session
+        # order here, or the two rotations repeatedly select the same owner.
+        replay_sids = sorted({_replay_sid(source["agent"], _canonical_session_file(path)[:-6])
+                              for source, path, _ in source_files[:source_count]})
+        replay_turn = int(state.get("openclaw_replay_turn", 0)) % max(1, len(replay_sids))
+        if replay_sids and replay_store is not None:
+            _ingest_openclaw_replay_events(replay_store, replay_sids[replay_turn])
+        state["openclaw_replay_turn"] = (replay_turn + 1) % max(1, len(replay_sids))
+    except Exception as exc:
+        log.debug("OpenClaw replay continuation deferred: %s", exc)
+    state["openclaw_file_turn"] = (turn + 1) % max(1, source_count)
     _record_sync_progress("sessions", total, total)
     return total
 
@@ -3688,84 +3748,70 @@ def _trajectory_sidecars(sessions_dir) -> list[str]:
 
 
 def _sync_trajectory_context(sessions_dir, state: dict, node_id: str,
-                             agent_type: str = "openclaw") -> int:
-    """Ingest ``context.compiled`` events from OpenClaw trajectory sidecars.
-
-    The sidecar line shape (openclaw dist, run-attempt ``recordEvent``)::
-
-        {traceSchema: "openclaw-trajectory", schemaVersion: 1, type, ts, seq,
-         sessionId, sessionKey, runId, workspaceDir, provider, modelId,
-         modelApi, data: {systemPrompt, prompt, messages, tools[], ...}}
-
-    Only ``type == "context.compiled"`` lines are read; every other trajectory
-    event is already represented by the canonical transcript, and ingesting
-    the sidecar wholesale is what produced phantom ``<uuid>.trajectory``
-    sessions before. The session id is the sidecar's own ``sessionId`` (the
-    same uuid as ``<sid>.jsonl``), so the rows join the real session. Each
-    line becomes one ``events`` row (shrunk: see
-    ``session_context.compact_raw_event_data``) and, via the store's ingest
-    chokepoint, its ``session_context`` rows. Progress is a per-file line
-    cursor in ``state["trajectory_ctx_cursor"]``. Returns lines ingested."""
-    files = _trajectory_sidecars(sessions_dir)
+                             agent_type: str = "openclaw", *, source_agent="main") -> int:
+    """Persist bounded context pages; acknowledge only after a durable flush."""
+    from clawmetry import local_store
+    from clawmetry.native_journal import read_page, matches, instant, MAX_PAGE_BYTES, MAX_RECORD_BYTES
+    from clawmetry.openclaw_sources import session_id
+    store = local_store.get_store()
+    if store is None or getattr(store, "_read_only", False) is True:
+        return 0
+    files = sorted(_trajectory_sidecars(sessions_dir))
     if not files:
         return 0
-    from clawmetry import local_store as _ls
-    store = _ls.get_store()
-    cursors: dict = state.setdefault("trajectory_ctx_cursor", {})
-    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    ingested = 0
-    for fpath in files:
-        if ingested >= _TRAJECTORY_CTX_MAX_LINES_PER_CYCLE:
+    turn = int(state.get("trajectory_ctx_turn", 0)) % len(files)
+    files = files[turn:] + files[:turn]
+    cursors = state.setdefault("trajectory_ctx_sources", {})
+    legacy = state.setdefault("trajectory_ctx_cursor", {})
+    pending = {}
+    count = scanned = 0
+    byte_budget = MAX_PAGE_BYTES
+    deadline = time.monotonic() + 8.0
+    for path in files:
+        if scanned >= _TRAJECTORY_CTX_MAX_LINES_PER_CYCLE or byte_budget < MAX_RECORD_BYTES + 1 or time.monotonic() >= deadline:
             break
-        fname = os.path.basename(fpath)
-        sid_from_name = fname[: -len(".trajectory.jsonl")]
-        start = int(cursors.get(fname, 0) or 0)
-        cursor = start
+        key = os.path.realpath(path)
         try:
-            with open(fpath, "r", errors="replace") as fh:
-                for i, raw in enumerate(islice(fh, start, None), start=start):
-                    cursor = i + 1
-                    if not raw or len(raw) > _TRAJECTORY_CTX_MAX_LINE_BYTES:
-                        continue
-                    # Cheap pre-filter before json.loads on a large line.
-                    if '"context.compiled"' not in raw:
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict) or obj.get("type") != "context.compiled":
-                        continue
-                    sid = str(obj.get("sessionId") or sid_from_name)
-                    ts = obj.get("ts") or obj.get("timestamp") or ""
-                    if not ts:
-                        continue
-                    seq = obj.get("seq")
-                    eid = f"{sid}:ctx:{seq}" if seq is not None else f"{sid}:ctx:{ts}"
-                    store.ingest({
-                        "id": eid,
-                        "agent_type": agent_type,
-                        "node_id": node_id,
-                        "agent_id": "main",
-                        "session_id": sid,
-                        "workspace_id": obj.get("workspaceDir"),
-                        "event_type": "context.compiled",
-                        "ts": str(ts),
-                        "data": obj,
-                        "model": obj.get("modelId") or None,
-                    })
-                    ingested += 1
-                    if ingested >= _TRAJECTORY_CTX_MAX_LINES_PER_CYCLE:
-                        break
-            cursors[fname] = cursor
-        except Exception as _e:
-            log.debug("trajectory context read failed (%s): %s", fname, _e)
-    if ingested:
+            page = read_page(path, cursors.get(key) or {},
+                             records=_TRAJECTORY_CTX_MAX_LINES_PER_CYCLE - scanned, byte_limit=byte_budget)
+            scanned += page["records_read"]
+            byte_budget -= page["bytes_read"]
+            for record in page["records"]:
+                if record.get("type") != "context.compiled":
+                    continue
+                native_time = instant(record.get("ts") if record.get("ts") is not None else record.get("timestamp"))
+                if native_time is None:
+                    continue
+                native_sid = str(record.get("sessionId") or os.path.basename(path)[:-len(".trajectory.jsonl")])
+                sid = session_id(source_agent, native_sid)
+                seq = record.get("seq")
+                timestamp = native_time.isoformat().replace("+00:00", "Z")
+                event_id = f"{sid}:ctx:{seq}" if seq is not None else f"{sid}:ctx:{timestamp}"
+                store.ingest({"id": event_id, "agent_type": agent_type, "node_id": node_id,
+                    "agent_id": source_agent, "session_id": sid, "workspace_id": record.get("workspaceDir"),
+                    "event_type": "context.compiled", "ts": timestamp, "data": record,
+                    "model": record.get("modelId") or None})
+                count += 1
+            pending[key] = page
+        except Exception as exc:
+            log.debug("Native context page deferred: %s", exc)
+    if count:
         try:
             store.flush()
         except Exception:
-            pass
-    return ingested
+            return 0
+    for key, page in pending.items():
+        candidate = page["cursor"]
+        boundary = (candidate.get("scan") or {}).get("position", candidate["offset"])
+        anchor = (candidate.get("scan") or {}).get("anchor", candidate["anchor"])
+        if matches(key, anchor, boundary):
+            cursors[key] = candidate
+            legacy[key] = candidate["record_no"]
+            for item in page["coverage"]:
+                state.setdefault("openclaw_source_coverage", {}).setdefault(key, {})[
+                    str(item["generation"]) + ":" + str(item["start"])] = item
+    state["trajectory_ctx_turn"] = (turn + 1) % len(files)
+    return count
 
 
 def _parse_openclaw_subagent_index(index) -> dict:
@@ -4198,17 +4244,18 @@ def _flush_session_batch(
     #   (a) already durable or (b) re-read on restart and idempotently
     #   collapsed by INSERT OR IGNORE on the canonical event id.
     #
-    # Cloud-sync independence: local ingest+flush failures are logged but do
-    # not block the cloud POST below. The MOAT mandate is local-first, but
-    # cloud-first behaviour is preserved for users on read-only ~/.clawmetry/
-    # or partial installs without DuckDB. The next flusher tick (or daemon
-    # restart) will retry the local write; INSERT OR IGNORE makes it safe.
+    # A local failure must reach the caller so its durable source cursor
+    # stays behind the failed batch. Cloud delivery has its own retry queue.
     try:
-        _local_ingest_session_batch(batch, fname, node_id, subagent_id, agent_type)
         from clawmetry import local_store as _ls
-        _ls.get_store().flush()
+        writer = _ls.get_store()
+        if writer is None or getattr(writer, "_read_only", False) is True:
+            raise RuntimeError("The local event writer is unavailable")
+        _local_ingest_session_batch(batch, fname, node_id, subagent_id, agent_type)
+        writer.flush()
     except Exception as _e:
-        log.warning("local-store ingest/flush failed (cloud sync continues): %s", _e)
+        log.warning("local-store ingest/flush failed; source will retry: %s", _e)
+        raise
 
     payload = {"session_file": fname, "node_id": node_id, "events": batch}
     # Include subagent_id so the cloud can correlate blobs → sub-agent sessions.
@@ -4945,12 +4992,28 @@ def _parse_v3_event(
         "session_id": session_id,
         "workspace_id": None,
         "event_type": event_type,
-        "ts": str(ts),
+        "ts": _native_event_timestamp(ts),
         "data": data,
         "cost_usd": cost_usd,
         "token_count": token_count,
         "model": model,
     }
+
+
+def _native_event_timestamp(value):
+    """Normalize known instants without changing node-local naive times."""
+    from datetime import datetime
+    from clawmetry.native_journal import instant
+    if isinstance(value, str):
+        try:
+            if datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is None:
+                # The shared calendar contract treats zone-less native time
+                # as local. Giving it a UTC suffix changes its calendar day.
+                return value
+        except ValueError:
+            pass
+    parsed = instant(value)
+    return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z") if parsed is not None else str(value)
 
 
 def _local_ingest_session_batch(
@@ -4980,6 +5043,8 @@ def _local_ingest_session_batch(
     # session_file is like '<uuid>.jsonl' — use the uuid as the canonical
     # session_id so the dashboard's per-session views can correlate.
     session_id = subagent_id or session_file.split(".jsonl", 1)[0]
+    from clawmetry.openclaw_sources import native_identity
+    source_agent, _native_id = native_identity(session_id)
     # Harvest the session's working directory / git branch as we walk the
     # batch. Every runtime that writes a transcript stamps these per line
     # (Claude Code carries `cwd` + `gitBranch` on nearly all of them), but no
@@ -5014,6 +5079,9 @@ def _local_ingest_session_batch(
         if _is_v3_event(obj):
             row = _parse_v3_event(obj, session_id, node_id, agent_type)
             if row is not None:
+                if source_agent != "main":
+                    row["agent_id"] = source_agent
+                    row["id"] = f"{session_id}:{row['id']}"
                 if obj.get("_nemo_rk"):
                     row["runtime_kind"] = str(obj["_nemo_rk"])
                 rows.append(row)
@@ -5037,6 +5105,8 @@ def _local_ingest_session_batch(
                 or f"{session_id}:{obj.get('timestamp','?')}:{obj.get('type','?')}"
             )
         ts = obj.get("timestamp") or obj.get("ts") or ""
+        if source_agent != "main":
+            eid = f"{session_id}:{eid}"
         if not ts:
             # Skip events with no timestamp — the local store's index assumes
             # ts is set, and filtering them out is safer than synthesising one.
@@ -5058,11 +5128,11 @@ def _local_ingest_session_batch(
             "id": str(eid),
             "agent_type": agent_type,
             "node_id": node_id,
-            "agent_id": obj.get("agent_id") or "main",
+            "agent_id": source_agent if source_agent != "main" else obj.get("agent_id") or "main",
             "session_id": session_id,
             "workspace_id": obj.get("workspace") or obj.get("workspace_id"),
             "event_type": str(obj.get("type") or obj.get("event_type") or "unknown"),
-            "ts": str(ts),
+            "ts": _native_event_timestamp(ts),
             "data": data_payload,
             "cost_usd": cost_usd,
             "token_count": token_count,
@@ -5109,42 +5179,51 @@ def _local_ingest_session_batch(
             store.ingest_spans_batch(_spans)
     except Exception as _e:
         log.debug("span reconstruction skipped (non-fatal): %s", _e)
-    # Replay stream (#4816): the canonical replay_events rows for this
-    # session, re-read from the transcript the batch came from plus the
-    # read-only OpenClaw state database. Idempotent (upsert on span_id), so
-    # a grown transcript simply re-delivers the same ids. OpenClaw only: a
-    # NemoClaw sandbox batch on this shape has no state database to join,
-    # and a sub-agent batch is keyed on a session key, not a transcript.
-    if agent_type == "openclaw" and not subagent_id:
-        try:
-            _ingest_openclaw_replay_events(store, session_id)
-        except Exception as _e:
-            log.debug("openclaw replay ingest skipped (non-fatal): %s", _e)
-
 
 def _ingest_openclaw_replay_events(store, session_id: str,
                                    limit: int = 5000) -> int:
-    """Write the OpenClaw replay stream for one session (#4816).
-
-    Mirrors ``_ingest_family_replay_events`` for the OpenClaw path, which
-    never ran through ``sync_family_runtimes``. Best effort: a mapper or
-    store failure logs and returns 0, so the transcript ingest that called
-    us is never affected. Returns the number of rows written.
-    """
-    if not session_id or ":" in session_id:
-        return 0  # runtime-prefixed ids belong to the family path
-    try:
-        from clawmetry.adapters.openclaw import OpenClawAdapter
-        rows = list(OpenClawAdapter().iter_replay_events(session_id, limit=limit))
-    except Exception as _e:
-        log.debug("openclaw replay mapper failed (%s): %s", session_id, _e)
+    """Persist bounded replay pages and durable source continuations."""
+    from clawmetry.openclaw_sources import native_identity, PREFIX
+    if not session_id or (":" in session_id and not session_id.startswith(PREFIX)):
         return 0
-    if not rows:
+    if getattr(store, "_read_only", False) is True:
         return 0
     try:
-        return int(store.ingest_replay_events(rows) or 0)
-    except Exception as _e:
-        log.debug("openclaw replay write failed (%s): %s", session_id, _e)
+        from clawmetry.openclaw_replay_progress import ingest_source, _saved, _commit
+        from clawmetry.native_journal import MAX_PAGE_BYTES, MAX_RECORD_BYTES
+        import hashlib
+        from clawmetry.adapters.openclaw_replay import default_sessions_dir
+        agent, native = native_identity(session_id)
+        sources = [source for source in _openclaw_session_sources() if source["agent"] == agent]
+        if not sources and agent == "main":
+            directory = default_sessions_dir()
+            sources = [{"directory": directory}] if directory else []
+        paths = sorted({path for source in sources for path in _list_session_jsonls(source["directory"])
+                        if _canonical_session_file(path) == native + ".jsonl"})
+        turn_key = "native-replay-turn:" + hashlib.sha256(session_id.encode()).hexdigest()
+        turn_state = _saved(store, turn_key)
+        turn = int(turn_state.get("turn", 0)) % max(1, len(paths))
+        paths = paths[turn:] + paths[:turn]
+        written = 0
+        remaining_bytes, remaining_records = MAX_PAGE_BYTES, 5000
+        deadline = time.monotonic() + 8.0
+        for path in paths:
+            if remaining_records <= 0 or remaining_bytes < MAX_RECORD_BYTES + 1 or time.monotonic() >= deadline:
+                break
+            for _ in range(3):
+                if written >= limit:
+                    break
+                count, advanced_phase, native_bytes, native_records = ingest_source(
+                    store, session_id, path, limit=limit - written, byte_limit=remaining_bytes)
+                written += count
+                remaining_bytes -= native_bytes
+                remaining_records -= native_records
+                if not advanced_phase or remaining_records <= 0 or remaining_bytes < MAX_RECORD_BYTES + 1:
+                    break
+        _commit(store, turn_key, {"turn": (turn + 1) % max(1, len(paths))})
+        return written
+    except Exception as exc:
+        log.debug("OpenClaw replay page failed; cursor will retry: %s", exc)
         return 0
 
 
@@ -5299,7 +5378,7 @@ def _local_ingest_sessions_batch(rows: list, node_id: str) -> None:
         meta_extras = {
             k: v for k, v in s.items()
             if k in ("channel", "chat_type", "subject", "recent_model",
-                     "session_key", "end_reason", "runtime", "thinking_level",
+                     "session_key", "end_reason", "runtime", "thinking_level", "source_coverage",
                      # #5746 public-share verdict. ``shared`` is a bool, so
                      # the ``and v`` filter below would drop a stored False —
                      # which is a real answer ("we asked; it is not
@@ -5358,7 +5437,8 @@ def _openclaw_session_quality(store, row: dict):
     raises; None means "leave metadata as is".
     """
     sid = row.get("session_id") or ""
-    if not sid or ":" in sid:
+    from clawmetry.openclaw_sources import PREFIX
+    if not sid or (":" in sid and not sid.startswith(PREFIX)):
         return None  # runtime-prefixed ids belong to the family path
     stamp = str(row.get("last_active_at") or "")
     hit = _OPENCLAW_QUALITY_CACHE.get(sid)
@@ -5406,151 +5486,65 @@ def _local_ingest_memory_files(all_files: list, changed_paths: list) -> None:
 _sessions_json_cache: dict = {"ts": 0.0, "data": None, "mtime": 0.0}
 
 
-def sync_sessions_recent(
-    config: dict, state: dict, paths: dict, minutes: int = 60
-) -> int:
-    """Sync only events from the last N minutes, reading files from the tail.
-
-    This gives the dashboard immediate visibility into *current* activity.
-    The normal ``sync_sessions`` loop then backfills older events in the
-    background without blocking the Brain feed.
-
-    Strategy:
-      1. For each session file (newest-modified first), binary-search for the
-         first line whose timestamp falls within the window.
-      2. Sync from that line to EOF.
-      3. Advance ``last_event_ids`` so the normal loop skips already-synced
-         recent lines and continues backfilling from where it left off.
-    """
+def sync_sessions_recent(config: dict, state: dict, paths: dict, minutes: int = 60) -> int:
+    """Publish a bounded fresh tail without moving the history cursor."""
     if not _sync_allowed():
         return 0
-    _record_sync_progress("sessions_recent", 0)
+    from clawmetry.openclaw_sources import session_id as source_session_id
     from datetime import timedelta
-
-    sessions_dir = _openclaw_sessions_dir(paths, state)
-    api_key = config["api_key"]
-    enc_key = config.get("encryption_key")
-    node_id = config["node_id"]
-    last_ids: dict = state.setdefault("last_event_ids", {})
-    total = 0
-
+    from clawmetry.native_journal import instant
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
-    cutoff_iso = cutoff.isoformat()
-
-    # Build subagent map (same logic as sync_sessions)
-    # Cache sessions.json for 60 seconds to avoid re-parsing every call
-    global _sessions_json_cache
-    file_to_subagent_id: dict[str, str] = {}
-    index_path = os.path.join(sessions_dir, "sessions.json")
-    if os.path.isfile(index_path):
-        try:
-            current_mtime = os.path.getmtime(index_path)
-            if _sessions_json_cache["data"] is not None and _sessions_json_cache["mtime"] == current_mtime:
-                file_to_subagent_id = _sessions_json_cache["data"]
-            else:
-                with open(index_path) as _fi:
-                    _idx = json.load(_fi)
-                for _k, _meta in _idx.items():
-                    if ":subagent:" in _k and isinstance(_meta, dict):
-                        _sf = _meta.get("sessionFile", "")
-                        if _sf:
-                            file_to_subagent_id[os.path.basename(_sf)] = _k.split(":")[-1]
-                _sessions_json_cache = {"ts": time.time(), "data": file_to_subagent_id.copy(), "mtime": current_mtime}
-        except Exception:
-            pass
-
-    jsonl_files = _list_session_jsonls(sessions_dir)
-    jsonl_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-
-    for fpath in jsonl_files:
+    stamps = state.setdefault("openclaw_recent_sources", {})
+    total = 0
+    source_files = _openclaw_source_files(paths, state)
+    turn = int(state.get("openclaw_recent_turn", 0)) % max(1, len(source_files))
+    source_files = source_files[turn:] + source_files[:turn]
+    for source, fpath, _mtime in source_files:
         if total >= MAX_EVENTS_PER_CYCLE:
             break
-
-        fname = os.path.basename(fpath)
-        cloud_fname = _canonical_session_file(fname)
-        subagent_id = file_to_subagent_id.get(cloud_fname) or file_to_subagent_id.get(fname)
-
         try:
-            with open(fpath, "r", errors="replace") as f:
-                all_lines = list(islice(f, None))  # read all for backwards scan
-
-            n = len(all_lines)
-            if n == 0:
+            stat = os.stat(fpath)
+            key = source["key"] + "/" + os.path.basename(fpath)
+            stamp = [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+            if stamps.get(key) == stamp:
                 continue
-
-            # Find the first line >= cutoff by scanning backwards.
-            # Most lines have a "timestamp" field we can compare lexicographically.
-            start_idx = n  # default: nothing recent
-            for idx in range(n - 1, -1, -1):
-                raw = all_lines[idx].strip()
-                if not raw:
+            # Bound memory and work, even for an old multi-GB transcript.
+            with open(fpath, "rb") as fh:
+                offset = max(0, stat.st_size - 4 * 1024 * 1024)
+                fh.seek(offset)
+                data = fh.read(4 * 1024 * 1024)
+                if offset:
+                    _, separator, data = data.partition(b"\n")
+                    if not separator:
+                        continue
+                lines = data.splitlines(keepends=True)
+            batch = []
+            for raw in lines[-min(BATCH_SIZE, MAX_EVENTS_PER_CYCLE - total):]:
+                if not raw.endswith(b"\n"):
                     continue
                 try:
-                    obj = json.loads(raw)
-                    ts = obj.get("timestamp", "")
-                    if ts and ts < cutoff_iso:
-                        start_idx = idx + 1
-                        break
-                except Exception:
+                    event = json.loads(raw)
+                except (ValueError, UnicodeError):
                     continue
-            else:
-                # All lines are within the window (or no timestamps found)
-                start_idx = 0
-
-            if start_idx >= n:
-                continue  # nothing recent in this file
-
-            # Only sync lines that haven't been synced yet
-            already_synced = last_ids.get(fname, 0)
-            effective_start = max(start_idx, already_synced)
-            if effective_start >= n:
-                continue
-
-            batch: list[dict] = []
-            for i in range(effective_start, n):
-                raw = all_lines[i].strip()
-                if not raw:
+                if not isinstance(event, dict):
                     continue
-                try:
-                    obj = json.loads(raw)
-                except Exception:
+                timestamp = instant(event.get("timestamp") if event.get("timestamp") is not None else event.get("ts"))
+                if timestamp is None or timestamp < cutoff:
                     continue
-                batch.append(obj)
-                if len(batch) >= BATCH_SIZE:
-                    _flush_session_batch(
-                        batch, cloud_fname, api_key, enc_key, node_id, subagent_id
-                    )
-                    total += len(batch)
-                    batch = []
-                    if total >= MAX_EVENTS_PER_CYCLE:
-                        break
-
+                batch.append(event)
             if batch:
-                _flush_session_batch(
-                    batch, cloud_fname, api_key, enc_key, node_id, subagent_id
-                )
+                fname = _canonical_session_file(fpath)
+                cloud_fname = source_session_id(source["agent"], fname[:-6]) + ".jsonl"
+                subagent = _openclaw_source_subagent(source, fname)
+                _flush_session_batch(batch, cloud_fname, config["api_key"],
+                                     config.get("encryption_key"), config["node_id"], subagent)
                 total += len(batch)
-
-            # Advance cursor to EOF so backfill loop doesn't re-send these.
-            # But DON'T advance past what the normal loop would have started at
-            # — keep the old cursor so it backfills the gap between old cursor
-            # and start_idx.
-            last_ids[fname] = max(last_ids.get(fname, 0), n)
-
-        except Exception as e:
-            log.warning(f"Recent sync error ({fname}): {e}")
-
+            stamps[key] = stamp
+        except Exception as exc:
+            log.warning("Recent OpenClaw source read failed: %s", exc)
+    state["openclaw_recent_turn"] = (turn + 1) % max(1, len(source_files))
     _record_sync_progress("sessions_recent", total, total)
     return total
-
-
-# ── Sync: claude-cli backend transcripts ──────────────────────────────────────
-# OpenClaw routes most chat (TUI, Telegram, etc.) through the agent/cli-backend
-# plugin, which delegates to the Claude Code CLI. Claude CLI writes the actual
-# transcript to ~/.claude/projects/<cwd-slug>/<cli-session-id>.jsonl -- keyed on
-# the agent process CWD, which is usually *not* the OpenClaw workspace. Without
-# this adapter the cloud Brain feed stays frozen at the last bootstrap event
-# and misses every real message.
 
 
 def _claude_projects_root() -> Path:
@@ -6086,7 +6080,7 @@ def _translate_claude_session_line(
         "id": eid,
         "node_id": node_id,
         "agent_type": "openclaw",
-        "agent_id": "main",
+        "agent_id": _openclaw_source_agent(join_id),
         "session_id": join_id,
         "workspace_id": obj.get("cwd") or obj.get("workspace_id"),
         "event_type": evt_type,
@@ -6472,7 +6466,7 @@ def _upsert_openclaw_session_row(binding: dict, node_id: str) -> None:
             "agent_type": "openclaw",
             "session_id": binding["openclaw_session_id"],
             "node_id": node_id,
-            "agent_id": "main",
+            "agent_id": binding.get("agent_id") or "main",
             "workspace_id": binding.get("workspace_dir"),
             "title": binding.get("title"),
             "started_at": binding.get("started_at"),
@@ -6633,7 +6627,7 @@ def _ingest_tool_result_files(
             ),
             "node_id": node_id,
             "agent_type": "openclaw",
-            "agent_id": "main",
+            "agent_id": _openclaw_source_agent(openclaw_session_id),
             "session_id": openclaw_session_id,
             "workspace_id": None,
             "event_type": "tool-result",
@@ -6683,8 +6677,18 @@ def sync_openclaw_claude_sessions_via_index(
 
     node_id = (config or {}).get("node_id") or "local"
     paths = paths or {}
-    sessions_dir = _openclaw_sessions_dir(paths)
-    bindings = _walk_openclaw_session_bindings(sessions_dir)
+    from clawmetry.openclaw_sources import session_id as source_session_id
+    bindings = []
+    seen_bindings = set()
+    for source in _openclaw_session_sources(paths, state):
+        for binding in _walk_openclaw_session_bindings(source["directory"]):
+            binding["openclaw_session_id"] = source_session_id(
+                source["agent"], binding["openclaw_session_id"])
+            binding["agent_id"] = source["agent"]
+            identity = (binding["openclaw_session_id"], binding["claude_session_id"])
+            if identity not in seen_bindings:
+                seen_bindings.add(identity)
+                bindings.append(binding)
     if not bindings:
         return 0, set()
 
@@ -8982,20 +8986,26 @@ def _detect_billing_qwen(home: Path) -> dict:
     qdir = home / ".qwen"
     s = _bm_read_json(qdir / "settings.json")
     sel = ""
-    base_urls = ""
     if isinstance(s, dict):
-        try:
-            sel = str(((s.get("security") or {}).get("auth") or {}).get("selectedType") or "").lower()
-        except Exception:
-            sel = ""
-        try:
-            base_urls = json.dumps(s.get("modelProviders") or s).lower()
-        except Exception:
-            base_urls = ""
-    if "coding.dashscope.aliyuncs.com" in base_urls or "coding.dashscope.aliyuncs.com" in str(_bm_env("OPENAI_BASE_URL")).lower():
-        return _bm("subscription", tier_key="default_qwen_coding_plan")
+        security = s.get("security", {})
+        if not isinstance(security, dict):
+            return _bm("unknown")
+        auth = security.get("auth", {})
+        if not isinstance(auth, dict):
+            return _bm("unknown")
+        if "selectedType" in auth:
+            selected = auth["selectedType"]
+            if not isinstance(selected, str) or not selected:
+                return _bm("unknown")
+            sel = selected.lower()
     if sel == "qwen-oauth":
         return _bm("subscription", tier_key="default_qwen_oauth")
+    from clawmetry.billing_route_identity import qwen_configured_route
+    route = qwen_configured_route(s, sel, _bm_env("OPENAI_BASE_URL"))
+    if route == "coding_plan":
+        return _bm("subscription", tier_key="default_qwen_coding_plan")
+    if route == "unknown":
+        return _bm("unknown")
     if sel in ("openai", "anthropic", "gemini", "vertex-ai"):
         return _bm("metered", label="API key")
     if (qdir / "oauth_creds.json").exists():
@@ -11545,6 +11555,40 @@ def _hitl_set_pause(session_id: str, paused: bool) -> None:
                   str(session_id)[:128].replace("\r", " ").replace("\n", " "), e)
 
 
+def _openclaw_task_lookup(lookup, *, source_root=None):
+    """Resolve storage identities to one authoritative native cancellation key."""
+    from clawmetry.openclaw_sources import native_identity, read_index
+    try:
+        agent, native = native_identity(lookup)
+    except (ValueError, AttributeError):
+        return None
+    keys = set()
+    foreign_match = False
+    incomplete_index = False
+    if source_root is None:
+        sources = _openclaw_session_sources()
+    else:
+        from clawmetry.openclaw_sources import discover
+        sources = discover(source_root, os.path.join(source_root, "agents", "main", "sessions"))
+    for source in sources:
+        index = read_index(source)
+        incomplete_index = incomplete_index or source.get("index_partial", False)
+        for key, metadata in index.items():
+            if not isinstance(metadata, dict) or metadata.get("sessionId") != native:
+                continue
+            if source["agent"] != agent:
+                foreign_match = True
+            elif isinstance(key, str) and key.startswith("agent:" + agent + ":"):
+                keys.add(key)
+    if len(keys) == 1:
+        return keys.pop()
+    if keys or agent != "main" or foreign_match or incomplete_index:
+        return None
+    # Older native task/run IDs need not occur in the session index. Keep
+    # that existing CLI lookup path only when no other agent claims the ID.
+    return lookup
+
+
 def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     """Cancel a running OpenClaw task/session via the CLI with OpenClaw's OWN
     credentials. The gateway token ClawMetry holds is ``operator.read`` only, so
@@ -11552,11 +11596,19 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     hatch as ``run_openclaw_cron``). Returns
     ``{ok, scope_pending, error, raw}``; classifies a pairing/scope rejection as
     ``scope_pending`` so the caller can show an actionable approval hint."""
+    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext, REFUSAL_MESSAGE
+    try:
+        source_root, env = native_control_context(_get_openclaw_dir())
+    except UnqualifiedControlContext:
+        return {"ok": False, "scope_pending": False, "error": REFUSAL_MESSAGE, "raw": ""}
+    lookup = _openclaw_task_lookup(lookup, source_root=source_root)
+    if lookup is None:
+        return {"ok": False, "scope_pending": False,
+                "error": "The native session owner is missing or ambiguous. Nothing was stopped.", "raw": ""}
     binp = _resolve_openclaw_bin()
     if not binp:
         return {"ok": False, "scope_pending": False,
                 "error": "openclaw CLI not found on this machine", "raw": ""}
-    env = dict(os.environ)
     env["PATH"] = os.pathsep.join([
         os.path.dirname(binp), "/opt/homebrew/bin", "/usr/local/bin",
         os.path.expanduser("~/.local/bin"), env.get("PATH", "/usr/bin:/bin")])
@@ -11567,10 +11619,8 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     except subprocess.TimeoutExpired:
         return {"ok": False, "scope_pending": False,
                 "error": "openclaw tasks cancel timed out", "raw": ""}
-    except Exception as e:  # noqa: BLE001
-        # The exception text stays in the log; the result dict can reach an
-        # HTTP response, so it carries a fixed token instead.
-        log.warning("openclaw tasks cancel could not run: %s", e)
+    except Exception:  # noqa: BLE001
+        log.warning("OpenClaw task cancellation could not start")
         return {"ok": False, "scope_pending": False,
                 "error": "openclaw_cli_error", "raw": ""}
     blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -11578,14 +11628,14 @@ def _openclaw_cancel_task(lookup, timeout: int = 30) -> dict:
     scope_pending = ("pairing required" in low or "scope upgrade" in low
                      or "more scopes than currently approved" in low)
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "exit %d" % proc.returncode).strip()
+        err = "OpenClaw task cancellation failed. Check the native gateway on this machine."
         if scope_pending:
             err = ("Stopping an OpenClaw run needs a one-time gateway approval. "
                    "On the host run `openclaw devices list` then "
                    "`openclaw devices approve <id>`, then retry.")
         return {"ok": False, "scope_pending": scope_pending,
-                "error": err[:500], "raw": blob[:1000]}
-    return {"ok": True, "scope_pending": False, "error": "", "raw": blob[:1000]}
+                "error": err, "raw": ""}
+    return {"ok": True, "scope_pending": False, "error": "", "raw": ""}
 
 
 def _proc_control_cwd_backfill(runtime: str, session_id: str) -> str:
@@ -11943,7 +11993,20 @@ def cron_schedule_to_cli_args(schedule):
         if schedule.get("tz"):
             args += ["--tz", str(schedule["tz"])]
         return args, ""
-    return [], "unsupported schedule kind: %r" % kind
+    return [], "unsupported schedule kind"
+
+
+def _require_relay_cron_owner(action, job_id=None):
+    """Use the same runtime and exact owner authority as the local HTTP API."""
+    from clawmetry.openclaw_schedule_identity import ScheduleActionRefused, check_schedule_owner
+    from clawmetry import local_store
+
+    refusal = check_schedule_owner(
+        job_id, action.get("runtime", ""),
+        lambda **kw: local_store.get_store().query_crons(**kw),
+        lambda: run_openclaw_cron("list", ["--all"], timeout=20))
+    if refusal:
+        raise ScheduleActionRefused
 
 
 def _action_cron_create(config: dict, action: dict) -> None:
@@ -11961,8 +12024,10 @@ def _action_cron_create(config: dict, action: dict) -> None:
         {type:"cron_create", id, cache_key, name, schedule,
          enabled, prompt?, channel?, model?, description?}
     """
+    from clawmetry.openclaw_schedule_identity import ACTION_REFUSED, ScheduleActionRefused
     cache_key = action.get("cache_key")
-    name = (action.get("name") or "").strip()
+    raw_name = action.get("name")
+    name = raw_name.strip() if isinstance(raw_name, str) else ""
     schedule = action.get("schedule")
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
@@ -11971,7 +12036,8 @@ def _action_cron_create(config: dict, action: dict) -> None:
         return
     aid = action.get("id")
     enabled = action.get("enabled", True)
-    prompt = (action.get("prompt") or action.get("message") or "").strip()
+    raw_prompt = action.get("prompt") or action.get("message")
+    prompt = raw_prompt.strip() if isinstance(raw_prompt, str) else ""
     channel = action.get("channel")
     model = action.get("model")
     description = action.get("description")
@@ -11979,6 +12045,7 @@ def _action_cron_create(config: dict, action: dict) -> None:
     def _run():
         status, message, scope_pending = "error", "", False
         try:
+            _require_relay_cron_owner(action)
             sched_args, sched_err = cron_schedule_to_cli_args(schedule)
             if sched_err:
                 message = sched_err
@@ -12001,8 +12068,10 @@ def _action_cron_create(config: dict, action: dict) -> None:
                     message = 'Job "%s" created' % name
                 else:
                     message = res.get("error") or "cron add failed"
-        except Exception as e:  # never raise from the worker thread
-            message = str(e)[:400]
+        except ScheduleActionRefused:
+            message = ACTION_REFUSED
+        except Exception:  # never raise or expose diagnostics from the worker
+            message = "The schedule operation could not complete."
         try:
             blob = encrypt_payload(
                 {"status": status, "message": message,
@@ -12021,8 +12090,8 @@ def _action_cron_create(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_create cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron creation result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -12122,13 +12191,16 @@ def _action_cron_op(config: dict, action: dict) -> None:
         {type:"cron_action", id, cache_key, action, jobId, enabled?, patch?}
       action ∈ {delete, toggle, run, update}
     """
+    from clawmetry.openclaw_schedule_identity import ACTION_REFUSED, ScheduleActionRefused
     cache_key = action.get("cache_key")
-    op = (action.get("action") or "").strip()
-    job_id = (action.get("jobId") or "").strip()
+    raw_op = action.get("action")
+    op = raw_op.strip() if isinstance(raw_op, str) else ""
+    raw_job_id = action.get("jobId")
+    job_id = raw_job_id if isinstance(raw_job_id, str) else ""
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
-    if not (cache_key and op and job_id and enc_key and api_key):
+    if not (cache_key and op and enc_key and api_key):
         return
     aid = action.get("id")
     enabled = action.get("enabled", True)
@@ -12137,6 +12209,9 @@ def _action_cron_op(config: dict, action: dict) -> None:
     def _run():
         status, message, scope_pending = "error", "", False
         try:
+            if op not in {"delete", "run", "toggle", "update"}:
+                raise ScheduleActionRefused
+            _require_relay_cron_owner(action, job_id)
             if op == "delete":
                 res = run_openclaw_cron("rm", [job_id], timeout=40)
                 ok_msg = "Job deleted"
@@ -12177,8 +12252,10 @@ def _action_cron_op(config: dict, action: dict) -> None:
                 status, message = "done", ok_msg
             else:
                 message = res.get("error") or ("cron %s failed" % op)
-        except Exception as e:  # never raise from the worker thread
-            message = str(e)[:400]
+        except ScheduleActionRefused:
+            message = ACTION_REFUSED
+        except Exception:  # never raise or expose diagnostics from the worker
+            message = "The schedule operation could not complete."
         try:
             blob = encrypt_payload(
                 {"status": status, "message": message,
@@ -12197,8 +12274,8 @@ def _action_cron_op(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_action cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron action result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -12209,6 +12286,9 @@ def _action_cron_killall(config: dict, action: dict) -> None:
     each via `openclaw cron disable <id>` in a daemon thread. Posts an
     E2E-encrypted summary {status,disabled,errors,_shape:"cron_killall"} so
     the browser can show a real count, not just "queued"."""
+    from clawmetry.openclaw_schedule_identity import (
+        ACTION_REFUSED, CATALOGUE_UNAVAILABLE, ScheduleActionRefused, native_cron_jobs,
+    )
     cache_key = action.get("cache_key")
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
@@ -12220,19 +12300,18 @@ def _action_cron_killall(config: dict, action: dict) -> None:
     def _run():
         status, disabled, errors, scope_pending = "done", 0, [], False
         try:
+            _require_relay_cron_owner(action)
             # Read the LIVE job list from the gateway via the CLI (not
             # DuckDB). DuckDB lags the gateway and stale ids would either
             # surface "unknown cron job id" errors or silently target jobs
             # the user already deleted. The CLI is the gateway's own ground
             # truth.
             listed = run_openclaw_cron("list", ["--all"], timeout=20)
-            jobs = []
-            if listed.get("ok"):
-                lr = listed.get("result")
-                if isinstance(lr, list):
-                    jobs = lr
-                elif isinstance(lr, dict):
-                    jobs = lr.get("jobs") or lr.get("crons") or []
+            jobs = native_cron_jobs(listed)
+            if jobs is None:
+                status = "error"
+                errors.append({"error": CATALOGUE_UNAVAILABLE})
+                jobs = []
             for j in jobs:
                 if not isinstance(j, dict) or not j.get("enabled", True):
                     continue
@@ -12247,15 +12326,20 @@ def _action_cron_killall(config: dict, action: dict) -> None:
                         scope_pending = True
                     errors.append({"jobId": jid,
                                    "error": (res.get("error") or "")[:200]})
-            if scope_pending and disabled == 0:
+            if errors:
                 status = "error"
-        except Exception as e:
-            status = "error"; errors.append({"error": str(e)[:300]})
+        except ScheduleActionRefused:
+            status = "error"
+            errors.append({"error": ACTION_REFUSED})
+        except Exception:
+            status = "error"
+            errors.append({"error": "The schedule operation could not complete."})
         try:
             blob = encrypt_payload(
                 {"status": status, "disabled": disabled,
                  "errors": errors, "scope_pending": scope_pending,
-                 "message": ("Emergency stop: %d job(s) disabled." % disabled),
+                 "message": ("Emergency stop: %d job(s) disabled." % disabled if status == "done"
+                             else "The schedule operation did not complete."),
                  "_shape": "cron_killall"},
                 enc_key,
             )
@@ -12265,8 +12349,8 @@ def _action_cron_killall(config: dict, action: dict) -> None:
                  "blob": blob, "shape": "cron_killall", "ttl": 3600},
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_killall cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron bulk action result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -12277,22 +12361,29 @@ def _action_cron_fix(config: dict, action: dict) -> None:
     agent's output lands in its own session, surfaced live in Brain. Posts a
     short "dispatched" status blob so the cloud UI shows a real
     acknowledgement instead of a stub."""
+    from clawmetry.openclaw_schedule_identity import ACTION_REFUSED, ScheduleActionRefused
+    from clawmetry.openclaw_control_context import REFUSAL_MESSAGE, UnqualifiedControlContext, native_control_context
     cache_key = action.get("cache_key")
-    job_id = (action.get("jobId") or "").strip()
-    name = (action.get("name") or job_id).strip()
-    last_err = (action.get("lastError") or "").strip()
+    raw_job_id = action.get("jobId")
+    job_id = raw_job_id if isinstance(raw_job_id, str) else ""
+    raw_name = action.get("name") or job_id
+    name = raw_name.strip() if isinstance(raw_name, str) else job_id
+    raw_error = action.get("lastError")
+    last_err = raw_error.strip() if isinstance(raw_error, str) else ""
     schedule = action.get("schedule") or {}
     consecutive = action.get("consecutiveFailures") or 0
     enc_key = config.get("encryption_key")
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
-    if not (cache_key and job_id and enc_key and api_key):
+    if not (cache_key and enc_key and api_key):
         return
     aid = action.get("id")
 
     def _run():
         status, message = "error", ""
         try:
+            _require_relay_cron_owner(action, job_id)
+            _, env = native_control_context(_get_openclaw_dir())
             binp = _resolve_openclaw_bin()
             if not binp:
                 message = "openclaw CLI not found on this machine"
@@ -12309,7 +12400,6 @@ def _action_cron_fix(config: dict, action: dict) -> None:
                     "End with a one-line summary that starts with 'DONE:' "
                     "describing exactly what you changed."
                 )
-                env = dict(os.environ)
                 node_dirs = [
                     os.path.dirname(binp),
                     "/opt/homebrew/bin",
@@ -12329,8 +12419,12 @@ def _action_cron_fix(config: dict, action: dict) -> None:
                 status = "done"
                 message = ('Fix dispatched. Agent is working on "%s" — '
                            "watch the Brain feed for progress." % name)
-        except Exception as e:
-            message = str(e)[:400]
+        except ScheduleActionRefused:
+            message = ACTION_REFUSED
+        except UnqualifiedControlContext:
+            message = REFUSAL_MESSAGE
+        except Exception:
+            message = "The native schedule repair could not start."
         try:
             blob = encrypt_payload(
                 {"status": status, "message": message,
@@ -12343,8 +12437,8 @@ def _action_cron_fix(config: dict, action: dict) -> None:
                  "blob": blob, "shape": "cron_fix", "ttl": 3600},
                 api_key,
             )
-        except Exception as e:
-            log.warning("cron_fix cache post failed: %s", e)
+        except Exception:
+            log.warning("Cron repair result could not be posted")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -13243,62 +13337,86 @@ def _load_jobs_from_state_sqlite() -> list | None:
         return None
 
 
-def _sync_cron_runs_from_state_sqlite(config: dict, state: dict, store) -> int:
-    """Ingest new cron_run_logs rows from OpenClaw v2026.6.5+ state/openclaw.sqlite.
-
-    Uses rowid as an append-only cursor (persisted in
-    state["cron_sqlite_run_last_rowid"]) so each daemon cycle only processes
-    rows it hasn't seen yet. Returns the count of newly ingested rows.
-    """
+def _sync_cron_runs_from_state_sqlite(config: dict, state: dict, store, *, budget=None) -> int:
+    """Read native run rows without allocating unbounded JSON or losing retry state."""
+    import hashlib
+    import sqlite3
+    from clawmetry.native_journal import MAX_PAGE_BYTES, MAX_RECORD_BYTES
     db = _openclaw_state_sqlite()
-    if not db.exists():
-        return 0
-    node_id = config.get("node_id", "") if isinstance(config, dict) else ""
-    last_rowid = int(state.get("cron_sqlite_run_last_rowid", 0))
     try:
-        import sqlite3
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        stat = db.stat()
+    except OSError:
+        return 0
+    if budget is None:
+        budget = {"rows": MAX_EVENTS_PER_CYCLE, "bytes": MAX_PAGE_BYTES,
+                  "deadline": time.monotonic() + 8.0}
+    key = str(db.resolve())
+    cursors = state.setdefault("cron_sqlite_run_sources", {})
+    previous = cursors.get(key) or {}
+    last_rowid = int(previous.get("rowid", 0))
+    generation = int(previous.get("generation", 0))
+    if previous.get("inode", stat.st_ino) != stat.st_ino:
+        last_rowid = 0
+        generation += 1
+    progress = dict(previous, inode=stat.st_ino, rowid=last_rowid, generation=generation)
+    count = 0
+    def source_row(conn, rowid):
+        return conn.execute("SELECT substr(CAST(entry_json AS BLOB),1,?), length(CAST(entry_json AS BLOB)) FROM cron_run_logs WHERE rowid=?",
+                            (MAX_RECORD_BYTES + 1, rowid)).fetchone()
+    def digest(row):
+        return hashlib.sha256(str(row[1]).encode() + b"\0" + bytes(row[0] or b"")).hexdigest() if row else None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+        conn.execute("BEGIN")
         try:
-            rows = conn.execute(
-                "SELECT rowid, entry_json FROM cron_run_logs"
-                " WHERE rowid > ? ORDER BY rowid",
-                (last_rowid,),
-            ).fetchall()
+            if last_rowid and (previous.get("digest_version") != 2 or digest(source_row(conn, last_rowid)) != previous.get("digest")):
+                last_rowid = 0
+                progress.update(rowid=0, generation=generation + 1)
+            cursors[key] = progress
+            while budget["rows"] > 0 and budget["bytes"] >= MAX_RECORD_BYTES + 1 and time.monotonic() < budget["deadline"]:
+                rowids = conn.execute("SELECT rowid FROM cron_run_logs WHERE rowid>? ORDER BY rowid LIMIT ?",
+                                      (progress["rowid"], min(512, budget["rows"]))).fetchall()
+                if not rowids:
+                    break
+                failed = False
+                for (rowid,) in rowids:
+                    if budget["bytes"] < MAX_RECORD_BYTES + 1 or time.monotonic() >= budget["deadline"]:
+                        failed = True
+                        break
+                    row = source_row(conn, rowid)
+                    budget["rows"] -= 1
+                    budget["bytes"] -= len(row[0] or b"") if row else 0
+                    entry = None
+                    if row and int(row[1] or 0) <= MAX_RECORD_BYTES:
+                        try:
+                            entry = json.loads(row[0])
+                        except (ValueError, TypeError, RecursionError):
+                            pass
+                    job_id = str(entry.get("job_id") or entry.get("jobId") or entry.get("cron_job_id") or entry.get("cronJobId") or "") if isinstance(entry, dict) else ""
+                    run = _parse_cron_run_line(row[0], job_id, config.get("node_id", "")) if isinstance(entry, dict) else None
+                    if run is not None:
+                        try:
+                            store.ingest_cron_run(run)
+                            count += 1
+                        except Exception as exc:
+                            log.warning("Cron journal write failed; source will retry: %s", exc)
+                            failed = True
+                            break
+                    else:
+                        state.setdefault("cron_source_coverage", {}).setdefault(key, {})[str(rowid)] = {
+                            "version": 1, "generation": progress["generation"], "native_rowid": rowid,
+                            "status": "withheld" if row and int(row[1] or 0) > MAX_RECORD_BYTES else "malformed",
+                            "payload_complete": False, "source_bytes": row[1] if row else None,
+                            "prefix_digest": digest(row), "digest_algorithm": "sha256-prefix-and-length-v2"}
+                    progress.update(rowid=rowid, digest=digest(row), digest_version=2)
+                if failed or len(rowids) < 512:
+                    break
         finally:
             conn.close()
-    except Exception as e:
-        log.debug("sync_cron_runs: SQLite fallback error: %s", e)
-        return 0
-    n_ingested = 0
-    max_rowid = last_rowid
-    for rowid, entry_json_str in rows:
-        max_rowid = max(max_rowid, rowid)
-        try:
-            entry = json.loads(entry_json_str) if entry_json_str else {}
-        except Exception:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        job_id = str(
-            entry.get("job_id") or entry.get("jobId")
-            or entry.get("cron_job_id") or entry.get("cronJobId")
-            or ""
-        )
-        run = _parse_cron_run_line(json.dumps(entry), job_id, node_id)
-        if run is None:
-            continue
-        try:
-            store.ingest_cron_run(run)
-            n_ingested += 1
-        except Exception as e_in:
-            log.debug(
-                "sync_cron_runs: sqlite ingest failed for rowid %d: %s", rowid, e_in
-            )
-    if max_rowid > last_rowid:
-        state["cron_sqlite_run_last_rowid"] = max_rowid
-    if n_ingested:
-        log.debug("sync_cron_runs: SQLite fallback ingested %d rows", n_ingested)
-    return n_ingested
+    except Exception as exc:
+        log.debug("Native cron journal unavailable: %s", exc)
+    state["cron_sqlite_run_last_rowid"] = progress["rowid"]
+    return count
 
 
 def sync_backups(config: dict, state: dict, paths: dict) -> int:
@@ -13733,88 +13851,76 @@ def _parse_cron_run_line(line: str, job_id: str, node_id: str) -> dict | None:
 
 
 def sync_cron_runs(config: dict, state: dict, paths: dict) -> int:
-    """Ingest new lines from ``~/.openclaw/cron/runs/*.jsonl`` into
-    ``cron_runs`` in the local DuckDB store.
-
-    Returns the number of rows newly ingested. Idempotent: lines already
-    in the table (matched on the synthesised ``id``) are skipped by the
-    ``ON CONFLICT DO NOTHING`` clause in ``LocalStore.ingest_cron_run``.
-    Per-file byte offsets are persisted in ``state["cron_run_offsets"]``
-    so subsequent cycles only read appended bytes.
-
-    Failure modes (all degrade silently):
-      * ``local_store`` not importable → return 0, no state mutation.
-      * ``~/.openclaw/cron/runs`` missing → return 0.
-      * Single file unreadable / line malformed → skip that file/line,
-        keep going.
-    """
+    """Tail native SQL/file run journals with durable, bounded source progress."""
+    from clawmetry import local_store
+    from clawmetry.native_journal import checkpoint, matches, read_page, MAX_PAGE_BYTES, MAX_RECORD_BYTES
     try:
-        from clawmetry import local_store as _ls
-    except Exception as e:
-        log.debug("sync_cron_runs: local_store unavailable: %s", e)
+        store = local_store.get_store()
+        if store is None or getattr(store, "_read_only", False) is True:
+            return 0
+    except Exception as exc:
+        log.debug("Cron writer unavailable: %s", exc)
         return 0
-
-    try:
-        store = _ls.get_store()
-    except Exception as e:
-        log.debug("sync_cron_runs: get_store failed: %s", e)
-        return 0
-
     node_id = config.get("node_id", "") if isinstance(config, dict) else ""
-    offsets: dict = state.setdefault("cron_run_offsets", {})
-    runs_dirs = _cron_run_dirs()
-    if not runs_dirs:
-        # OpenClaw v2026.6.5+ stores run logs in state/openclaw.sqlite
-        return _sync_cron_runs_from_state_sqlite(config, state, store)
-
-    n_ingested = 0
-    for runs_dir in runs_dirs:
+    offsets = state.setdefault("cron_run_offsets", {})
+    cursors = state.setdefault("cron_run_sources", {})
+    budget = {"rows": MAX_EVENTS_PER_CYCLE, "bytes": MAX_PAGE_BYTES,
+              "deadline": time.monotonic() + 8.0}
+    ingested = _sync_cron_runs_from_state_sqlite(config, state, store, budget=budget)
+    files = sorted({path for directory in _cron_run_dirs() for path in directory.glob("*.jsonl")})
+    previous_key = str(state.get("cron_run_file_turn", ""))
+    files = [path for path in files if str(path) > previous_key] + [path for path in files if str(path) <= previous_key]
+    for path in files:
+        if budget["rows"] <= 0 or budget["bytes"] < MAX_RECORD_BYTES + 1 or time.monotonic() >= budget["deadline"]:
+            break
+        key = str(path)
+        state["cron_run_file_turn"] = key
         try:
-            jsonl_files = sorted(runs_dir.glob("*.jsonl"))
-        except OSError:
-            continue
-        for fpath in jsonl_files:
-            try:
-                job_id = fpath.stem  # filename without ``.jsonl``
-                if not job_id:
-                    continue
-                # Per-file offset key includes the parent dir so two
-                # candidate roots don't collide on the same jobId.
-                key = f"{runs_dir}/{fpath.name}"
-                last_offset = int(offsets.get(key, 0))
+            previous = dict(cursors.get(key) or {}, offset=int(offsets.get(key, 0)))
+            page = read_page(path, previous, records=min(512, budget["rows"]),
+                             byte_limit=min(budget["bytes"], 2 * 1024 * 1024))
+            candidate = page["cursor"]
+            budget["rows"] -= page["records_read"]
+            budget["bytes"] -= page["bytes_read"]
+            last_good = previous["offset"] if candidate["generation"] == previous.get("generation", 0) else 0
+            failed = False
+            for record, position in zip(page["records"], page["positions"]):
+                run = _parse_cron_run_line(json.dumps(record), path.stem, node_id)
                 try:
-                    size = fpath.stat().st_size
-                except OSError:
-                    continue
-                # Truncation / rotation guard: an offset past EOF means
-                # the file was rewritten — reset to 0 and rely on
-                # INSERT OR IGNORE for dedup.
-                if last_offset > size:
-                    last_offset = 0
-                if last_offset == size:
-                    continue
-                with open(fpath, "r", errors="replace") as fh:
-                    fh.seek(last_offset)
-                    for line in fh:
-                        run = _parse_cron_run_line(line, job_id, node_id)
-                        if run is None:
-                            continue
-                        try:
-                            store.ingest_cron_run(run)
-                            n_ingested += 1
-                        except Exception as e_in:
-                            log.debug(
-                                "sync_cron_runs: ingest failed for %s: %s",
-                                job_id, e_in,
-                            )
-                    new_offset = fh.tell()
-                offsets[key] = new_offset
-            except Exception as e_f:
-                log.debug("sync_cron_runs: file %s failed: %s", fpath, e_f)
+                    if run is not None:
+                        store.ingest_cron_run(run)
+                        ingested += 1
+                    else:
+                        page["coverage"].append({"version": 1, "generation": candidate["generation"],
+                            "start": position["start"], "end": position["end"], "status": "malformed",
+                            "reason": "native_cron_record_not_recognized", "payload_complete": False})
+                    last_good = position["end"]
+                except Exception as exc:
+                    log.warning("Cron record persistence failed; source will retry: %s", exc)
+                    failed = True
+                    break
+            original_boundary = (candidate.get("scan") or {}).get("position", candidate["offset"])
+            original_anchor = (candidate.get("scan") or {}).get("anchor", candidate["anchor"])
+            if not matches(path, original_anchor, original_boundary):
                 continue
-    if n_ingested:
-        log.debug("sync_cron_runs: ingested %d new rows", n_ingested)
-    return n_ingested
+            if failed:
+                candidate = dict(candidate, offset=last_good, anchor=checkpoint(path, last_good))
+                candidate.pop("scan", None)
+            boundary = (candidate.get("scan") or {}).get("position", candidate["offset"])
+            anchor = (candidate.get("scan") or {}).get("anchor", candidate["anchor"])
+            if not matches(path, anchor, boundary):
+                continue
+            for item in page["coverage"]:
+                if item["end"] <= candidate["offset"]:
+                    coverage = state.setdefault("cron_source_coverage", {}).setdefault(key, {})
+                    coverage[str(item["generation"]) + ":" + str(item["start"])] = item
+            cursors[key] = candidate
+            offsets[key] = candidate["offset"]
+            if not failed and page["records_read"] and candidate["offset"] < path.stat().st_size:
+                files.append(path)
+        except Exception as exc:
+            log.debug("Cron source deferred: %s", exc)
+    return ingested
 
 
 _RUN_LEDGER_SRC_COLS = (
@@ -14522,21 +14628,21 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
     global _SEEN_PAIRING_DEVICES
     try:
         from clawmetry.adapters.openclaw import _gateway_trusted_proxy_devices
-    except Exception as _e:
-        log.debug("sync_device_pairing_events: adapter unavailable: %s", _e)
+    except Exception:
+        log.debug("sync_device_pairing_events: adapter unavailable")
         return 0
     try:
         from clawmetry import local_store as _ls
         store = _ls.get_store()
-    except Exception as _e:
-        log.debug("sync_device_pairing_events: local_store unavailable: %s", _e)
+    except Exception:
+        log.debug("sync_device_pairing_events: local_store unavailable")
         return 0
 
     node_id = config.get("node_id", "") if isinstance(config, dict) else ""
     try:
         result = _gateway_trusted_proxy_devices()
-    except Exception as _e:
-        log.debug("sync_device_pairing_events: RPC failed: %s", _e)
+    except Exception:
+        log.debug("sync_device_pairing_events: RPC failed")
         return 0
 
     devices = result.get("gatewayTrustedProxyDevices") or []
@@ -14557,7 +14663,6 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
         seen_key = f"{device_id}:{approval_method}"
         if seen_key in _SEEN_PAIRING_DEVICES:
             continue
-        _SEEN_PAIRING_DEVICES[seen_key] = now_iso
 
         approved_at = dev.get("approvedAt") or now_iso
         scope_cap = dev.get("scopeCap")
@@ -14574,14 +14679,41 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
                 "identity": dev.get("label"),
                 "node_id": node_id,
             })
+            # A failed write must remain eligible for the next poll.
+            _SEEN_PAIRING_DEVICES[seen_key] = now_iso
             n += 1
-        except Exception as _e_in:
-            log.debug("sync_device_pairing_events: ingest failed for %s: %s", device_id, _e_in)
+        except Exception:
+            log.debug("sync_device_pairing_events: ingest failed")
 
     if n:
         store.flush()
         log.debug("sync_device_pairing_events: ingested %d new rows", n)
     return n
+
+
+def _openclaw_metadata_lines(files, coverage=None):
+    """Merge bounded native pages without materializing oversized records."""
+    import hashlib
+    from clawmetry.native_journal import read_page
+    seen = set()
+    for path, _mtime in sorted(files, key=lambda item: item[1]):
+        cursor = {}
+        while True:
+            page = read_page(path, cursor, records=1024)
+            if coverage is not None:
+                coverage.extend(page["coverage"])
+            for event in page["records"]:
+                raw = json.dumps(event, separators=(",", ":"))
+                native_id = event.get("id") or event.get("uuid")
+                identity = ((str(event.get("type")), str(native_id)) if native_id
+                            else hashlib.sha256(raw.encode()).digest())
+                if identity not in seen:
+                    seen.add(identity)
+                    yield raw
+            candidate = page["cursor"]
+            if candidate == cursor or (candidate["offset"] >= Path(path).stat().st_size and not candidate.get("scan")):
+                break
+            cursor = candidate
 
 
 def sync_session_metadata(config: dict, state: dict = None) -> int:
@@ -14604,13 +14736,12 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
     last_mtimes: dict = state.setdefault("session_mtimes", {})
     try:
         Path.home()
-        sessions_candidates = [
-            Path(_openclaw_sessions_dir(state=state)),
-            Path("/data/agents/main/sessions"),
-        ]
-        sessions_dir = next((p for p in sessions_candidates if p.exists()), None)
-        if not sessions_dir:
+        from clawmetry.openclaw_sources import read_index, session_id as source_session_id
+        from clawmetry.native_journal import instant
+        sources = _openclaw_session_sources(state=state)
+        if not sources:
             return 0
+        source_for_file = {}
 
         # Sort by mtime descending so the newest files are processed and
         # uploaded first — the user sees today's sessions in the cloud
@@ -14619,55 +14750,52 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
         # gave a non-deterministic sample of files and silently dropped
         # the rest. mtime-skip below keeps subsequent syncs cheap.
         jsonl_files = []
-        for fpath_str in _list_session_jsonls(sessions_dir):
-            fpath = Path(fpath_str)
-            try:
-                jsonl_files.append((fpath, fpath.stat().st_mtime))
-            except OSError:
-                continue
-        jsonl_files.sort(key=lambda pair: pair[1], reverse=True)
+        for source in sources:
+            for fpath_str in _list_session_jsonls(source["directory"]):
+                fpath = Path(fpath_str)
+                try:
+                    jsonl_files.append((fpath, fpath.stat().st_mtime))
+                    source_for_file[str(fpath)] = source
+                except OSError:
+                    continue
+        # A reset archive and its live SQL mirror describe one session.
+        # Parse them together so an old archive cannot replace fresh liveness.
+        grouped = {}
+        for path, mtime in jsonl_files:
+            source = source_for_file[str(path)]
+            sid = source_session_id(source["agent"], path.name.split(".jsonl", 1)[0])
+            grouped.setdefault(sid, []).append((path, mtime))
+        session_files = sorted(grouped.items(),
+                               key=lambda item: max(pair[1] for pair in item[1]), reverse=True)
+        pending_mtimes = {}
 
-        # Resolve a default model up front from sessions.json (the
-        # canonical source). If absent we fall back to a running mode of
-        # models actually seen during the parse — the count is updated
-        # as batches flush, so later batches benefit from a stronger
-        # signal at the cost of slightly less consistent fallback.
-        _default_model = ""
+        # Exact native session metadata can fill a missing model without
+        # attributing a sibling session's model to this source.
         _sid_to_key: dict[str, str] = {}  # sessionId → session key (for channel info)
         _sid_to_meta: dict[str, dict] = {}  # sessionId → {provider, chatType, subject}
-        _idx_path = sessions_dir / "sessions.json"
-        if _idx_path.exists():
+        for _source in sources:
             try:
-                with open(_idx_path) as _fi:
-                    _idx = json.load(_fi)
+                _idx = read_index(_source)
                 for _k, _meta in _idx.items():
                     if isinstance(_meta, dict):
-                        _sid = _meta.get("sessionId", "")
+                        _sid = source_session_id(_source["agent"], _meta.get("sessionId", ""))
                         if _sid:
                             _sid_to_key[_sid] = _k
                             _sid_to_meta[_sid] = {
                                 "provider": _meta.get("provider", ""),
+                                "model": _meta.get("model", ""),
                                 "chatType": _meta.get("chatType", ""),
                                 "subject": _meta.get("subject") or _meta.get("displayName") or "",
                             }
-                        if "subagent" not in _k:
-                            _m = (_meta.get("model") or "").strip()
-                            if _m and not _default_model:
-                                _default_model = _m
             except Exception:
                 pass
-        model_counts: dict = {}
 
         def _flush(rows):
             if not rows:
                 return 0
-            fallback = _default_model
-            if not fallback and model_counts:
-                fallback = max(model_counts.items(), key=lambda kv: kv[1])[0]
-            if fallback:
-                for s in rows:
-                    if not s.get("model"):
-                        s["model"] = fallback
+            for row in rows:
+                if not row.get("model"):
+                    row["model"] = (_sid_to_meta.get(row.get("session_id")) or {}).get("model") or ""
             # #5746 — public-share verdict, before the rows are written
             # anywhere. Daemon-side on purpose: it is one gateway RPC per
             # session (``publicShare`` is stripped from every session-list
@@ -14678,12 +14806,6 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                 _annotate_public_share(rows)
             except Exception as _e:
                 log.debug("openclaw share probe skipped: %s", _e)
-            # Local-first: write through to ~/.clawmetry/events.duckdb FIRST.
-            # Best-effort — never blocks cloud sync on a local-store failure.
-            try:
-                _local_ingest_sessions_batch(rows, node_id)
-            except Exception as _e:
-                log.warning("local-store sessions ingest failed (cloud sync continues): %s", _e)
             # Bridge cost/tokens from the events table before pushing to cloud.
             # The JSONL ``message.usage`` fields above are EMPTY for OpenClaw
             # sessions driven by the Claude CLI (no assistant-usage in the
@@ -14710,6 +14832,16 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                                               float(_t.get("cost_usd") or 0.0))
             except Exception as _e:
                 log.debug("event-cost bridge skipped (push uses JSONL value): %s", _e)
+            # Session rows and cursor stamps are acknowledged only after
+            # the writer has durably committed the local representation.
+            from clawmetry import local_store as _ls_ack
+            writer = _ls_ack.get_store()
+            if writer is None or getattr(writer, "_read_only", False) is True:
+                raise RuntimeError("The local session writer is unavailable")
+            _local_ingest_sessions_batch(rows, node_id)
+            writer.flush()
+            last_mtimes.update(pending_mtimes)
+            pending_mtimes.clear()
             # Trail: sealed intent + plaintext commit/PR counts.
             try:
                 _trail_decorate_cloud_session_rows(rows, config.get("encryption_key"))
@@ -14731,9 +14863,13 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
         # so steady-state cost stays tiny (re-parse a handful of small JSONLs).
         _ALWAYS_RESYNC_RECENT = int(
             os.environ.get("CLAWMETRY_RESYNC_RECENT_SESSIONS", "30") or "30")
-        for _idx, (fpath, current_mtime) in enumerate(jsonl_files):
-            if _idx >= _ALWAYS_RESYNC_RECENT and \
-                    last_mtimes.get(fpath.name) == current_mtime:
+        for _idx, (_group_sid, group_files) in enumerate(session_files):
+            fpath, current_mtime = max(group_files, key=lambda pair: pair[1])
+            _source = source_for_file[str(fpath)]
+            group_stamps = {source_for_file[str(path)]["key"] + "/" + path.name: mtime
+                            for path, mtime in group_files}
+            if _idx >= _ALWAYS_RESYNC_RECENT and all(
+                    last_mtimes.get(key) == stamp for key, stamp in group_stamps.items()):
                 continue
             try:
                 # `<uuid>.jsonl` -> stem is `<uuid>`. For an archived
@@ -14741,13 +14877,14 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                 # extension (.<ts>), leaving `<uuid>.jsonl.reset`. Split on
                 # the first `.jsonl` instead so live and reset archives
                 # both map to the same canonical session_id.
-                sid = fpath.name.split(".jsonl", 1)[0]
+                sid = source_session_id(_source["agent"], fpath.name.split(".jsonl", 1)[0])
                 started_at = ""
                 updated_at = ""
                 total_tokens = 0
                 total_cost = 0.0
                 label = ""
                 end_reason = ""
+                end_timestamp = ""
                 # Aggregate model usage across the session — a single session
                 # can span several models (model_change mid-conversation, or
                 # an orchestrator that routes to different backends). Previously
@@ -14766,16 +14903,22 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                 # sessions (cloud fix/embodied-tab-zeros). Counting bytes
                 # too lets the cloud render "8.4 KB" rather than "0 B".
                 event_count = 0
+                message_count = 0
                 size_bytes = 0
                 try:
-                    size_bytes = int(fpath.stat().st_size)
+                    size_bytes = sum(int(path.stat().st_size) for path, _ in group_files)
                 except Exception:
                     pass
 
                 # Scan session file for metadata, tokens, cost, model
                 # Read head for start info, scan all for usage, tail for end
-                with open(fpath, "r", errors="replace") as f:
-                    for raw in f:
+                from clawmetry.openclaw_sqlite import agent_db_path
+                native_cursor = (state.get("openclaw_sqlite_source_mirror", {}).get(
+                    str(agent_db_path(_get_openclaw_dir(), _source["agent"]).resolve()), {}).get(
+                    fpath.name.split(".jsonl", 1)[0], {}))
+                metadata_coverage = list((native_cursor.get("withheld_trajectory") or {}).values())
+                if group_files:
+                    for raw in _openclaw_metadata_lines(group_files, metadata_coverage):
                         raw = raw.strip()
                         if not raw:
                             continue
@@ -14784,11 +14927,11 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                             ev = json.loads(raw)
                         except Exception:
                             continue
-                        ts = ev.get("timestamp", "")
-                        if not started_at and ts:
-                            started_at = ts
+                        native_time = instant(ev.get("timestamp"))
+                        ts = native_time.isoformat().replace("+00:00", "Z") if native_time else ""
                         if ts:
-                            updated_at = ts
+                            started_at = min(started_at, ts) if started_at else ts
+                            updated_at = max(updated_at, ts)
                         etype = ev.get("type", "")
                         if etype == "model_change" and ev.get("modelId"):
                             last_seen_model = ev["modelId"]
@@ -14804,7 +14947,9 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                             _er = ev.get("endReason") or ev.get("end_reason")
                             if _er:
                                 end_reason = _er
+                                end_timestamp = ts or updated_at
                         elif etype == "message":
+                            message_count += 1
                             msg = ev.get("message", {})
                             msg_model = msg.get("model", "") or last_seen_model
                             usage = msg.get("usage", {})
@@ -14821,6 +14966,9 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                             if msg_model:
                                 last_seen_model = msg_model
 
+                if end_timestamp and updated_at > end_timestamp:
+                    end_reason = ""  # activity after an archived end is current activity
+
                 # Primary = model that consumed the most tokens in this session,
                 # with last_seen_model as a tiebreaker for sessions that had a
                 # model_change but no message-level usage yet.
@@ -14829,8 +14977,6 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                 else:
                     model = last_seen_model
 
-                if model:
-                    model_counts[model] = model_counts.get(model, 0) + 1
                 # Resolve display name from session key when available
                 _sk = _sid_to_key.get(sid, "")
                 _sm = _sid_to_meta.get(sid, {})
@@ -14848,10 +14994,14 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                 if end_reason:
                     _oc_status, _oc_ended = "completed", updated_at
                 else:
-                    _oc_status, _oc_ended = _session_liveness(updated_at)
+                    _oc_status, _oc_ended = _session_liveness(updated_at) if updated_at else ("unknown", None)
                 batch.append(
                     {
                         "session_id": sid,
+                        "agent_type": "openclaw",
+                        "source_coverage": ({"status": "partial", "withheld_records": len(metadata_coverage), "payload_complete": False}
+                                            if metadata_coverage else {"status": "complete", "payload_complete": True}),
+                        "agent_id": _source["agent"],
                         "display_name": _dn,
                         "display_name_blob": _dn_blob,
                         "session_key": _sk,
@@ -14872,10 +15022,11 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                         # render real "55 messages, 8.4 KB" rows instead of
                         # zeros. Older cloud servers ignore unknown keys.
                         "event_count": event_count,
+                        "message_count": message_count,
                         "size_bytes": size_bytes,
                     }
                 )
-                last_mtimes[fpath.name] = current_mtime
+                pending_mtimes.update(group_stamps)
                 # Phase, on the same durable record every runtime writes to.
                 # OpenClaw is the one runtime that emits a real end signal, so
                 # its ``end_reason`` reaches the resolver as an asserted end
@@ -14888,7 +15039,7 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                     _phase_store = _ls_phase.get_store()
                 except Exception:
                     _phase_store = None
-                if _phase_store is not None:
+                if _phase_store is not None and updated_at:
                     _record_session_phase(
                         _phase_store, sid, "openclaw",
                         end_reason=end_reason,
@@ -15727,35 +15878,20 @@ def _family_adapter_classes():
 
 
 def _openclaw_spawned_claude_ids() -> set:
-    """Claude Code session ids that OpenClaw spawned (and already ingests).
-
-    OpenClaw's sessions.json index records the Claude CLI session id it spawned
-    under ``cliSessionIds.claude-cli`` (or ``claude_code`` / ``claude``).
-    sync_openclaw_claude_sessions_via_index already ingests those under the
-    OpenClaw session UUID, so the standalone ClaudeCode adapter must skip them to
-    avoid double-counting the same session. Cheap (one JSON read); never raises.
-    """
-    out: set = set()
-    idx = os.path.join(_openclaw_sessions_dir(), "sessions.json")
-    try:
-        if not os.path.isfile(idx):
-            return out
-        with open(idx) as fh:
-            data = json.load(fh)
-        for _k, meta in (data.items() if isinstance(data, dict) else []):
+    """Claude CLI IDs explicitly bound by any native OpenClaw agent index."""
+    from clawmetry.openclaw_sources import read_index
+    out = set()
+    for source in _openclaw_session_sources():
+        for meta in read_index(source).values():
             if not isinstance(meta, dict):
                 continue
-            cli = meta.get("cliSessionIds") or {}
-            if not isinstance(cli, dict):
-                continue
-            cc = cli.get("claude-cli") or cli.get("claude_code") or cli.get("claude")
-            if not cc:
-                continue
-            for v in (cc if isinstance(cc, list) else [cc]):
-                if v:
-                    out.add(str(v))
-    except Exception as exc:  # never block ingest on a bad/locked index
-        log.debug(f"openclaw spawned-claude index read failed: {exc}")
+            cli = meta.get("cliSessionIds")
+            cli = cli if isinstance(cli, dict) else {}
+            cc = (meta.get("claudeCliSessionId") or cli.get("claude-cli")
+                  or cli.get("claude_code") or cli.get("claude"))
+            for value in (cc if isinstance(cc, list) else [cc]):
+                if isinstance(value, str) and value:
+                    out.add(value)
     return out
 
 
@@ -17103,7 +17239,12 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                         "data": data,
                         "cost_usd": None,
                         "token_count": int(e.tokens or 0),
-                        "model": s.model or None,
+                        # Explicit per-event unknown must stay unknown. A
+                        # Cursor session model can name today's picker, and
+                        # is not evidence of an earlier response's model.
+                        "model": (e.extra.get("model")
+                                  if isinstance(e.extra, dict) and "model" in e.extra
+                                  else s.model or None),
                     })
                 if rows:
                     try:
@@ -19313,11 +19454,16 @@ def run_openclaw_cron(subcmd, extra_args=None, timeout=40):
     ``scope upgrade pending approval``) — the caller surfaces an actionable
     "approve the device pairing" message instead of a generic failure.
     """
+    from clawmetry.openclaw_control_context import native_control_context, UnqualifiedControlContext, REFUSAL_MESSAGE, public_cli_result
+    try:
+        _, env = native_control_context(_get_openclaw_dir())
+    except UnqualifiedControlContext:
+        return {"ok": False, "result": None, "scope_pending": False,
+                "error": REFUSAL_MESSAGE, "raw": ""}
     binp = _resolve_openclaw_bin()
     if not binp:
         return {"ok": False, "result": None, "scope_pending": False,
                 "error": "openclaw CLI not found on this machine", "raw": ""}
-    env = dict(os.environ)
     node_dirs = [
         os.path.dirname(binp),
         "/opt/homebrew/bin",
@@ -19339,9 +19485,10 @@ def run_openclaw_cron(subcmd, extra_args=None, timeout=40):
     except subprocess.TimeoutExpired:
         return {"ok": False, "result": None, "scope_pending": False,
                 "error": "openclaw cron %s timed out" % subcmd, "raw": ""}
-    except Exception as e:
+    except Exception:
+        log.warning("OpenClaw cron command could not start")
         return {"ok": False, "result": None, "scope_pending": False,
-                "error": str(e)[:400], "raw": ""}
+                "error": "OpenClaw cron command could not start. Check the native CLI on this machine.", "raw": ""}
 
     blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
     low = blob.lower()
@@ -19351,28 +19498,18 @@ def run_openclaw_cron(subcmd, extra_args=None, timeout=40):
         or "more scopes than currently approved" in low
     )
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "exit %d" % proc.returncode).strip()
+        err = "OpenClaw cron command failed. Check the native gateway on this machine."
         if scope_pending:
             err = ("Cron write needs a one-time gateway approval. On the host "
                    "run `openclaw devices list` then `openclaw devices approve "
                    "<id>` (or approve the pairing prompt), then retry.")
         return {"ok": False, "result": None, "scope_pending": scope_pending,
-                "error": err[:500], "raw": blob[:1000]}
+                "error": err, "raw": ""}
     # Success: parse the JSON the CLI emitted (best-effort — some subcommands
     # print a human line before/after the JSON object).
-    parsed = None
-    try:
-        parsed = json.loads(proc.stdout.strip())
-    except Exception:
-        import re as _re
-        m = _re.search(r"(\{.*\}|\[.*\])", proc.stdout, _re.DOTALL)
-        if m:
-            try:
-                parsed = json.loads(m.group(1))
-            except Exception:
-                parsed = None
+    parsed, withheld = public_cli_result(proc.stdout)
     return {"ok": True, "result": parsed, "scope_pending": False,
-            "error": "", "raw": blob[:1000]}
+            "error": "", "raw": "", "result_content_withheld": withheld}
 
 
 def _selfevolve_build_context(workspace=None):
@@ -20295,14 +20432,25 @@ def _build_memory_files(workspace):
     return files
 
 
+def _openclaw_calendar_day(value):
+    try:
+        if isinstance(value, (int, float)):
+            stamp = float(value) / (1000.0 if value > 10**12 else 1.0)
+            parsed = datetime.fromtimestamp(stamp, tz=timezone.utc)
+        else:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.astimezone().strftime("%Y-%m-%d")
+    except (ValueError, TypeError, OSError, OverflowError):
+        return str(value or "")[:10]
+
+
 def _build_brain_data():
     """Build LLM call data for the Brain/AI Model popup."""
     try:
         import collections
 
-        home = str(Path.home())
-        session_dir = _openclaw_sessions_dir()
-        if not os.path.isdir(session_dir):
+        source_files = _openclaw_source_files()
+        if not source_files:
             return {"stats": {}, "calls": []}
 
         calls = []
@@ -20318,19 +20466,22 @@ def _build_brain_data():
 
         today = datetime.now().strftime("%Y-%m-%d")
 
-        files = sorted(
-            glob.glob(os.path.join(session_dir, "*.jsonl")),
-            key=os.path.getmtime,
-            reverse=True,
-        )[:20]
+        files = source_files[:20]
+        seen_events = set()
 
-        for fp in files:
+        for source, fp, _mtime in files:
             try:
-                session_name = os.path.basename(fp).split(".")[0][:12]
+                from clawmetry.openclaw_sources import session_id
+                session_name = session_id(source["agent"], _canonical_session_file(fp)[:-6])
                 prev_user_ts = None  # for duration calculation
                 for line_raw in open(fp, errors="ignore"):
                     try:
                         ev = json.loads(line_raw)
+                        identity = (source["agent"], ev.get("id") or ev.get("uuid") or "")
+                        if identity[1]:
+                            if identity in seen_events:
+                                continue
+                            seen_events.add(identity)
 
                         # Track user message timestamps for duration calc
                         if ev.get("type") == "message":
@@ -20350,7 +20501,7 @@ def _build_brain_data():
                             continue
 
                         ts = ev.get("timestamp", "")
-                        if not ts or today not in ts[:10]:
+                        if not ts or _openclaw_calendar_day(ts) != today:
                             continue
 
                         # OpenClaw JSONL format uses: input/output/cacheRead/cacheWrite/cost.total
@@ -20818,7 +20969,11 @@ def _build_external_calls():
                 "method":      (c.get("method") or "")[:10],
                 "status_code": c.get("status_code"),
                 "latency_ms":  c.get("latency_ms"),
-                "cost_usd":    c.get("cost_usd") or 0,
+                # None means "no price known" and stays None: sending 0
+                # made the hosted card total an unknown price as free.
+                "cost_usd":    c.get("cost_usd"),
+                "endpoint_host": (c.get("endpoint_host") or "")[:120],
+                "kind":        (c.get("kind") or "")[:32],
                 "input_tokens":  c.get("input_tokens") or 0,
                 "output_tokens": c.get("output_tokens") or 0,
                 "model":       (c.get("model") or "")[:60],
@@ -20834,11 +20989,10 @@ def _build_external_calls():
 def _build_tool_stats():
     """Build tool usage stats from recent session logs."""
     try:
-        import collections, glob
+        import collections
 
-        home = str(Path.home())
-        session_dir = _openclaw_sessions_dir()
-        if not os.path.isdir(session_dir):
+        source_files = _openclaw_source_files()
+        if not source_files:
             return {}
 
         tool_counts = collections.Counter()
@@ -20850,44 +21004,34 @@ def _build_tool_stats():
         today = datetime.now().strftime("%Y-%m-%d")
 
         # Read last 20 active sessions
-        files = sorted(
-            glob.glob(os.path.join(session_dir, "*.jsonl")),
-            key=os.path.getmtime,
-            reverse=True,
-        )[:20]
+        files = source_files[:20]
+        seen_events = set()
 
         # Pre-load session-level channel info from sessions.json
+        from clawmetry.openclaw_sources import read_index
         _session_channels = {}
-        _sessions_json = os.path.join(session_dir, "sessions.json")
-        try:
-            # encoding is explicit: text-mode open() without it uses the
-            # locale codec, which is cp1252 on Windows. sessions.json carries
-            # user-authored session titles (emoji are routine), so the default
-            # raised UnicodeDecodeError there and this whole channel-info
-            # preload was skipped. The sibling JSONL readers avoid it by
-            # opening "rb"; this one is text.
-            with open(_sessions_json, encoding="utf-8") as _sjf:
-                _sj = json.load(_sjf)
-            for _sk, _sv in _sj.items():
-                _sf = os.path.basename(_sv.get("sessionFile", ""))
-                _dc = _sv.get("deliveryContext", {}) or {}
-                _ori = _sv.get("origin", {}) or {}
-                _ch = (
-                    _dc.get("channel", "")
-                    or _ori.get("provider", "")
-                    or _ori.get("surface", "")
-                )
-                if _sf and _ch:
-                    _session_channels[_sf] = _ch
-        except Exception:
-            pass
+        for source in _openclaw_session_sources():
+            for metadata in read_index(source).values():
+                if not isinstance(metadata, dict):
+                    continue
+                filename = os.path.basename(metadata.get("sessionFile") or "")
+                delivery = metadata.get("deliveryContext") or {}
+                origin = metadata.get("origin") or {}
+                channel = delivery.get("channel") or origin.get("provider") or origin.get("surface")
+                if filename and channel:
+                    _session_channels[(source["key"], filename)] = channel
 
-        for fp in files:
-            _file_channel = _session_channels.get(os.path.basename(fp), "")
+        for source, fp, _mtime in files:
+            _file_channel = _session_channels.get((source["key"], _canonical_session_file(fp)), "")
             try:
                 for line in open(fp, errors="ignore"):
                     try:
                         ev = json.loads(line)
+                        identity = (source["agent"], ev.get("id") or ev.get("uuid") or "")
+                        if identity[1]:
+                            if identity in seen_events:
+                                continue
+                            seen_events.add(identity)
                         if ev.get("type") != "message":
                             continue
                         msg = ev.get("message", {})
@@ -21046,7 +21190,7 @@ def _build_channel_data(config):
         str(Path.home())
         today = datetime.now().strftime("%Y-%m-%d")
         gw_log = os.path.join(_get_openclaw_dir(), "logs", "gateway.log")
-        session_dir = _openclaw_sessions_dir()
+        source_files = _openclaw_source_files()
         channels = {}
 
         known_channels = {
@@ -21112,11 +21256,13 @@ def _build_channel_data(config):
         # ── Incoming: parse session JSONL files ──────────────────────────────
         # Telegram sessions contain "message_id" in first user message
         # iMessage sessions contain media paths or iMessage-specific metadata
-        if os.path.isdir(session_dir):
-            for fname in sorted(os.listdir(session_dir)):
-                if not fname.endswith(".jsonl"):
+        if source_files:
+            seen_sessions = set()
+            for source, fpath, _mtime in source_files:
+                identity = (source["agent"], _canonical_session_file(fpath))
+                if identity in seen_sessions:
                     continue
-                fpath = os.path.join(session_dir, fname)
+                seen_sessions.add(identity)
                 try:
                     mtime = datetime.fromtimestamp(os.path.getmtime(fpath)).strftime(
                         "%Y-%m-%d"
@@ -24903,18 +25049,16 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
         pass
 
     # Session info
-    sessions_dir = paths.get("sessions_dir", "")
+    from clawmetry.openclaw_sources import session_id as _source_session_id
     session_count = 0
     model_name = ""
     main_tokens = 0
     subagents_list = []
     active_count = 0
 
-    index_path = os.path.join(sessions_dir, "sessions.json") if sessions_dir else ""
-    if index_path and os.path.isfile(index_path):
+    index = _openclaw_combined_index(paths)
+    if index:
         try:
-            with open(index_path) as f:
-                index = _json.load(f)
             now_ms = time.time() * 1000
             from clawmetry.config import hide_clawmetry_session
             for key, meta in index.items():
@@ -24950,7 +25094,7 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
                             "model": meta.get("model", ""),
                             "task": meta.get("task", "")[:100],
                             "tokens": meta.get("totalTokens", 0),
-                            "sessionId": key.split(":")[-1],
+                            "sessionId": _source_session_id(meta.get("_source_agent", "main"), key.split(":")[-1]),
                             "key": key,
                             "parent": _parent_sid,
                             "spawnedBy": _parent_key,
@@ -26093,120 +26237,20 @@ def start_log_streamer(config: dict, paths: dict) -> threading.Thread:
 
 
 def start_event_streamer(config: dict, state: dict, paths: dict) -> threading.Thread:
-    """Real-time session event streamer — watches JSONL files for changes
-    and pushes new events immediately (like Dropbox file sync).
-
-    Only makes API calls when new data appears. Tracks file sizes locally
-    to detect changes without polling the server.
-    """
-    api_key = config["api_key"]
-    enc_key = config.get("encryption_key")
-    node_id = config["node_id"]
-    sessions_dir = paths["sessions_dir"]
-
-    # Track file sizes to detect changes
-    _file_sizes: dict[str, int] = {}
-    _file_offsets: dict[str, int] = {}  # line offsets per file
-
-    def _scan_and_push():
-        """Check all JSONL files for new content. Push immediately if found."""
-        if not os.path.isdir(sessions_dir):
-            return 0
-        total_pushed = 0
-        jsonl_files = _list_session_jsonls(sessions_dir)
-        # Only check recently modified files (last 2 hours) to avoid scanning stale ones
-        cutoff = time.time() - 7200
-        active = [f for f in jsonl_files if os.path.getmtime(f) > cutoff]
-
-        # Build subagent map (reuse sync_sessions logic)
-        file_to_subagent: dict[str, str] = {}
-        idx_path = os.path.join(sessions_dir, "sessions.json")
-        if os.path.isfile(idx_path):
-            try:
-                with open(idx_path) as _fi:
-                    _idx = json.load(_fi)
-                for _k, _meta in _idx.items():
-                    if ":subagent:" in _k and isinstance(_meta, dict):
-                        _sf = _meta.get("sessionFile", "")
-                        if _sf:
-                            file_to_subagent[os.path.basename(_sf)] = _k.split(":")[-1]
-            except Exception:
-                pass
-
-        for fpath in active:
-            fname = os.path.basename(fpath)
-            try:
-                cur_size = os.path.getsize(fpath)
-            except OSError:
-                continue
-            prev_size = _file_sizes.get(fname, 0)
-            if cur_size <= prev_size:
-                # No change — skip (no API call)
-                _file_sizes[fname] = cur_size
-                continue
-
-            # File grew — read only the new lines
-            _file_sizes[fname] = cur_size
-            offset = _file_offsets.get(fname, state.get("last_event_ids", {}).get(fname, 0))
-            batch: list[dict] = []
-            new_offset = offset
-            try:
-                with open(fpath, "r", errors="replace") as f:
-                    for i, raw in enumerate(f):
-                        if i < offset:
-                            continue
-                        raw = raw.strip()
-                        new_offset = i + 1
-                        if not raw:
-                            continue
-                        try:
-                            batch.append(json.loads(raw))
-                        except Exception:
-                            continue
-            except Exception as e:
-                log.debug(f"Event streamer read error ({fname}): {e}")
-                continue
-
-            if batch:
-                cloud_fname = _canonical_session_file(fname)
-                subagent_id = file_to_subagent.get(cloud_fname) or file_to_subagent.get(fname)
-                try:
-                    _flush_session_batch(batch, cloud_fname, api_key, enc_key, node_id, subagent_id)
-                    total_pushed += len(batch)
-                    _file_offsets[fname] = new_offset
-                    # Update shared state so main loop doesn't re-push
-                    state.setdefault("last_event_ids", {})[fname] = new_offset
-                except Exception as e:
-                    log.debug(f"Event streamer push error ({fname}): {e}")
-            else:
-                _file_offsets[fname] = new_offset
-
-        return total_pushed
-
+    """Publish changed native tails without acknowledging historical backfill."""
     def _streamer_loop():
-        log.info(f"Event streamer started — watching {sessions_dir}")
-        # Initialize sizes so we don't re-push old data
-        if os.path.isdir(sessions_dir):
-            for f in _list_session_jsonls(sessions_dir):
-                fname = os.path.basename(f)
-                _file_sizes[fname] = os.path.getsize(f)
-                _file_offsets[fname] = state.get("last_event_ids", {}).get(fname, 0)
-
+        log.info("Event streamer started for detected OpenClaw sources")
         while True:
             try:
-                pushed = _scan_and_push()
-                if pushed:
-                    log.debug(f"Event streamer pushed {pushed} events")
-                    # Save state after each push so main loop stays in sync
+                if sync_sessions_recent(config, state, paths, minutes=120):
                     save_state(state)
-            except Exception as e:
-                log.debug(f"Event streamer error: {e}")
-            # Fast check — only sleeps 1s between scans (stat() is cheap)
+            except Exception as exc:
+                log.debug("Event streamer error: %s", exc)
             time.sleep(1)
 
-    t = threading.Thread(target=_streamer_loop, daemon=True, name="event-streamer")
-    t.start()
-    return t
+    thread = threading.Thread(target=_streamer_loop, daemon=True, name="event-streamer")
+    thread.start()
+    return thread
 
 
 from clawmetry.endpoints import app_url as _resolve_app_url
@@ -28719,7 +28763,7 @@ def _build_gateway_data(paths: dict = None) -> dict:
         }
 
 
-def _compute_autonomy_daily_series(sessions_dir, days=90):
+def _compute_autonomy_daily_series(sessions_dir=None, days=90):
     """
     Compute per-day autonomy aggregates from local session transcripts.
 
@@ -28733,19 +28777,21 @@ def _compute_autonomy_daily_series(sessions_dir, days=90):
     from collections import defaultdict
     from datetime import datetime as _dt_ad, timedelta as _td_ad, timezone as _tz_ad
 
-    if not sessions_dir or not os.path.isdir(sessions_dir):
+    if sessions_dir is not None and not os.path.isdir(sessions_dir):
         return []
 
     now_utc = _dt_ad.now(tz=_tz_ad.utc)
     cutoff_ts = now_utc.timestamp() - days * 86400
 
-    try:
-        files = [
-            f for f in os.listdir(sessions_dir)
-            if f.endswith(".jsonl") and ".deleted." not in f and ".reset." not in f
-        ]
-    except OSError:
-        return []
+    if sessions_dir is not None:
+        source_files = [({"agent": "main"}, path, os.path.getmtime(path))
+                        for path in _list_session_jsonls(sessions_dir)]
+    else:
+        source_files = _openclaw_source_files()
+    groups = {}
+    for source, path, mtime in source_files:
+        identity = (source["agent"], _canonical_session_file(path))
+        groups.setdefault(identity, []).append((Path(path), mtime))
 
     daily = defaultdict(lambda: {"gaps": [], "no_nudge_sessions": 0, "sessions": 0, "user_msgs": 0})
 
@@ -28765,19 +28811,15 @@ def _compute_autonomy_daily_series(sessions_dir, days=90):
                     continue
         return fallback
 
-    for fname in files:
-        fpath = os.path.join(sessions_dir, fname)
-        try:
-            file_mtime = os.path.getmtime(fpath)
-        except OSError:
-            file_mtime = now_utc.timestamp()
+    for group_files in groups.values():
+        file_mtime = max(mtime for _, mtime in group_files)
         if file_mtime < cutoff_ts:
             continue
 
         user_timestamps = []
         try:
-            with open(fpath, "r", errors="replace") as fh:
-                for raw in fh:
+            if group_files:
+                for raw in _openclaw_metadata_lines(group_files):
                     raw = raw.strip()
                     if not raw:
                         continue
@@ -28892,8 +28934,7 @@ def sync_autonomy(config, state, paths):
     if last_pushed == today and state.get("autonomy_pushed_any"):
         return 0
 
-    sessions_dir = paths.get("sessions_dir") or paths.get("sessions")
-    series = _compute_autonomy_daily_series(sessions_dir, days=90)
+    series = _compute_autonomy_daily_series(days=90)
     if not series:
         return 0
 

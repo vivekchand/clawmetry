@@ -378,7 +378,7 @@ def _otlp_service_name_to_agent_type(service_name):
     return slug or "custom"
 
 
-__version__ = "0.12.960"
+__version__ = "0.12.968"
 
 # Extensions (Phase 2): import the plugin host now, but defer the actual
 # load_plugins() call until after the Flask app is created below so we can
@@ -6455,6 +6455,9 @@ def _auto_detect_data_dir():
 def detect_config(args=None):
     """Auto-detect OpenClaw/Moltbot paths, with CLI and env overrides."""
     global WORKSPACE, MEMORY_DIR, LOG_DIR, SESSIONS_DIR, USER_NAME, WORKSPACE_EXPLICIT
+    if args is None:
+        import argparse
+        args = argparse.Namespace()
 
     # 0a. --openclaw-dir: set OpenClaw config directory (Issue #322 - Docker config bleed)
     if args and getattr(args, 'openclaw_dir', None):
@@ -6470,20 +6473,18 @@ def detect_config(args=None):
         # Auto-detect: check common locations including Docker volumes
         data_dir = _auto_detect_data_dir()
 
+    data_workspace = data_sessions = None
     if data_dir and os.path.isdir(data_dir):
-        # Auto-set workspace, sessions, crons from data dir
+        # Detected defaults must not masquerade as explicit CLI arguments.
         ws = os.path.join(data_dir, 'workspace')
-        if os.path.isdir(ws) and not (args and args.workspace):
-            if not args:
-                import argparse
-                args = argparse.Namespace()
-            args.workspace = ws
+        if os.path.isdir(ws):
+            data_workspace = ws
         sess = os.path.join(data_dir, 'agents', 'main', 'sessions')
-        if os.path.isdir(sess) and not (args and getattr(args, 'sessions_dir', None)):
-            args.sessions_dir = sess
+        if os.path.isdir(sess):
+            data_sessions = sess
 
     # 1. Workspace - where agent files live (SOUL.md, MEMORY.md, memory/, etc.)
-    if args and args.workspace:
+    if getattr(args, 'workspace', None):
         WORKSPACE = os.path.expanduser(args.workspace)
         WORKSPACE_EXPLICIT = True
     elif os.environ.get("OPENCLAW_HOME"):
@@ -6491,6 +6492,9 @@ def detect_config(args=None):
         WORKSPACE_EXPLICIT = True
     elif os.environ.get("OPENCLAW_WORKSPACE"):
         WORKSPACE = os.path.expanduser(os.environ["OPENCLAW_WORKSPACE"])
+        WORKSPACE_EXPLICIT = True
+    elif data_workspace:
+        WORKSPACE = data_workspace
         WORKSPACE_EXPLICIT = True
     else:
         # Auto-detect: check common locations
@@ -6524,7 +6528,7 @@ def detect_config(args=None):
     MEMORY_DIR = os.path.join(WORKSPACE, "memory")
 
     # 2. Log directory
-    if args and args.log_dir:
+    if getattr(args, 'log_dir', None):
         LOG_DIR = os.path.expanduser(args.log_dir)
     elif os.environ.get("OPENCLAW_LOG_DIR"):
         LOG_DIR = os.path.expanduser(os.environ["OPENCLAW_LOG_DIR"])
@@ -6537,6 +6541,8 @@ def detect_config(args=None):
         SESSIONS_DIR = os.path.expanduser(args.sessions_dir)
     elif os.environ.get("OPENCLAW_SESSIONS_DIR"):
         SESSIONS_DIR = os.path.expanduser(os.environ["OPENCLAW_SESSIONS_DIR"])
+    elif data_sessions:
+        SESSIONS_DIR = data_sessions
     else:
         candidates = [
             os.path.expanduser('~/.openclaw/agents/main/sessions'),
@@ -6555,7 +6561,7 @@ def detect_config(args=None):
         SESSIONS_DIR = next((d for d in candidates if d and os.path.isdir(d)), candidates[0] if candidates else None)
 
     # 4. User name (shown in Flow visualization)
-    if args and args.name:
+    if getattr(args, 'name', None):
         USER_NAME = args.name
     elif os.environ.get("OPENCLAW_USER"):
         USER_NAME = os.environ["OPENCLAW_USER"]
@@ -8330,6 +8336,10 @@ def _cross_origin_write_blocked() -> bool:
 def _check_auth():
     """Require valid gateway token for all /api/* routes when GATEWAY_TOKEN is set."""
     from clawmetry.request_security import is_direct_loopback_request
+    from clawmetry import run_ingest_gate as _rig
+    # A verdict is only ever written by this function, further down. Drop
+    # anything already there, on every path, before any early return.
+    _rig.clear(request)
     # CSRF guard first: it applies to EVERY state-changing request, including
     # the loopback callers that skip the token check below and the paths
     # (auth-check, gateway config, fleet API) that return early from it.
@@ -8400,10 +8410,29 @@ def _check_auth():
         return
     # Trust direct loopback only: a rebound Host or a proxy needs credentials.
     if is_direct_loopback_request(request):
+        if _rig.is_run_path(request.path):
+            # Local callers need no credential, and a stale one is ignored.
+            # A VALID one is still recorded, so the route treats a local
+            # pusher holding an ingest key the same as a remote one.
+            _rig.check(request)
         return
+    # The custom run endpoints document two credentials of their own (the
+    # shared ingest token and a scoped ingest key). They are VERIFIED here,
+    # not waved through on a header being present. This sits after the
+    # loopback rule on purpose: a local caller that also sends a stale
+    # header keeps working exactly as before. A refusal is held until the
+    # gateway bearer has had its turn, so a valid bearer is not undone by
+    # an extra header either.
+    _run_refusal = None
+    if _rig.is_run_path(request.path):
+        _kind, _run_refusal = _rig.check(request)
+        if _kind:
+            return
     if not GATEWAY_TOKEN:
         if is_otlp:
             _otlp_note_refused(request.path)
+        if _run_refusal is not None:
+            return jsonify(_run_refusal[0]), _run_refusal[1]
         return jsonify(
             {
                 "error": "Gateway token not configured. Please set up your gateway token first.",
@@ -8417,6 +8446,8 @@ def _check_auth():
         return
     if is_otlp:
         _otlp_note_refused(request.path)
+    if _run_refusal is not None:
+        return jsonify(_run_refusal[0]), _run_refusal[1]
     return jsonify({"error": "Unauthorized", "authRequired": True}), 401
 
 
@@ -12244,9 +12275,11 @@ def _start_otlp_compat_listener(host=None, port=None, debug=False):
         log.debug("waitress missing; OTLP compat listener not started")
         return None
     try:
+        from clawmetry.request_security import WAITRESS_PROXY_OPTIONS
+
         server = _create_server(
             _build_otlp_compat_app(), host=host, port=port,
-            threads=4, channel_timeout=60,
+            threads=4, channel_timeout=60, **WAITRESS_PROXY_OPTIONS
         )
     except OSError as e:
         # Port in use is the common, expected case: the user already runs an
@@ -13943,7 +13976,10 @@ def _run_server(args):
             # for its lifetime. Older 8-thread default got exhausted after 2-3
             # tab reloads, leaving new requests stuck pending. 32 gives ~10 tabs
             # of headroom before queuing.
-            serve(app, host=args.host, port=args.port, threads=32, channel_timeout=120)
+            from clawmetry.request_security import WAITRESS_PROXY_OPTIONS
+
+            serve(app, host=args.host, port=args.port, threads=32,
+                  channel_timeout=120, **WAITRESS_PROXY_OPTIONS)
         except ImportError:
             # Waitress not installed -- fall back to Flask dev server.
             # On Windows with redirected stdout (e.g. Start-Process),

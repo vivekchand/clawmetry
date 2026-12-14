@@ -136,8 +136,8 @@
     pro: window.CMTrialOffer.tr('trial.offer.pro_blurb', null, 'Set tool rules, check output quality, and spot wasted spend.'),
   };
   var PLAN_FEATURES = {
-    starter: ['Unlimited channels + cloud sync', 'Approval queue'],
-    pro: ['Everything in Starter', 'Tool policy + evals + cost optimizer'],
+    starter: ['Unlimited channels + cloud sync', 'Approval queue', 'Anomaly detection + cost optimizer'],
+    pro: ['Everything in Starter', 'Tool policy + evals'],
   };
   // Publish the table so the OTHER in-app upgrade surface — the self-host
   // modal's expired-trial step (static/js/onboarding.js, loaded after this
@@ -4448,6 +4448,55 @@ function _renderWasteSummary() {
   }).catch(function(){});
 }
 
+// Per-source totals for the out-loop card. A model call whose cost is null has
+// no known price (an unknown model, a reply with no usage block, an
+// OpenAI-compatible endpoint): it is counted as unpriced and kept out of the
+// dollar figure, never added as $0. An explicit 0 is a price. `kind` says what
+// a row is; rows older than that column are model calls when they carry a
+// model, tokens or an endpoint. A call made inside a gateway is priced by the
+// gateway's own record, so it is not reported as unpriced.
+function _cmOutLoopGroups(rows) {
+  var by = Object.create(null);
+  var fleetCost = 0, fleetUnpriced = 0;
+  (rows || []).forEach(function(c){
+    if (!c || !c.source) return;
+    var k = String(c.source);
+    var g = by[k] || (by[k] = { calls: 0, errors: 0, lat: 0, cost: 0, unpriced: 0, tokens: 0, hosts: {}, models: {} });
+    var tok = (Number(c.input_tokens) || 0) + (Number(c.output_tokens) || 0);
+    var hasCost = c.cost_usd !== null && c.cost_usd !== undefined && c.cost_usd !== '' && isFinite(Number(c.cost_usd));
+    g.calls += 1;
+    if (Number(c.status_code) >= 400) g.errors += 1;
+    g.lat += Number(c.latency_ms) || 0;
+    if (hasCost) { g.cost += Number(c.cost_usd); fleetCost += Number(c.cost_usd); }
+    else if (c.kind === 'llm_call' || (!c.kind && (c.model || tok > 0 || c.endpoint_host))) { g.unpriced += 1; fleetUnpriced += 1; }
+    g.tokens += tok;
+    if (c.host) g.hosts[c.host] = 1;
+    if (c.model) g.models[c.model] = 1;
+  });
+  var keys = Object.keys(by).sort(function(a, b){
+    return by[b].cost - by[a].cost || by[b].calls - by[a].calls || (a < b ? -1 : a > b ? 1 : 0);
+  });
+  return { by: by, keys: keys, fleetCost: fleetCost, fleetUnpriced: fleetUnpriced };
+}
+
+function _cmOutLoopFmtCost(v){ return v >= 1 ? ('$' + v.toFixed(2)) : ('$' + v.toFixed(4)); }
+// The figure shown beside one source. Says so when part or all of the source
+// has no known price, so the dollar figure is not read as the whole bill and a
+// source with no figure is not read as free.
+function _cmOutLoopCostText(g) {
+  var s = g.cost > 0 ? _cmOutLoopFmtCost(g.cost) : '';
+  if (!g.unpriced) return s;
+  if (s) return s + ' + ' + g.unpriced + ' not priced';
+  return g.unpriced < g.calls ? (g.unpriced + ' not priced') : 'not priced';
+}
+// The total in the card header.
+function _cmOutLoopFleetText(groups) {
+  var s = groups.fleetCost > 0 ? (' · ' + _cmOutLoopFmtCost(groups.fleetCost) + ' total') : '';
+  var n = groups.fleetUnpriced;
+  if (n) s += ' · ' + n + ' call' + (n == 1 ? '' : 's') + ' not priced';
+  return s;
+}
+
 function _renderOutLoopSources() {
   // Overview "out-loop sources" card — surfaces named sources reported by
   // clawmetry.track.set_source()/CLAWMETRY_SOURCE from production agents built
@@ -4460,21 +4509,8 @@ function _renderOutLoopSources() {
     var rows = (d && Array.isArray(d.rows)) ? d.rows : (Array.isArray(d) ? d : []);
     var named = rows.filter(function(c){ return c && c.source; });
     if (!named.length) { if (ex) ex.remove(); return; }
-    var by = {};
-    named.forEach(function(c){
-      var k = String(c.source);
-      var g = by[k] || (by[k] = { calls: 0, errors: 0, lat: 0, cost: 0, tokens: 0, hosts: {}, models: {} });
-      g.calls += 1;
-      if (Number(c.status_code) >= 400) g.errors += 1;
-      g.lat += Number(c.latency_ms) || 0;
-      g.cost += Number(c.cost_usd) || 0;
-      g.tokens += (Number(c.input_tokens) || 0) + (Number(c.output_tokens) || 0);
-      if (c.host) g.hosts[c.host] = 1;
-      if (c.model) g.models[c.model] = 1;
-    });
-    var keys = Object.keys(by).sort(function(a, b){ return by[b].cost - by[a].cost || by[b].calls - by[a].calls; });
-    var fleetCost = keys.reduce(function(s, k){ return s + by[k].cost; }, 0);
-    function _fmtCost(v){ return v >= 1 ? ('$' + v.toFixed(2)) : ('$' + v.toFixed(4)); }
+    var groups = _cmOutLoopGroups(named);
+    var by = groups.by, keys = groups.keys;
     function _fmtTok(n){ return n >= 1000 ? (Math.round(n / 100) / 10) + 'k' : String(n); }
     var inner = keys.map(function(k){
       var g = by[k];
@@ -4487,13 +4523,13 @@ function _renderOutLoopSources() {
         + ' · ' + (models.length === 1 ? models[0] : hosts.length + ' provider' + (hosts.length == 1 ? '' : 's'))
         + ' · ~' + avg + 'ms'
         + (g.errors ? ' · ' + errPct + '% errors' : '');
-      var costStr = g.cost > 0 ? _fmtCost(g.cost) : '';
+      var costStr = _cmOutLoopCostText(g);
       return '<div style="display:flex;gap:8px;align-items:baseline;font-size:13px;color:var(--text-secondary);padding:4px 0;">'
         + '<span>🔌</span><strong style="color:var(--text-primary);">' + escHtml(k) + '</strong>'
         + (costStr ? '<strong style="color:#8b5cf6;">' + escHtml(costStr) + '</strong>' : '')
         + '<span style="color:var(--text-muted);">' + escHtml(meta) + '</span></div>';
     }).join('');
-    var fleetStr = fleetCost > 0 ? (' · ' + _fmtCost(fleetCost) + ' total') : '';
+    var fleetStr = _cmOutLoopFleetText(groups);
     var html = '<div id="cm-outloop-sources" style="background:var(--bg-secondary,#161b22);border:1px solid var(--border-primary,#30363d);border-left:3px solid #8b5cf6;border-radius:10px;padding:14px 18px;margin:0 0 16px;">'
       + '<div style="font-size:13px;font-weight:700;color:var(--text-primary,#e6edf3);margin-bottom:8px;">🔌 Out-loop sources '
       + '<span style="font-weight:500;color:var(--text-muted,#6b7280);">— ' + keys.length + ' production agent' + (keys.length == 1 ? '' : 's') + ' reporting via the SDK' + fleetStr + '</span></div>'
@@ -32324,8 +32360,12 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
 (function _cmReplayTree() {
   'use strict';
 
-  async function fetchReplayTree(sessionId) {
+  async function fetchReplayTree(sessionId, cursor) {
     var url = '/api/replay-tree/' + encodeURIComponent(sessionId);
+    if (cursor) {
+      var page = new URLSearchParams({ after_ts: cursor.after_ts, after_span_id: cursor.after_span_id });
+      url += '?' + page.toString();
+    }
     var r = await fetch(url, { credentials: 'same-origin' });
     if (!r.ok) throw new Error('replay-tree ' + r.status);
     return await r.json();
@@ -32472,20 +32512,18 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
     if (!mode || !mode.permission) return '';
     var isYolo = mode.permission === 'bypassPermissions' || mode.permission === 'yolo';
     return '<div class="replay-tree-mode-chip" data-yolo="' +
-           (isYolo ? '1' : '0') + '" title="sandbox: ' +
+           (isYolo ? '1' : '0') + '" title="Recorded mode at the end of this page. Sandbox: ' +
            _escape(mode.sandbox || 'unknown') + '">' +
            _escape(mode.permission) + '</div>';
   }
 
-  // A session longer than the endpoint's event cap comes back as its
-  // earliest events only. Say so, or the replay reads as the whole session.
+  // Explain the current page boundary and how to continue the session.
   function _renderTruncated(tree) {
     if (!tree || !tree.truncated) return '';
     var count = tree.row_count || 0;
-    var fallback = 'This session is longer than the replay can show. ' +
-                   'The first ' + count + ' events are listed.';
+    var fallback = 'This page shows ' + count + ' events. More events are available on the next page.';
     var msg = (typeof t === 'function')
-      ? t('trail.tree_truncated', {n: count}, fallback) : fallback;
+      ? t('trail.tree_page_more', {n: count}, fallback) : fallback;
     return '<div class="replay-tree-truncated" role="note">' + _escape(msg) + '</div>';
   }
 
@@ -32494,6 +32532,9 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
   // file holds no tool calls. Without the notice both read as complete.
   function _renderNotes(tree) {
     var notes = [];
+    if (tree && tree.coverage && tree.coverage.content_complete === false) {
+      notes.push(['content-partial', _tr('trail.tree_content_partial', {}, 'Some event content could not be captured or safely shown. This page is incomplete.')]);
+    }
     var b = tree && tree.branches;
     if (b && typeof b.branch_points === 'number' && b.branch_points >= 1) {
       var points = Math.floor(b.branch_points);
@@ -32960,21 +33001,57 @@ async function cmRuntimeOpenFile(clickEl, gi, fi) {
   // session it belongs to: {home: the session's tree, name, shared}.
   function renderTree(tree, mountEl, view) {
     if (!mountEl) return false;
+    mountEl._cmReplayPageToken = null;
     if (!tree || !tree.row_count) {
-      // Honest empty state — caller falls back to the flat renderer.
+      // Invalidate a pending page before handing back to the flat renderer.
+      mountEl._cmReplayHome = null;
       mountEl.innerHTML = '';
       return false;
     }
     mountEl._cmReplayHome = (view && view.home) || tree;
-    mountEl.onclick = function(ev) { _branchClick(mountEl, ev); };
+    mountEl.onclick = async function(ev) {
+      var button = ev.target.closest('[data-replay-page]');
+      if (!button || !mountEl.contains(button)) { _branchClick(mountEl, ev); return; }
+      if (button.disabled) return;
+      ev.preventDefault();
+      var history = (tree._pageHistory || []).slice();
+      var cursor;
+      if (button.dataset.replayPage === 'next') {
+        cursor = tree.next_cursor;
+        history.push(tree._pageCursor || null);
+      } else {
+        cursor = history.pop();
+      }
+      var token = {};
+      var home = mountEl._cmReplayHome;
+      mountEl._cmReplayPageToken = token;
+      mountEl.querySelectorAll('[data-replay-page]').forEach(function(part) { part.disabled = true; });
+      try {
+        var next = await fetchReplayTree(tree.session_id, cursor);
+        if (mountEl._cmReplayPageToken !== token || mountEl._cmReplayHome !== home) return;
+        next._pageHistory = history;
+        next._pageCursor = cursor;
+        renderTree(next, mountEl, view);
+      } catch (error) {
+        if (mountEl._cmReplayPageToken !== token) return;
+        mountEl.querySelectorAll('[data-replay-page]').forEach(function(part) { part.disabled = false; });
+        button.textContent = _tr('trail.tree_page_error', {}, 'Could not load this page. Try again.');
+      }
+    };
     var html = '<div class="replay-tree" data-runtime="' +
                _escape(tree.runtime || 'unknown') + '">';
     html += _renderModeChip(tree.mode);
     html += _renderTruncated(tree);
-    html += view ? _renderBranchView(view) : _renderNotes(tree);
+    html += (view ? _renderBranchView(view) : '') + _renderNotes(tree);
     html += _renderWorkflows(tree.workflows, tree.runtime, tree.turns);
     for (var i = 0; i < (tree.turns || []).length; i++) {
       html += _renderTurn(tree.turns[i], tree.runtime);
+    }
+    if ((tree._pageHistory || []).length || tree.next_cursor) {
+      html += '<div class="replay-tree-pages">';
+      if ((tree._pageHistory || []).length) html += '<button type="button" class="btn btn-sm" data-replay-page="previous">' + _escape(_tr('trail.tree_page_previous', {}, 'Previous events')) + '</button> ';
+      if (tree.next_cursor) html += '<button type="button" class="btn btn-sm" data-replay-page="next">' + _escape(_tr('trail.tree_page_next', {}, 'Next events')) + '</button>';
+      html += '</div>';
     }
     html += '</div>';
     mountEl.innerHTML = html;

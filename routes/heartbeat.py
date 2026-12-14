@@ -321,6 +321,18 @@ def _try_local_store_heartbeat(interval, now):
             "action_count":      0,
             "ok_ratio":          1.0,
             "recent_beats":      [],
+            "last_heartbeat_age_seconds": None,
+            "expected_interval_seconds": interval,
+            "cadence_24h": {
+                "expected_beats": max(1, 86400 // interval) if interval > 0 else 48,
+                "actual_beats": 0,
+                "on_time_ratio": 0.0,
+            },
+            "ok_vs_action_24h": {
+                "heartbeat_ok_count": 0,
+                "action_taken_count": 0,
+                "ok_ratio": 1.0,
+            },
             "_source":           "local_store",
         }
 

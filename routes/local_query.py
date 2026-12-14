@@ -357,10 +357,23 @@ def _coerce_args(shape: str, raw: dict) -> dict:
         sid = raw.get("session_id")
         if not sid:
             raise ValueError("replay_events shape requires session_id")
-        return {
+        args = {
             "session_id": sid,
             "limit": _safe_int(raw.get("limit"), default=2000, lo=1, hi=10000),
+            "after_ts": None,
+            "after_span_id": None,
         }
+        if raw.get("after_ts") is not None or raw.get("after_span_id") is not None:
+            try:
+                import math
+                stamp = float(raw["after_ts"])
+                span = raw["after_span_id"]
+                if not math.isfinite(stamp) or not isinstance(span, str) or not span or len(span) > 4096:
+                    raise ValueError("Invalid replay continuation")
+            except (KeyError, ValueError, TypeError):
+                raise ValueError("Invalid replay continuation") from None
+            args.update(after_ts=stamp, after_span_id=span)
+        return args
     if shape == "session_context":
         sid = raw.get("session_id")
         if not sid:
@@ -453,7 +466,7 @@ def _dispatch(shape: str, args: dict) -> dict:
     store = _store()
     if shape == "health":
         body = store.health()
-    elif shape in ("application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events"):
+    elif shape in ("application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events", "replay_events"):
         # These return a dict directly (nodes/edges/count for agent_graph,
         # rows/has_more/next_before_ts for transcript_page), not a list, so
         # pass them through like health rather than wrapping in {"rows": ...}.
@@ -599,6 +612,29 @@ def http_sessions():
         return jsonify(_dispatch("sessions", args))
     except Exception as e:
         return jsonify({"error": str(e)[:300]}), 500
+
+
+def _http_rollup(shape: str):
+    """GET for one of the daily rollup shapes of the query contract."""
+    try:
+        args = _coerce_args(shape, request.args.to_dict())
+        return jsonify(_dispatch(shape, args))
+    except Exception as e:
+        return jsonify({"error": str(e)[:300]}), 500
+
+
+@bp_local_query.route("/api/local/runtimes", methods=["GET"])
+def http_runtimes():
+    """Per-runtime daily activity and cost (the contract's ``runtimes`` shape).
+    The docs have always shown this URL; only ``POST /api/local/query``
+    served the shape, so the documented call returned the 404 page."""
+    return _http_rollup("runtimes")
+
+
+@bp_local_query.route("/api/local/models", methods=["GET"])
+def http_models():
+    """Per-model daily tokens and cost (the contract's ``models`` shape)."""
+    return _http_rollup("models")
 
 
 @bp_local_query.route("/api/local/aggregates", methods=["GET"])
@@ -812,6 +848,14 @@ _DAEMON_METHODS = frozenset({
     "query_cohort_sessions",
     "query_similar_sessions",
     "query_events",
+    # Custom runtime ingest (clawmetry/custom_runs.py): the writes and the
+    # read-back behind /api/v1/runs/*, each answered from what is stored.
+    "custom_run_start",
+    "custom_run_append",
+    "custom_run_end",
+    "custom_run_get",
+    # Periodic OTLP exporter: ingest-ordered page, oldest first (P-021).
+    "query_events_ingest_page",
     "query_improve_candidates",
     # Same rows as query_events with the two bulk ``data`` keys dropped
     # (content / tool_calls). The Cost-tab roll-ups scan 20k-50k events and
@@ -1136,6 +1180,8 @@ _DAEMON_METHODS = frozenset({
     # was never added — so on daemon installs the replay tree silently came
     # back empty. Same failure mode as the query_cache_metrics drive-by below.
     "query_replay_events",
+    "query_replay_page",
+    "query_replay_presence",
     "reclassify_session_outcome",
     # Issue #1619 Phase 1: LLM-as-judge eval surface. Reads + the persist
     # write all go via the daemon (writer-lock owner) so the dashboard
@@ -1411,7 +1457,11 @@ def http_local_method(method: str):
     # added there but not here was served without the daemon's private token.
     # A prefix fails closed: a new trace operation is gated the day it exists.
     if method in {"query_node_activity", "query_node_activity_live", "set_node_activity_preferences", "review_node_activity_event",
-                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events"} or (
+                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events",
+                  # Custom run writes: the ingest routes own authentication
+                  # and the entitlement gate, so this RPC must not be a way
+                  # around them from the dashboard port.
+                  "custom_run_start", "custom_run_append", "custom_run_end", "custom_run_get"} or (
             method == "robotics_query" and (operation.startswith("trace_")
                 or operation in {"guard_ack", "set_observation_only", "control_plane"})):
         # This Blueprint also exists on the dashboard. Its internal RPC route

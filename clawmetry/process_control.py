@@ -103,26 +103,74 @@ def platform_support() -> Dict[str, Any]:
 # ──────────────────────────────────────────────────────────────────────────
 # The shared guard every public control helper runs through
 # ──────────────────────────────────────────────────────────────────────────
-def _guarded(action_name: str, runtime: str, session_id: str, cwd: str,
-             fn) -> Dict[str, Any]:
+def _guarded(
+    action_name: str, runtime: str, session_id: str, cwd: str, fn
+) -> Dict[str, Any]:
     """Resolve the session, run the pid-reuse guard, then call ``fn(pid)``.
 
     Returns a structured result. Never raises. ``fn`` is one of the signal
     helpers (stop_turn / graceful_kill / pause / resume).
     """
     if not _CONTROLLABLE_PLATFORM:
-        return _result(False, action_name, None, runtime, "unsupported_platform",
-                       session_id=session_id)
+        return _result(
+            False,
+            action_name,
+            None,
+            runtime,
+            "unsupported_platform",
+            session_id=session_id,
+        )
     info = resolve_session(runtime, session_id, cwd)
     if not info.get("ok"):
-        return _result(False, action_name, None, runtime,
-                       info.get("reason") or "unresolved",
-                       session_id=session_id, unsupported=info.get("unsupported"))
+        code = info.get("reason") or "unresolved"
+        extra = {"session_id": session_id, "unsupported": info.get("unsupported")}
+        detail = code
+        if (runtime or "").strip().lower() == "cursor":
+            detail = _SPLIT_SUPPORT_REASONS.get(code, code)
+            extra["reason"] = code
+        return _result(False, action_name, None, runtime, detail, **extra)
     pid = info["pid"]
     ok, reason = verify_pid(pid, info.get("recorded_start"))
     if not ok:
-        return _result(False, action_name, pid, runtime,
-                       f"pid_guard_refused:{reason}", session_id=session_id)
+        return _result(
+            False,
+            action_name,
+            pid,
+            runtime,
+            f"pid_guard_refused:{reason}",
+            session_id=session_id,
+        )
+    if (runtime or "").strip().lower() == "cursor" and not _cursor_binding_matches(
+        pid, session_id
+    ):
+        code = "cursor_cli_session_identity_changed"
+        return _result(
+            False,
+            action_name,
+            pid,
+            runtime,
+            _SPLIT_SUPPORT_REASONS[code],
+            reason=code,
+            session_id=session_id,
+        )
+    if (runtime or "").strip().lower() == "cursor":
+        # The native binding probe can outlive a process. Recheck both the
+        # shared guard and precise birth identity after it, before the callback.
+        ok, reason = verify_pid(pid, info.get("recorded_start"))
+        if not ok:
+            return _result(
+                False, action_name, pid, runtime, f"pid_guard_refused:{reason}",
+                session_id=session_id,
+            )
+        if (
+            info.get("recorded_identity") is None
+            or _cursor_process_identity(pid) != info["recorded_identity"]
+        ):
+            code = "cursor_cli_session_identity_changed"
+            return _result(
+                False, action_name, pid, runtime, _SPLIT_SUPPORT_REASONS[code],
+                reason=code, session_id=session_id,
+            )
     res = fn(pid)
     res.setdefault("session_id", session_id)
     res["guard"] = reason
@@ -345,12 +393,18 @@ _SPLIT_SUPPORT_STATES = {
     "cursor_editor_session_no_per_session_signal": "unsupported",
     "cursor_single_ide_process_no_per_session_signal": "unsupported",
     "cursor_cli_session_process_not_found": "exited",
+    "cursor_cli_session_identity_not_verified": "unknown",
+    "cursor_cli_session_identity_changed": "unknown",
     "no_matching_process": "exited",
     "no_cwd": "unknown",
 }
 
 # Resolver reasons rendered as something an operator can act on.
 _SPLIT_SUPPORT_REASONS = {
+    "cursor_cli_session_identity_not_verified":
+        "ClawMetry cannot verify the process for this Cursor CLI session.",
+    "cursor_cli_session_identity_changed":
+        "The Cursor session changed. Check its state before you try again.",
     "cursor_editor_session_no_per_session_signal":
         "This Cursor conversation runs inside the shared IDE process; only "
         "Cursor CLI (cursor-agent) sessions can be signalled",
@@ -2331,7 +2385,7 @@ def _cursor_cli_session_exists(session_id: str) -> bool:
     process happened to share the directory — killing an unrelated terminal
     agent and reporting success (found in review). Never raises."""
     sid = str(session_id or "").strip()
-    if not sid or os.sep in sid or sid in (".", ".."):
+    if not sid or any(part in sid for part in ("/", "\\", "\x00", ":")) or sid in (".", ".."):
         return False
     root = os.path.expanduser(
         os.environ.get("CLAWMETRY_CURSOR_CHATS_ROOT")
@@ -2345,26 +2399,95 @@ def _cursor_cli_session_exists(session_id: str) -> bool:
     return False
 
 
-def resolve_cursor(session_id: str, cwd: str) -> Dict[str, Any]:
-    """Cursor: CLI sessions (``cursor-agent``) run one process tree per
-    session and ARE killable; IDE (GUI) conversations share the single editor
-    process and are not.
+def _cursor_candidate_pids():
+    from clawmetry.cursor_identity import candidate_pids
 
-    Support is decided PER SESSION (see ``SPLIT_SUPPORT_RUNTIMES``), and the
-    CLI half must be PROVEN, not assumed: we require the session to exist in
-    Cursor's CLI chat store before we will resolve any pid for it. Anything
-    else — an IDE conversation, an unknown id — gets the honest refusal."""
-    if not _cursor_cli_session_exists(session_id):
-        return {"ok": False, "runtime": "cursor", "unsupported": True,
-                "reason": "cursor_single_ide_process_no_per_session_signal",
-                "session_id": session_id}
-    if cwd:
-        hit = resolve_by_cwd("cursor", cwd)
-        if hit.get("ok"):
-            return hit
-    return {"ok": False, "runtime": "cursor",
-            "reason": "cursor_cli_session_process_not_found",
-            "session_id": session_id}
+    return candidate_pids()
+
+
+def _cursor_live_session_ids(pid):
+    from clawmetry.cursor_identity import live_session_ids
+
+    return live_session_ids(pid)
+
+
+def _cursor_process_qualified(pid):
+    from clawmetry.cursor_identity import qualified_process
+
+    return qualified_process(pid)
+
+
+def _cursor_process_identity(pid):
+    from clawmetry.cursor_identity import process_birth_token
+    return process_birth_token(pid)
+
+
+def _cursor_native_id(session_id):
+    sid = native_session_id("cursor", session_id)
+    return sid[len("agent:") :] if sid.startswith("agent:") else sid
+
+
+def _cursor_binding_matches(pid, session_id):
+    return _cursor_process_qualified(pid) and _cursor_live_session_ids(pid) == {
+        _cursor_native_id(session_id)
+    }
+
+
+def resolve_cursor(session_id: str, cwd: str) -> Dict[str, Any]:
+    """Resolve only a qualified live process bound to this exact CLI session.
+
+    Saved directories, caller cwd and resume argv outlive a session or change
+    meaning. A unique live native store binding is required; history selectors
+    and unqualified SDK/platform versions remain honestly unknown.
+    """
+    cli_id = _cursor_native_id(session_id)
+    if not _cursor_cli_session_exists(cli_id):
+        return {
+            "ok": False,
+            "runtime": "cursor",
+            "unsupported": True,
+            "reason": "cursor_single_ide_process_no_per_session_signal",
+            "session_id": session_id,
+        }
+    candidates = _cursor_candidate_pids()
+    if candidates is None:
+        return {
+            "ok": False,
+            "runtime": "cursor",
+            "reason": "cursor_cli_session_identity_not_verified",
+            "session_id": session_id,
+        }
+    bound = []
+    starts = {}
+    identities = {}
+    for pid in candidates:
+        identity = _cursor_process_identity(pid)
+        if identity is not None and _cursor_binding_matches(pid, cli_id):
+            start = _proc_start_token(pid)
+            if start is not None and _cursor_process_identity(pid) == identity:
+                bound.append(pid)
+                starts[pid] = start
+                identities[pid] = identity
+    pid = _pick_session_pid(bound)
+    if pid is not None:
+        return {
+            "ok": True,
+            "runtime": "cursor",
+            "pid": pid,
+            "recorded_start": starts[pid],
+            "recorded_identity": identities[pid],
+            "cwd": _proc_cwd(pid),
+            "session_id": session_id,
+            "binding": "native_store_descriptor",
+        }
+    return {
+        "ok": False,
+        "runtime": "cursor",
+        "session_id": session_id,
+        "reason": "cursor_cli_session_identity_not_verified"
+        if candidates
+        else "cursor_cli_session_process_not_found",
+    }
 
 
 #: Per-session resolvers for SPLIT_SUPPORT_RUNTIMES (see that constant).
