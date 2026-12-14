@@ -1,5 +1,10 @@
 ## Unreleased
 
+### Qwen Code: a session that switches model is priced per call
+- A Qwen Code session used to price its whole token total at the last model it saw, so a session that moved between a large and a small model was wrong in either direction. Each call is now priced at its own model and the results are summed.
+- A session with one model keeps its cost to within rounding. Two cases change because a per-request rule was being applied to the session total: the long-context input tier and the cached-input clamp now apply per call.
+- `extra.costUsdUnavailable` was always true for Qwen Code, even beside a derived cost. It is now false when the cost rests on known rates, and stays true when the cost is unknown or any call was valued at the generic default rate.
+
 ### Fixed: a model call with no known price is shown as not priced, never as $0 or a guessed figure (#7020, #7023)
 
 - SDK capture no longer gives a model it cannot place a generic rate (1 and 3 USD per million tokens). A private deployment name, an embedding or audio model, or an OpenRouter id from a family the pricing table does not list is now recorded with no cost and counted in `clawmetry.track.get_stats()["unpriced_calls"]`. Listed models, a recognised provider's baseline for an unlisted model, and fine-tunes of listed models are priced exactly as before. Expect a lower `cost_usd` total if you call such models: the old figure was not their price.
