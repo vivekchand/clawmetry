@@ -443,6 +443,199 @@ def test_catalogue_needs_extra_downgrade(monkeypatch):
     assert by5["argument-correctness"]["status"] == "needs_key"
 
 
+# ── Regression tests for correctness fixes (#7059) ─────────────────────────
+
+
+def test_env_int_bad_values_fall_back_to_defaults(monkeypatch):
+    """Blank, non-numeric, and non-positive env vars must not raise ValueError."""
+    import importlib
+    import clawmetry.deepeval_bridge as deb
+
+    # Blank string
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_RATE_LIMIT", "")
+    assert deb._env_int("CLAWMETRY_DEEPEVAL_RATE_LIMIT", 50) == 50
+
+    # Non-numeric
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_MAX_OUTPUT", "off")
+    assert deb._env_int("CLAWMETRY_DEEPEVAL_MAX_OUTPUT", 4000) == 4000
+
+    # Zero — below min_val=1 default
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_MAX_TURNS", "0")
+    assert deb._env_int("CLAWMETRY_DEEPEVAL_MAX_TURNS", 40) == 40
+
+    # Negative
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_MAX_TOOLS", "-5")
+    assert deb._env_int("CLAWMETRY_DEEPEVAL_MAX_TOOLS", 50) == 50
+
+    # Valid positive value passes through
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_JUDGE_MAX_TOKENS", "2000")
+    assert deb._env_int("CLAWMETRY_DEEPEVAL_JUDGE_MAX_TOKENS", 1500) == 2000
+
+
+def test_extract_json_uses_raw_decode_not_rfind(bridge):
+    """raw_decode must stop at the first valid close brace, not the last one;
+    JSON in a later fence must be found even when an earlier fence is non-JSON."""
+    deb, _ = bridge
+
+    # Trailing content after the JSON object (the rfind bug)
+    raw = '{"verdict": "ok"} Some notes with extra } braces }}'
+    assert deb._extract_json(raw) == {"verdict": "ok"}
+
+    # First fence is non-JSON, second fence contains the valid object
+    raw2 = "```\nplain text fence\n```\n```json\n{\"verdict\": \"ok\"}\n```"
+    assert deb._extract_json(raw2) == {"verdict": "ok"}
+
+    # No JSON at all still raises
+    import pytest as _pytest
+    with _pytest.raises(ValueError, match="no JSON object"):
+        deb._extract_json("no json here at all")
+
+
+def test_conversational_case_guards(bridge, monkeypatch):
+    """_build_conversational_case must gate on assistant turns, clamp MAX_TURNS,
+    and anchor a user turn when slicing drops all of them."""
+    deb, _ = bridge
+
+    ns = deb._deepeval_ns()
+    assistant_only = [
+        {"event_type": "message", "ts": "t1",
+         "data": {"role": "assistant", "content": "hi"}},
+        {"event_type": "message", "ts": "t2",
+         "data": {"role": "assistant", "content": "done"}},
+    ]
+    # No user turn -> None
+    assert deb._build_conversational_case(assistant_only, ns) is None
+
+    user_only = [
+        {"event_type": "message", "ts": "t1",
+         "data": {"role": "user", "content": "do it"}},
+        {"event_type": "message", "ts": "t2",
+         "data": {"role": "user", "content": "please"}},
+    ]
+    # No assistant turn -> None
+    assert deb._build_conversational_case(user_only, ns) is None
+
+    # MAX_TURNS=1 is clamped to 2; the case should still build
+    monkeypatch.setattr(deb, "MAX_TURNS", 1)
+    rows_ok = _real_shape_rows()  # has user + assistant
+    result = deb._build_conversational_case(rows_ok, ns)
+    assert result is not None
+    roles = [t.role for t in result.turns]
+    assert "user" in roles and "assistant" in roles
+
+    # Slicing drops all user turns -> last user is prepended
+    monkeypatch.setattr(deb, "MAX_TURNS", 2)
+    tail_rows = [
+        {"event_type": "message", "ts": "t1",
+         "data": {"role": "user", "content": "first user msg"}},
+        {"event_type": "message", "ts": "t2",
+         "data": {"role": "assistant", "content": "reply 1"}},
+        {"event_type": "message", "ts": "t3",
+         "data": {"role": "assistant", "content": "reply 2"}},
+    ]
+    result2 = deb._build_conversational_case(tail_rows, ns)
+    assert result2 is not None
+    roles2 = [t.role for t in result2.turns]
+    assert "user" in roles2
+
+
+def test_explicit_empty_metrics_returns_empty_and_bad_scores_skip(bridge):
+    """metrics=[] must return [] immediately without touching the store.
+    Boolean and NaN scores must land as judge_error skips, not ValueError."""
+    deb, recorder = bridge
+    store = _FakeStore(_real_shape_rows())
+
+    # Explicit empty list -> early return, nothing persisted
+    result = deb.score_session_deepeval(
+        "s1", metrics=[], store=store, judge_call=_ok_judge)
+    assert result == []
+    assert store.persisted == []
+
+    # Boolean score -> judge_error skip
+    def bool_score_judge(model, prompt, **kwargs):
+        return '{"verdict": "ok"}'
+
+    class _BoolScoreStore(_FakeStore):
+        pass
+
+    store2 = _BoolScoreStore(_real_shape_rows())
+    # Patch the fake metric to return a boolean score
+    recorder.reason = "ok"
+    original_measure = None
+
+    import clawmetry.deepeval_bridge as deb_mod
+    ns = deb_mod._deepeval_ns()
+    FakeMetric = type(list(recorder.measured_cases[0:0] or [("x", None)])[0][1] if False else
+                       ns["LLMTestCase"])
+
+    # Use a custom judge that makes the metric return a boolean score
+    bool_calls = []
+
+    def _bool_judge(model, prompt, **kwargs):
+        bool_calls.append(1)
+        return '{"verdict": "ok"}'
+
+    # Patch score to be True (boolean) via a wrapper
+    orig_score_session = deb_mod.score_session_deepeval
+
+    class _BoolMetric:
+        score = True
+        reason = "good"
+        def measure(self, case): pass
+        def is_successful(self): return True
+
+    orig_build = deb_mod._build_metric
+
+    def _patched_build(slug, judge, ns_):
+        m = _BoolMetric()
+        return m
+
+    import unittest.mock as _mock
+    with _mock.patch.object(deb_mod, "_build_metric", _patched_build):
+        results = deb_mod.score_session_deepeval(
+            "s2", metrics=["argument-correctness"],
+            store=store2, judge_call=_bool_judge,
+        )
+    assert results[0]["skipped"] is True
+    assert results[0]["skip_reason"] == "judge_error"
+
+
+def test_pending_stops_on_rate_limit_and_counts_correctly(bridge, monkeypatch):
+    """score_pending_deepeval must stop after the first rate_limit result and
+    count only sessions with scored/persisted results as 'touched'."""
+    deb, _ = bridge
+    monkeypatch.setenv("CLAWMETRY_DEEPEVAL_METRICS", "argument-correctness")
+    monkeypatch.setattr(deb, "is_available", lambda: True)
+    monkeypatch.setattr(deb, "_judge_ready", lambda: True)
+
+    call_log: list[str] = []
+
+    def fake_score(sid, *, metrics=None, store=None, **kw):
+        call_log.append(sid)
+        if sid == "b":
+            # Return a rate_limit skip
+            return [{"session_id": sid, "metric_slug": "argument-correctness",
+                     "skipped": True, "skip_reason": "rate_limit"}]
+        if sid == "c":
+            # Should not be called after rate_limit
+            return [{"session_id": sid, "metric_slug": "argument-correctness",
+                     "skipped": False, "skip_reason": None, "score": 0.9}]
+        # a: no_input (not counted as touched)
+        return [{"session_id": sid, "metric_slug": "argument-correctness",
+                 "skipped": True, "skip_reason": "no_input"}]
+
+    monkeypatch.setattr(deb, "score_session_deepeval", fake_score)
+
+    class _S(_FakeStore):
+        def query_sessions_missing_eval_metrics(self, **kw):
+            return [{"session_id": "a"}, {"session_id": "b"}, {"session_id": "c"}]
+
+    touched = deb.score_pending_deepeval(store=_S([]))
+    # "a" is no_input (not touched), "b" hits rate_limit (loop stops), "c" skipped
+    assert call_log == ["a", "b"], f"unexpected call_log: {call_log}"
+    assert touched == 0  # a was no_input, b was rate_limit
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("deepeval") is None,
     reason="real deepeval not installed (clawmetry[deepeval] extra)",
