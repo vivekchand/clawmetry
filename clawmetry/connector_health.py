@@ -22,7 +22,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
+
+_ISO_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
 
 # An inbound poll that has been unhealthy this long with no recovery is DOWN.
 CONNECTOR_DOWN_MIN = 15
@@ -68,8 +72,21 @@ def enabled_channels_from_config(openclaw_dir: str | None = None) -> list[str]:
 
 
 def _mins_since(ts, now: datetime) -> int | None:
+    if ts is None or isinstance(ts, bool):
+        return None
+    s = str(ts).strip()
+    if not s:
+        return None
+    if s[-1] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    s = _ISO_OFFSET_RE.sub(r"\1:\2", s)
+    s = _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), s)
     try:
-        t = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        t = datetime.fromisoformat(s)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         return max(0, int((now - t).total_seconds() / 60))
     except Exception:
         return None
@@ -113,11 +130,12 @@ def classify_connector_liveness(
         latest = sigs[0]
         latest_kind = latest.get("kind")
         mins_ago = _mins_since(latest.get("ts"), now)
-        recent_bad = sum(
-            1 for s in sigs
-            if s.get("kind") in CONNECTOR_UNHEALTHY
-            and (_mins_since(s.get("ts"), now) or 1e9) <= CONNECTOR_FLAP_WINDOW_MIN
-        )
+        recent_bad = 0
+        for s in sigs:
+            if s.get("kind") in CONNECTOR_UNHEALTHY:
+                age = _mins_since(s.get("ts"), now)
+                if age is not None and age <= CONNECTOR_FLAP_WINDOW_MIN:
+                    recent_bad += 1
         if latest_kind in CONNECTOR_UNHEALTHY and (
             mins_ago is None or mins_ago >= CONNECTOR_DOWN_MIN
         ):
