@@ -23,6 +23,7 @@ from clawmetry.quality_signals import normalize_events
 
 _MAX_HOPS = 200
 _LIVE_WINDOW_SECS = 300
+_ISO_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
 _FRAC_RE = re.compile(r"\.(\d+)")
 
 
@@ -49,6 +50,7 @@ def _epoch_of(v: Any) -> float | None:
         return None
     try:
         iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        iso = _ISO_OFFSET_RE.sub(r"\1:\2", iso)
         iso = _FRAC_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], iso, count=1)
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
@@ -113,6 +115,7 @@ def build_flow_trace(
     models: dict[str, dict[str, Any]] = {}
     tools: dict[str, dict[str, Any]] = {}
     first_user_ts: float | None = None
+    origin_seen = False
     last_assistant_ts: float | None = None
     context_pct_last: float | None = None
 
@@ -126,9 +129,12 @@ def build_flow_trace(
         cost = max(0.0, _num(raw.get("cost_usd")))
         tokens = int(max(0.0, _num(raw.get("token_count"))))
 
-        if ev.kind == "message" and ev.role == "user" and first_user_ts is None:
-            first_user_ts = ev.ts
-            hops.append({"type": "origin", "ts": raw.get("ts"), "receipt": receipt})
+        if ev.kind == "message" and ev.role == "user":
+            if first_user_ts is None and ev.ts is not None:
+                first_user_ts = ev.ts
+            if not origin_seen:
+                origin_seen = True
+                hops.append({"type": "origin", "ts": raw.get("ts"), "receipt": receipt})
         if model:
             m = models.setdefault(model, {"model": model, "turns": 0,
                                           "cost_usd": 0.0, "tokens": 0})
@@ -151,7 +157,7 @@ def build_flow_trace(
                 "error": bool(ev.is_error and not ev.benign_error),
                 "receipt": receipt,
             })
-        if ev.kind == "message" and ev.is_assistant:
+        if ev.kind == "message" and ev.is_assistant and ev.ts is not None:
             last_assistant_ts = ev.ts
 
     truncated = len(hops) > _MAX_HOPS
