@@ -48,6 +48,7 @@ def test_the_report_is_a_closed_dict_of_aggregates():
     assert set(p) == {
         "install_id", "stage", "session_id", "failure_class",
         "bootstrap_python", "desktop_version", "os", "os_version", "arch",
+        "stall_step",
     }
 
 
@@ -481,3 +482,35 @@ def test_current_step_is_none_after_cycle_completes(monkeypatch):
     # Simulate what the main loop does on cycle completion.
     sync._STALL_WATCH["current_step"] = None
     assert sync._STALL_WATCH["current_step"] is None
+
+
+def test_stall_step_included_in_payload(home, monkeypatch, sent):
+    """The hung ingest step is forwarded to the telemetry payload (#7041).
+
+    current_step was already logged locally but never sent to ingest.clawmetry.com,
+    making post-mortem root-cause analysis impossible from the cloud aggregate view.
+    """
+    import clawmetry.sync as sync
+
+    raw = "2026-09-08T19:32:21+00:00"
+    _state(home, monkeypatch, raw)
+    _watch(sync, monkeypatch, mono_now=7200.0, since=0.0, last_sync=raw)
+    sync._STALL_WATCH["current_step"] = "sync_sessions"
+
+    sync._report_if_ingest_stalled()
+
+    assert len(sent) == 1
+    assert sent[0]["stall_step"] == "sync_sessions"
+
+
+def test_stall_step_empty_for_other_failure_classes():
+    """Non-stall failures carry an empty stall_step, not None or a stray value."""
+    p = fr.daemon_failure_payload("daemon_lock_refused", version="1")
+    assert p["stall_step"] == ""
+
+
+def test_stall_step_capped_at_32_chars():
+    """stall_step is capped so an unexpected long value cannot widen the payload."""
+    long_step = "a" * 50
+    p = fr.daemon_failure_payload("daemon_ingest_stalled", stall_step=long_step)
+    assert len(p["stall_step"]) == 32
