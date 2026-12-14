@@ -27,7 +27,8 @@ def ent(monkeypatch, tmp_path):
 
 
 def test_starter_features_match_pricing(ent):
-    """Starter card on /pricing promises these exact 7 keys."""
+    """Starter card on /pricing promises these exact 9 keys. The last two
+    have been on the card since 2026-05-29 and were enforced as Pro."""
     expected = frozenset({
         "multi_runtime",
         "fleet",
@@ -36,6 +37,8 @@ def test_starter_features_match_pricing(ent):
         "approval_queue",
         "budget_limits",
         "per_runtime_health_timeline",
+        "anomaly_detection",
+        "cost_optimizer",
     })
     assert ent.STARTER_FEATURES == expected
 

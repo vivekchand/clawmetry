@@ -129,10 +129,15 @@ def test_min_tier_pro_only_feature_is_cloud_pro(ent):
         "custom_alerts",
         "custom_webhooks",
         "custom_runtime_ingest",
-        "anomaly_detection",
-        "cost_optimizer",
     ):
         assert ent.min_tier_for_feature(feat) == ent.TIER_CLOUD_PRO, feat
+
+
+def test_min_tier_for_the_two_features_the_starter_card_sells(ent):
+    """/pricing lists both on the Starter card; enforcement used to answer
+    cloud_pro, so a paying Starter account got a 402 on its own plan."""
+    for feat in ("anomaly_detection", "cost_optimizer"):
+        assert ent.min_tier_for_feature(feat) == ent.TIER_CLOUD_STARTER, feat
 
 
 def test_min_tier_enterprise_only_feature_is_enterprise(ent):
