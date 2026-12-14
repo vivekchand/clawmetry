@@ -127,11 +127,12 @@ def _token_row(entry: Mapping[str, Any]) -> Optional[dict]:
         return None
     prob = _logprob_to_prob(lp)
 
-    # Top-k alternatives. We keep them sorted by descending probability and
-    # capped at ``_TOP_K``. Each alt mirrors the {token, prob} shape so the
-    # frontend doesn't have to do logprob math.
+    # Top-k alternatives. We keep them sorted by descending raw probability and
+    # capped at ``_TOP_K``. Rank is computed against unrounded probabilities
+    # across all valid alternatives before truncation so rounding ties never
+    # fabricate rank >= 2 and deep ranks are not capped by _TOP_K.
     alts_raw = entry.get("top_logprobs")
-    alts: list[dict] = []
+    raw_alts: list[tuple[str, float]] = []
     if isinstance(alts_raw, list):
         for alt in alts_raw:
             if not isinstance(alt, Mapping):
@@ -140,17 +141,15 @@ def _token_row(entry: Mapping[str, Any]) -> Optional[dict]:
             alp = alt.get("logprob")
             if not isinstance(at, str) or not _is_finite_logprob(alp):
                 continue
-            alts.append({"token": at, "prob": round(_logprob_to_prob(alp), 4)})
-        alts.sort(key=lambda r: r["prob"], reverse=True)
-        alts = alts[:_TOP_K]
+            raw_alts.append((at, _logprob_to_prob(alp)))
 
-    # Rank: how many alternatives outranked the chosen token? Rank 1 = the
-    # model picked its top choice; rank >= 2 means decoding sampled a
-    # lower-probability option (interesting for debugging).
     rank = 1
-    for alt in alts:
-        if alt["prob"] > prob and alt["token"] != token:
+    for at, ap in raw_alts:
+        if ap > prob and at != token:
             rank += 1
+
+    raw_alts.sort(key=lambda item: item[1], reverse=True)
+    alts = [{"token": at, "prob": round(ap, 4)} for at, ap in raw_alts[:_TOP_K]]
 
     return {
         "token": token,
@@ -302,20 +301,16 @@ def _split_alt_list(raw: str) -> list[str]:
     return [p for p in parts if p and _re.match(r"^[\w.\-]+$", p)]
 
 
-def _tool_alts_from_logprobs(model_event: Mapping[str, Any], chosen: str) -> list[dict]:
-    """Walk an LLM event's logprobs for tokens that look like alternative tool names.
-
-    Strategy: the chosen tool name appears as one or more tokens in the
-    model output. Find the first token whose text matches the start of
-    ``chosen`` and read its ``top_logprobs`` — those are real alternative
-    completions the sampler considered for the same decoding position.
-    Filter to entries that look like identifiers (tool names) so we don't
-    surface "_", " ", or unrelated wordpieces as "alternatives".
-    """
+def _tool_alts_and_score_from_logprobs(
+    model_event: Mapping[str, Any], chosen: str
+) -> tuple[list[dict], Optional[float]]:
+    """Return ``(alternatives, chosen_score)`` from the first matching token that has valid alternatives."""
     content = _find_logprobs_list(model_event)
     if not content or not chosen:
-        return []
-    chosen_lc = chosen.lower()
+        return [], None
+    chosen_lc = chosen.strip().lower()
+    if not chosen_lc:
+        return [], None
     for entry in content:
         if not isinstance(entry, Mapping):
             continue
@@ -328,7 +323,7 @@ def _tool_alts_from_logprobs(model_event: Mapping[str, Any], chosen: str) -> lis
         alts_raw = entry.get("top_logprobs")
         if not isinstance(alts_raw, list):
             continue
-        alts: list[dict] = []
+        best_by_name: dict[str, tuple[str, float]] = {}
         for alt in alts_raw:
             if not isinstance(alt, Mapping):
                 continue
@@ -338,16 +333,30 @@ def _tool_alts_from_logprobs(model_event: Mapping[str, Any], chosen: str) -> lis
                 continue
             at_clean = at.strip()
             # Skip whitespace/punctuation-only and the chosen token itself.
-            if not at_clean or at_clean.lower() == tok_clean:
+            if not at_clean or at_clean.lower() in (tok_clean, chosen_lc):
                 continue
-            # Only keep identifier-shaped tokens — real tool names look
+            # Only keep identifier-shaped tokens: real tool names look
             # like ``send_email`` / ``create.event`` / ``askUser``.
             if not _re.match(r"^[A-Za-z][\w.\-]*$", at_clean):
                 continue
-            alts.append({"name": at_clean, "score": round(_logprob_to_prob(alp), 4)})
-        alts.sort(key=lambda r: r["score"], reverse=True)
-        return alts[:_TOOL_TOP_K]
-    return []
+            prob = _logprob_to_prob(alp)
+            key = at_clean.lower()
+            prev = best_by_name.get(key)
+            if prev is None or prob > prev[1]:
+                best_by_name[key] = (at_clean, prob)
+        if not best_by_name:
+            continue
+        ranked = sorted(best_by_name.values(), key=lambda item: item[1], reverse=True)
+        alts = [{"name": name, "score": round(prob, 4)} for name, prob in ranked[:_TOOL_TOP_K]]
+        lp = entry.get("logprob")
+        chosen_score = round(_logprob_to_prob(lp), 4) if _is_finite_logprob(lp) else None
+        return alts, chosen_score
+    return [], None
+
+
+def _tool_alts_from_logprobs(model_event: Mapping[str, Any], chosen: str) -> list[dict]:
+    """Walk an LLM event's logprobs for tokens that look like alternative tool names."""
+    return _tool_alts_and_score_from_logprobs(model_event, chosen)[0]
 
 
 def _tool_alts_from_thinking(model_event: Mapping[str, Any], chosen: str) -> list[dict]:
@@ -384,33 +393,43 @@ def _tool_alts_from_thinking(model_event: Mapping[str, Any], chosen: str) -> lis
                         blobs.append(t)
     if not blobs:
         return []
-    chosen_lc = chosen.lower()
+    chosen_lc = chosen.strip().lower()
     text = "\n".join(blobs)
     for pat in _ALT_NARRATION_PATTERNS:
-        m = pat.search(text)
-        if not m:
-            continue
-        g1, g2 = m.group(1), m.group(2)
-        # Two pattern shapes: (chosen, rejected_list) OR (rejected_list, chosen).
-        # We disambiguate by checking which group equals the chosen tool.
-        # Strip trailing punctuation (period, comma, backtick) before comparing.
-        g1_clean = g1.strip("` .,\t\n").lower()
-        g2_clean = g2.strip("` .,\t\n").lower()
-        if g1_clean == chosen_lc:
-            rejected = _split_alt_list(g2)
-        elif g2_clean == chosen_lc:
-            rejected = _split_alt_list(g1)
-        else:
-            # Narration doesn't match the actual chosen tool — could be
-            # the model talking about a different decision. Skip rather
-            # than show misleading data.
-            continue
-        # Drop the chosen name if it appears in the rejected list and
-        # cap at _TOOL_TOP_K so the panel stays scannable.
-        rejected = [n for n in rejected if n.lower() != chosen_lc][:_TOOL_TOP_K]
-        if rejected:
-            return [{"name": n, "score": None} for n in rejected]
+        for m in pat.finditer(text):
+            g1, g2 = m.group(1), m.group(2)
+            # Two pattern shapes: (chosen, rejected_list) OR (rejected_list, chosen).
+            # We disambiguate by checking which group equals the chosen tool.
+            # Strip trailing punctuation (period, comma, backtick) before comparing.
+            g1_clean = g1.strip("` .,\t\n").lower()
+            g2_clean = g2.strip("` .,\t\n").lower()
+            if g1_clean == chosen_lc:
+                raw_rejected = _split_alt_list(g2)
+            elif g2_clean == chosen_lc:
+                raw_rejected = _split_alt_list(g1)
+            else:
+                # Narration doesn't match the actual chosen tool: keep scanning
+                # later matches in the same thinking block.
+                continue
+            # Drop the chosen name and case-insensitive duplicates while capping at _TOOL_TOP_K.
+            seen_names: set[str] = set()
+            rejected: list[str] = []
+            for n in raw_rejected:
+                nl = n.lower()
+                if nl == chosen_lc or nl in seen_names:
+                    continue
+                seen_names.add(nl)
+                rejected.append(n)
+                if len(rejected) >= _TOOL_TOP_K:
+                    break
+            if rejected:
+                return [{"name": n, "score": None} for n in rejected]
     return []
+
+
+_NON_CALL_EVENT_TYPES = frozenset({
+    "tool.result", "tool_result", "tool.error", "tool_error", "result", "error",
+})
 
 
 def _is_tool_call_event(ev: Mapping[str, Any]) -> Optional[str]:
@@ -419,21 +438,24 @@ def _is_tool_call_event(ev: Mapping[str, Any]) -> Optional[str]:
         return None
     # v3 normalised: event_type == "tool.call"
     et = ev.get("event_type") or ev.get("type") or ""
-    if isinstance(et, str) and et.lower() == "tool.call":
+    et_lc = et.strip().lower() if isinstance(et, str) else ""
+    if et_lc == "tool.call":
         name = ev.get("tool_name") or ev.get("name")
-        if isinstance(name, str) and name:
-            return name
+        if isinstance(name, str) and name.strip():
+            return name.strip()
         data = ev.get("data") if isinstance(ev.get("data"), Mapping) else None
         if data:
             n = data.get("tool_name") or data.get("name")
-            if isinstance(n, str) and n:
-                return n
-    # Dashboard-projected tool rows carry the tool name in ``detail`` or
-    # ``tool_name``. The projector sets ``type`` to the tool category
-    # (EXEC, READ, WRITE, …) so we look for an explicit tool_name field.
+            if isinstance(n, str) and n.strip():
+                return n.strip()
+        return None
+    if et_lc in _NON_CALL_EVENT_TYPES or et_lc.endswith((".result", "_result", ".error", "_error")):
+        return None
+    # Dashboard-projected tool rows carry the tool name in ``tool_name``.
+    # The projector sets ``type`` to the tool category (EXEC, READ, WRITE, ...).
     tn = ev.get("tool_name")
-    if isinstance(tn, str) and tn:
-        return tn
+    if isinstance(tn, str) and tn.strip():
+        return tn.strip()
     return None
 
 
@@ -496,22 +518,8 @@ def extract_tool_alternatives(events: list) -> list[dict]:
                 "source": "none",
             })
             continue
-        alts = _tool_alts_from_logprobs(model_ev, chosen)
+        alts, chosen_score = _tool_alts_and_score_from_logprobs(model_ev, chosen)
         source = "logprobs" if alts else "none"
-        chosen_score: Optional[float] = None
-        if alts:
-            # Locate the chosen token's own probability for display.
-            content = _find_logprobs_list(model_ev) or []
-            chosen_lc = chosen.lower()
-            for entry in content:
-                if not isinstance(entry, Mapping):
-                    continue
-                tok = entry.get("token")
-                if isinstance(tok, str) and chosen_lc.startswith(tok.strip().lower()):
-                    lp = entry.get("logprob")
-                    if _is_finite_logprob(lp):
-                        chosen_score = round(_logprob_to_prob(lp), 4)
-                    break
         if not alts:
             alts = _tool_alts_from_thinking(model_ev, chosen)
             if alts:
