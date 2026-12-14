@@ -303,3 +303,133 @@ def test_excluded_sessions_report_the_right_reason(monkeypatch):
     sub2 = compute_report_card(rows, all_thin)["subline"]
     assert "still being graded" not in sub2, sub2
     assert "4 more had too little activity" in sub2, sub2
+
+
+def test_vs_prior_uses_same_cost_weighted_score_as_current_window():
+    from clawmetry.quality import compute_report_card
+
+    rows = [{"session_id": f"c{i}", "title": f"clean-{i}", "cost_usd": 0.05} for i in range(10)]
+    rows.append({"session_id": "r0", "title": "expensive-rough", "cost_usd": 50.0})
+    assessments = {f"c{i}": {"measurable": True, "verdicts": []} for i in range(10)}
+    assessments["r0"] = {
+        "measurable": True,
+        "verdicts": [{"verdict": "hard_failure", "confidence": 0.8}],
+    }
+
+    card = compute_report_card(
+        rows,
+        assessments,
+        prior_rows=list(rows),
+        prior_assessments=dict(assessments),
+    )
+    assert card["vs_prior"] == "same"
+
+
+def test_session_score_and_grade_for_preserve_zero_confidence_and_reject_invalid_values():
+    from clawmetry.quality import grade_for, session_score, story_for
+
+    # Zero-confidence verdict must not fall back to 0.5 penalty.
+    s_zero = session_score({
+        "measurable": True,
+        "verdicts": [{"verdict": "hard_failure", "confidence": 0.0}],
+    })
+    assert s_zero == 1.0
+
+    # Malformed confidence, bool, NaN/Inf, and non-dict verdicts must not raise.
+    s_bad = session_score({
+        "measurable": True,
+        "verdicts": [
+            "not-a-dict",
+            {"verdict": "tool_failures", "confidence": "bad"},
+            {"verdict": "tool_failures", "confidence": float("nan")},
+            {"verdict": "tool_failures", "confidence": float("inf")},
+            {"verdict": "tool_failures", "confidence": True},
+        ],
+    })
+    assert s_bad is not None and 0.0 <= s_bad <= 1.0
+    assert session_score("not-a-dict") is None
+    assert isinstance(story_for({"verdicts": ["not-a-dict"]}), str)
+
+    # Non-finite and boolean scores must return the no-grade marker, not F or A.
+    no_grade = "\u2014"
+    assert grade_for(float("nan")) == no_grade
+    assert grade_for(float("inf")) == no_grade
+    assert grade_for(float("-inf")) == no_grade
+    assert grade_for(True) == no_grade
+    assert grade_for(False) == no_grade
+
+
+def test_compute_report_card_handles_nonfinite_bool_and_malformed_costs_and_rows():
+    import math
+    from clawmetry.quality import _fmt_cost, compute_report_card
+
+    assert _fmt_cost(float("nan")) == "$0.00"
+    assert _fmt_cost(float("inf")) == "$0.00"
+    assert _fmt_cost(True) == "$0.00"
+    assert _fmt_cost(-5.0) == "$0.00"
+
+    rows = [
+        "not-a-dict",
+        {"session_id": "s_bad_str", "title": "bad-str", "cost_usd": "unknown"},
+        {"session_id": "s_nan", "title": "nan-cost", "cost_usd": float("nan")},
+        {"session_id": "s_inf", "title": "inf-cost", "cost_usd": float("inf")},
+        {"session_id": "s_bool", "title": "bool-cost", "cost_usd": True},
+        {"session_id": "s_neg", "title": "neg-cost", "cost_usd": -10.0},
+        {"session_id": "s_real", "title": "real-rough", "cost_usd": 12.5},
+    ]
+    assessments = {
+        "s_bad_str": {"measurable": True, "verdicts": [{"verdict": "tool_thrash", "confidence": 0.9}]},
+        "s_nan": {"measurable": True, "verdicts": [{"verdict": "tool_thrash", "confidence": 0.9}]},
+        "s_inf": {"measurable": True, "verdicts": []},
+        "s_bool": {"measurable": True, "verdicts": [{"verdict": "tool_thrash", "confidence": 0.9}]},
+        "s_neg": {"measurable": True, "verdicts": [{"verdict": "tool_thrash", "confidence": 0.9}]},
+        "s_real": {"measurable": True, "verdicts": [{"verdict": "tool_thrash", "confidence": 0.9}]},
+    }
+
+    card = compute_report_card(rows, assessments)
+    assert math.isfinite(card["grade_score"])
+    assert card["rough_cost"] == "$12.50"
+    assert card["patterns"][0]["cost_display"] == "$12.50"
+    assert card["rough_runs"][0]["session_id"] == "s_real"
+
+    # Non-dict assessments must not crash.
+    card_bad_assess = compute_report_card([{"session_id": "x", "cost_usd": 1.0}], ["bad"])
+    assert card_bad_assess["graded_runs"] == 0
+
+
+def test_quality_thresholds_calibrate_guards_malformed_rows_nonfinite_and_bool():
+    import math
+    from clawmetry.quality_thresholds import calibrate
+
+    valid_rows = [{"toolResults": 20, "toolErrors": 2} for _ in range(12)]
+    poisoned_rows = [
+        "not-a-dict",
+        {"toolResults": True, "toolErrors": True},
+        {"toolResults": 20, "toolErrors": float("nan")},
+        {"toolResults": float("inf"), "toolErrors": float("inf")},
+        {"toolResults": 20, "toolErrors": -10},
+        {"toolResults": 20, "toolErrors": True},
+        *valid_rows,
+    ]
+    out = calibrate(poisoned_rows, runtime="claude_code")
+    assert out.get("_calibrated") is True
+    assert out["_sample"] == 12
+    assert math.isfinite(out["tool_error_pct"])
+    assert out["tool_error_pct"] == 10.0
+
+    # Invalid percentile values must not raise ValueError/OverflowError/TypeError.
+    for bad_p in (float("nan"), float("inf"), float("-inf"), True, "bad", None):
+        res = calibrate(valid_rows, runtime="claude_code", percentile=bad_p)
+        assert math.isfinite(res["tool_error_pct"])
+        assert res["tool_error_pct"] == 10.0
+        assert "p90" in res["_source"]
+
+
+def test_quality_thresholds_percentile_and_calibrate_all_never_raise():
+    from clawmetry.quality_thresholds import _percentile, calibrate_all
+
+    assert _percentile([1.0, float("nan"), float("inf"), True, "x", 5.0], 90.0) == 5.0
+    assert _percentile([2.0, 4.0], float("nan")) == 4.0
+    assert _percentile([float("nan"), False], 50.0) == 0.0
+    assert calibrate_all(["not-a-dict"]) == {}
+    assert calibrate_all(None) == {}

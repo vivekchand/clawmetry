@@ -26,6 +26,7 @@ Honesty rules baked in:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 # Cold-start defaults. Deliberately conservative: on a fresh install we would
@@ -51,15 +52,50 @@ FLOORS: dict[str, float] = {
 }
 
 
+def _finite_nonneg(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if (math.isfinite(out) and out >= 0.0) else None
+
+
+def _clamp_percentile(p: Any, default: float = 90.0) -> float:
+    if p is None or isinstance(p, bool):
+        return default
+    try:
+        out = float(p)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(out):
+        return default
+    return max(0.0, min(100.0, out))
+
+
 def _percentile(values: list[float], p: float) -> float:
-    """Nearest-rank percentile. Empty → 0.0. Never raises."""
-    if not values:
+    """Nearest-rank percentile. Empty -> 0.0. Never raises."""
+    if not values or isinstance(values, (str, bytes, dict)):
         return 0.0
-    vs = sorted(values)
+    vs: list[float] = []
+    for v in values:
+        if isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(fv):
+            vs.append(fv)
+    if not vs:
+        return 0.0
+    vs.sort()
     if len(vs) == 1:
-        return float(vs[0])
-    k = max(0, min(len(vs) - 1, int(round((p / 100.0) * (len(vs) - 1)))))
-    return float(vs[k])
+        return vs[0]
+    pct = _clamp_percentile(p, default=90.0)
+    k = max(0, min(len(vs) - 1, int(round((pct / 100.0) * (len(vs) - 1)))))
+    return vs[k]
 
 
 def calibrate(
@@ -80,16 +116,20 @@ def calibrate(
     that travels into the verdict's evidence so the user can see what the
     claim was measured against.
     """
-    rows = history_rows or []
+    rows = [] if (history_rows is None or isinstance(history_rows, (str, bytes, dict))) else history_rows
+    pct = _clamp_percentile(percentile, default=90.0)
     rates: list[float] = []
     for r in rows:
-        try:
-            total = float(r.get("toolResults") or 0)
-            errs = float(r.get("toolErrors") or 0)
-        except (TypeError, ValueError):
+        if not isinstance(r, dict):
+            continue
+        raw_total = r.get("toolResults")
+        raw_errs = r.get("toolErrors")
+        total = 0.0 if raw_total is None else _finite_nonneg(raw_total)
+        errs = 0.0 if raw_errs is None else _finite_nonneg(raw_errs)
+        if total is None or errs is None:
             continue
         if total >= 5:
-            rates.append(100.0 * errs / total)
+            rates.append(100.0 * min(errs, total) / total)
 
     if len(rates) < MIN_SESSIONS_TO_CALIBRATE:
         out = dict(COLD_START)
@@ -99,7 +139,7 @@ def calibrate(
         )
         return out
 
-    p = _percentile(rates, percentile)
+    p = _percentile(rates, pct)
     tool_error_pct = max(FLOORS["tool_error_pct"], round(p, 1))
     return {
         "tool_error_pct": tool_error_pct,
@@ -110,7 +150,7 @@ def calibrate(
         "thrash_repeats": int(FLOORS["thrash_repeats"]),
         "edit_repeats":   int(FLOORS["edit_repeats"]),
         "_source": (
-            f"p{int(percentile)} of this install's own {runtime} history "
+            f"p{int(round(pct))} of this install's own {runtime} history "
             f"({len(rates)} sessions)"
         ),
         "_calibrated": True,
@@ -124,8 +164,10 @@ def calibrate_all(
     percentile: float = 90.0,
 ) -> dict[str, dict[str, Any]]:
     """Calibrate every runtime present. Never raises."""
+    if not isinstance(rows_by_runtime, dict):
+        return {}
     out: dict[str, dict[str, Any]] = {}
-    for rt, rows in (rows_by_runtime or {}).items():
+    for rt, rows in rows_by_runtime.items():
         try:
             out[rt] = calibrate(rows, runtime=rt, percentile=percentile)
         except Exception:
