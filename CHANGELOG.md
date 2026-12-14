@@ -1,5 +1,10 @@
 ## Unreleased
 
+### Starter includes anomaly detection and the cost optimizer
+- The Starter plan lists anomaly detection and the cost optimizer, but with enforcement on a Starter account was refused both and told to upgrade to Pro. Starter is now allowed both. A free install is still refused and is pointed at Starter. Pro, trial and Enterprise are unchanged, and custom alerts and alert webhooks stay in Pro.
+- Value change in the entitlement API: for `anomaly_detection` and `cost_optimizer` the minimum tier is now `cloud_starter` where it was `cloud_pro`, and both rows move into the Starter group of the feature catalogue.
+- Installs in grace mode (the default) see no difference: every feature was already allowed.
+
 ### Qwen Code: a session that switches model is priced per call
 - A Qwen Code session used to price its whole token total at the last model it saw, so a session that moved between a large and a small model was wrong in either direction. Each call is now priced at its own model and the results are summed.
 - A session with one model keeps its cost to within rounding. Two cases change because a per-request rule was being applied to the session total: the long-context input tier and the cached-input clamp now apply per call.
