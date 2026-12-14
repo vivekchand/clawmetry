@@ -231,6 +231,42 @@ class HttpxUsage(unittest.TestCase):
         self.assertEqual(event["library"], "httpx.async")
         self.assertEqual(inner.closed, 1)
 
+    def test_httpx_sync_and_async_double_tap_on_redirect_records_once(self):
+        from clawmetry import interceptor_stream as taps
+        dup_sync = []
+        with _client(_Sync(pieces(CHAT_STREAM, 11))).stream(
+                "POST", OPENAI, json={"model": "gpt-4o-mini"}) as response:
+            taps.tap_httpx(
+                response,
+                taps.Recorder("openai", lambda *a: dup_sync.append(a)),
+            )
+            self.assertEqual(b"".join(response.iter_raw()), CHAT_STREAM)
+        self.assertEqual(dup_sync, [])
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.events()[0]["input_tokens"], 120)
+
+        dup_async = []
+
+        async def go():
+            transport = httpx.MockTransport(
+                lambda request: httpx.Response(200, stream=_Async(pieces(ANTHROPIC_STREAM, 11)))
+            )
+            async with httpx.AsyncClient(transport=transport) as client:
+                async with client.stream("POST", ANTHROPIC, json={"model": "m"}) as response:
+                    taps.tap_httpx_async(
+                        response,
+                        taps.Recorder("anthropic", lambda *a: dup_async.append(a)),
+                    )
+                    return b"".join([chunk async for chunk in response.aiter_raw()])
+
+        self.assertEqual(asyncio.run(go()), ANTHROPIC_STREAM)
+        self.assertEqual(dup_async, [])
+        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(
+            (self.events()[1]["input_tokens"], self.events()[1]["output_tokens"]),
+            (50, 77),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

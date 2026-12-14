@@ -43,6 +43,12 @@ OPENAI_LIKE = ("openai", "openrouter", "azure-openai")
 # this is discarded as it arrives rather than buffered.
 MAX_LINE_BYTES = 1 << 20
 _USAGE_MARKERS = (b'"usage"', b'"usageMetadata"')
+_MODEL_MARKERS = (b'"model"', b'"modelVersion"')
+
+
+def _normalize_provider(provider: Any) -> str:
+    norm = str(provider or "").strip().lower()
+    return "google" if norm == "gemini" else norm
 
 
 def empty() -> Dict[str, Any]:
@@ -78,6 +84,7 @@ def _from_usage_block(usage: Any, provider: str) -> Dict[str, Any]:
     out = empty()
     if not isinstance(usage, dict):
         return out
+    provider = _normalize_provider(provider)
     if provider == "google":
         _put(out, "input_tokens", _first(usage, "promptTokenCount"))
         _put(out, "output_tokens", _first(usage, "candidatesTokenCount"))
@@ -113,8 +120,9 @@ def extract_usage(body: Any, provider: str) -> Dict[str, Any]:
     try:
         if not isinstance(body, dict):
             return empty()
-        key = "usageMetadata" if provider == "google" else "usage"
-        return _from_usage_block(body.get(key), provider)
+        norm = _normalize_provider(provider)
+        key = "usageMetadata" if norm == "google" else "usage"
+        return _from_usage_block(body.get(key), norm)
     except Exception:
         return empty()
 
@@ -137,7 +145,7 @@ class StreamUsage:
     """
 
     def __init__(self, provider: str) -> None:
-        self.provider = provider
+        self.provider = _normalize_provider(provider)
         self.model: Optional[str] = None
         self._usage = empty()
         self._partial = bytearray()
@@ -145,7 +153,7 @@ class StreamUsage:
 
     def feed(self, chunk: Any) -> None:
         try:
-            if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+            if not isinstance(chunk, (bytes, bytearray, memoryview)) or not chunk:
                 return
             data = bytes(chunk)
             start = 0
@@ -165,6 +173,17 @@ class StreamUsage:
         except Exception:
             self._partial = bytearray()
 
+    def finish(self) -> None:
+        """Flush any trailing buffered SSE line on EOF. Never raises."""
+        try:
+            if not self._skipping and self._partial:
+                self._line(bytes(self._partial))
+        except Exception:
+            pass
+        finally:
+            self._partial = bytearray()
+            self._skipping = False
+
     def _keep(self, tail: bytes) -> None:
         if self._skipping:
             return
@@ -183,7 +202,7 @@ class StreamUsage:
         payload = line[5:].strip()
         if not payload.startswith(b"{"):
             return
-        wants_model = self.model is None and b'"model"' in payload
+        wants_model = self.model is None and any(m in payload for m in _MODEL_MARKERS)
         if not wants_model and not any(m in payload for m in _USAGE_MARKERS):
             return
         try:
