@@ -123,12 +123,21 @@ EXEMPT_SUFFIXES = (".md", ".txt")
 #: `.github/` are already exempt, so build tooling sits outside this gate by
 #: design, and `package.json` is the npm face of the same thing. A change
 #: that IS a product decision still has `No-PRD:` to answer to.
+#:
+#: Dockerfiles follow the same logic as lockfiles: a base-image version bump
+#: is a supply-chain update justified by the upstream release or advisory, not
+#: by a product requirement written first. Dependabot opens these and cannot
+#: add `No-PRD:`, so without this exemption every Docker base-image advisory
+#: fix is unmergeable -- the same class of bug that blocked npm advisories
+#: before `package.json` was added (#5241/#5244/#5376).
 EXEMPT_BASENAMES = (
     "package.json",
     "package-lock.json",
     "npm-shrinkwrap.json",
     "yarn.lock",
     "pnpm-lock.yaml",
+    "Dockerfile",
+    "Dockerfile.release",
 )
 
 

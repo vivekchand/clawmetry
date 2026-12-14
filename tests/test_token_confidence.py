@@ -226,3 +226,39 @@ def test_tool_alternatives_skips_nonfinite_and_bool_logprobs():
     assert len(out) == 1
     assert out[0]["chosen_score"] is None
     assert [a["name"] for a in out[0]["alternatives"]] == ["write_file"]
+
+
+def test_token_rank_uses_unrounded_prob_and_full_top_logprobs():
+    """Ties/lower probs must not outrank chosen via rounding; rank is not capped by _TOP_K."""
+    # Both 0.49998 and 0.499951 round to 0.5000, yet alt is strictly lower than chosen.
+    ev_tie = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [
+                _entry(
+                    "chosen",
+                    math.log(0.49998),
+                    top=[
+                        ("equal", math.log(0.49998)),
+                        ("slightly_lower", math.log(0.499951)),
+                    ],
+                ),
+            ]
+        },
+    }
+    out_tie = extract_token_confidence(ev_tie)
+    assert out_tie is not None
+    assert out_tie["tokens"][0]["rank"] == 1
+
+    # 7 higher-probability alternatives outrank chosen -> rank 8 (not capped at 6 by _TOP_K=5).
+    higher = [(f"alt{i}", math.log(0.20 - i * 0.01)) for i in range(7)]
+    ev_deep = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [_entry("picked", math.log(0.05), top=higher)]
+        },
+    }
+    out_deep = extract_token_confidence(ev_deep)
+    assert out_deep is not None
+    assert len(out_deep["tokens"][0]["top_k"]) == 5
+    assert out_deep["tokens"][0]["rank"] == 8
