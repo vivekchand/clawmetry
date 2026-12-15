@@ -404,3 +404,35 @@ def test_anomaly_refresh_preserves_budget_monitor_threshold_rules(monkeypatch):
         d._budget_monitor_loop()
     assert any(a['rule_id'] == 'auto_pause_daily_alert_only' and '$200.00' in a['message']
                for a in alerts)
+
+
+def test_cost_anomaly_skips_malformed_bool_and_non_dict_rows(monkeypatch):
+    from clawmetry import cost_anomaly as ca
+    from datetime import date, timedelta
+    today = date.today()
+    rows = [
+        None,
+        'bad-row',
+        {'day': today.isoformat(), 'cost_usd': 'n/a'},
+        {'day': today.isoformat(), 'cost_usd': True},
+        {'day': today.isoformat(), 'cost_usd': 21},
+        {'day': (today - timedelta(days=6)).isoformat(), 'cost_usd': 28},
+    ]
+    monkeypatch.setattr(ca, '_cache', (None, 0, None))
+    monkeypatch.setattr(ca, '_read_days', lambda *a: rows)
+    cur = ca.current()
+    assert cur is not None
+    assert cur['daily'] == 21.0
+    assert cur['average'] == 4.0
+
+    alerts = [
+        None,
+        'bad-alert',
+        {'rule_id': 'anomaly_daily', 'message': 'old'},
+        {'rule_id': 'agent_down', 'message': 'ok'},
+    ]
+    refreshed = ca.refresh_active(alerts)
+    assert refreshed[0] is None
+    assert refreshed[1] == 'bad-alert'
+    assert 'today $21.00' in refreshed[2]['message']
+    assert refreshed[3] == {'rule_id': 'agent_down', 'message': 'ok'}

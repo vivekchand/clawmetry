@@ -31,8 +31,16 @@ def current():
             start, end = (today - timedelta(days=7)).isoformat(), today.isoformat()
             daily = total = 0.0
             for row in _read_days(start, end) or []:
+                if not isinstance(row, dict):
+                    continue
                 day = str(row.get('day') or '')
-                value = float(row.get('cost_usd') or 0)
+                raw = row.get('cost_usd')
+                if raw is None or isinstance(raw, bool):
+                    continue
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 if not math.isfinite(value) or value < 0 or not start <= day <= end:
                     continue
                 if day == end:
@@ -54,13 +62,13 @@ def current():
 
 def refresh_active(alerts):
     """Keep historical records untouched; only show a current anomaly once."""
-    if not any(a.get('rule_id') == 'anomaly_daily' for a in alerts):
+    if not alerts or not any(isinstance(a, dict) and a.get('rule_id') == 'anomaly_daily' for a in alerts):
         return alerts
     live = current()
     result = []
     shown = False
     for alert in alerts:
-        if alert.get('rule_id') != 'anomaly_daily':
+        if not isinstance(alert, dict) or alert.get('rule_id') != 'anomaly_daily':
             result.append(alert)
         elif live and not shown:
             result.append(dict(alert, message=live['message']))
