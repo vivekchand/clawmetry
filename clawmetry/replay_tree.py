@@ -18,6 +18,13 @@ _REPLAY_TREE_MAX_EVENTS = 8000
 _REPLAY_TREE_MAX_BRANCHES = 32
 
 
+def _str_field(row: dict, key: str, *, strip: bool = False) -> str:
+    value = row.get(key)
+    if not isinstance(value, str):
+        return ""
+    return value.strip() if strip else value
+
+
 def _replay_stored_branches(listed) -> list[dict]:
     """The other branches a mapper stored as their own replay streams.
 
@@ -37,7 +44,7 @@ def _replay_stored_branches(listed) -> list[dict]:
         if not isinstance(row, dict):
             continue
         sid = row.get("session_id")
-        if not isinstance(sid, str) or not sid or len(sid) > 512 or sid in seen:
+        if not isinstance(sid, str) or not sid.strip() or len(sid) > 512 or sid in seen:
             continue
         seen.add(sid)
         item: dict = {"session_id": sid}
@@ -100,6 +107,14 @@ def _build_replay_tree(session_id: str, rows: list[dict]) -> dict:
       ``llm.call``/``llm.response`` roots — one root = one turn — so a
       transcript with 12 user prompts renders as 12 turn chapters.
     """
+    if rows is None or isinstance(rows, (str, bytes, bytearray, dict)):
+        valid_rows: list[dict] = []
+    else:
+        try:
+            valid_rows = [r for r in rows if isinstance(r, dict)]
+        except TypeError:
+            valid_rows = []
+
     latest_mode = None
     latest_runtime = None
     branches = None
@@ -112,39 +127,71 @@ def _build_replay_tree(session_id: str, rows: list[dict]) -> dict:
     # and the events under those (an approval on a child tool call, a
     # nested spawn's children) point further down the same chain.
     spawn_spans: set[str] = set()
+    workflow_spans: set[str] = set()
+    all_spans: set[str] = set()
     parent_of: dict[str, str] = {}
-    for row in rows:
-        span = row.get("span_id") or ""
+    for row in valid_rows:
+        span = _str_field(row, "span_id")
         if not span:
             continue
-        if (row.get("kind") or "").startswith("agent.spawn"):
+        all_spans.add(span)
+        kind = _str_field(row, "kind")
+        if kind.startswith("agent.spawn"):
             spawn_spans.add(span)
-        if row.get("parent_span_id"):
-            parent_of[span] = row["parent_span_id"]
+        elif kind.startswith("workflow."):
+            workflow_spans.add(span)
+        parent = _str_field(row, "parent_span_id")
+        if parent and parent != span:
+            parent_of[span] = parent
 
-    def _owner_spawn(parent: str | None) -> str | None:
+    def _owner_spawn(span: str, parent: str) -> str | None:
         hops = 0
-        while parent and hops < _REPLAY_TREE_MAX_DEPTH:
-            if parent in spawn_spans:
-                return parent
-            parent = parent_of.get(parent)
+        visited: set[str] = {span} if span else set()
+        cur = parent
+        while cur and cur not in visited and hops < _REPLAY_TREE_MAX_DEPTH:
+            if cur in spawn_spans:
+                return cur
+            visited.add(cur)
+            cur = parent_of.get(cur) or ""
             hops += 1
         return None
+
+    def _workflow_root(span: str, parent: str) -> str:
+        cur = span
+        visited: set[str] = set()
+        hops = 0
+        while cur and cur not in visited and hops < _REPLAY_TREE_MAX_DEPTH:
+            visited.add(cur)
+            anc = parent_of.get(cur) or (parent if cur == span else "")
+            if anc and anc in workflow_spans and anc not in visited:
+                cur = anc
+                hops += 1
+                continue
+            break
+        if cur:
+            if cur == span and parent and parent != span and parent not in all_spans:
+                return parent
+            return cur
+        return parent or ""
 
     owned_events: dict[str, list[dict]] = {}
     owned_approvals: dict[str, list[dict]] = {}
 
-    for row in rows:
-        kind = row.get("kind") or ""
-        latest_runtime = row.get("runtime") or latest_runtime
-        parent = row.get("parent_span_id")
+    for row in valid_rows:
+        kind = _str_field(row, "kind")
+        runtime = _str_field(row, "runtime", strip=True)
+        if runtime:
+            latest_runtime = runtime
+        span = _str_field(row, "span_id")
+        raw_parent = _str_field(row, "parent_span_id")
+        parent = raw_parent if raw_parent and raw_parent != span else ""
 
         if kind == "mode.changed":
             latest_mode = row.get("mode") or latest_mode
             branches = _replay_branch_counts(row.get("payload")) or branches
             continue
         if kind.startswith("workflow."):
-            root = row.get("parent_span_id") or row.get("span_id") or ""
+            root = _workflow_root(span, parent)
             grp = workflows_by_span.setdefault(root, {
                 "span_id": root,
                 "kind": "workflow",
@@ -152,23 +199,23 @@ def _build_replay_tree(session_id: str, rows: list[dict]) -> dict:
             })
             grp["events"].append(row)
             continue
-        owner = _owner_spawn(parent)
+        owner = _owner_spawn(span, parent)
         if kind.startswith("approval."):
             if owner:
                 owned_approvals.setdefault(owner, []).append(row)
                 continue
-            gate = row.get("parent_span_id") or row.get("span_id") or ""
+            gate = parent or span or ""
             approvals_by_span.setdefault(gate, []).append(row)
             continue
         if owner:
             # Inside a delegation: listed under the spawn, not the turn.
             owned_events.setdefault(owner, []).append(row)
             continue
-        # llm.*, tool.*, thinking, agent.*, compaction — turn-level events.
+        # llm.*, tool.*, thinking, agent.*, compaction: turn-level events.
         # Start a new turn on every llm.call at the session root (no parent).
         if kind == "llm.call" and not parent:
             _current_turn = {
-                "turn_id": row.get("span_id"),
+                "turn_id": span or None,
                 "events": [row],
                 "delegations": [],
                 "approvals": [],
@@ -177,7 +224,7 @@ def _build_replay_tree(session_id: str, rows: list[dict]) -> dict:
         elif _current_turn is not None:
             _current_turn["events"].append(row)
         else:
-            # Event before any llm.call — synthetic turn-0 bucket.
+            # Event before any llm.call: synthetic turn-0 bucket.
             if not turns:
                 turns.append({
                     "turn_id": "turn-0",
@@ -191,41 +238,62 @@ def _build_replay_tree(session_id: str, rows: list[dict]) -> dict:
     # stays in the events of whoever spawned (the turn, or the delegation
     # above); everything it owns hangs off its entry.
     def _delegation(spawn: dict, seen: frozenset) -> tuple[dict, list[dict]]:
-        spawn_id = spawn.get("span_id") or ""
-        events = owned_events.get(spawn_id, [])
-        approvals = list(owned_approvals.get(spawn_id, []))
+        spawn_id = _str_field(spawn, "span_id")
+        events = owned_events.get(spawn_id, []) if spawn_id else []
+        approvals = list(owned_approvals.get(spawn_id, [])) if spawn_id else []
         total = list(approvals)
         nested = []
-        seen = seen | {spawn_id}
-        if len(seen) <= _REPLAY_TREE_MAX_DEPTH:
+        nested_seen: set[str] = set()
+        next_seen = seen | ({spawn_id} if spawn_id else set())
+        if len(next_seen) <= _REPLAY_TREE_MAX_DEPTH:
             for e in events:
-                if not (e.get("kind") or "").startswith("agent.spawn"):
+                if not _str_field(e, "kind").startswith("agent.spawn"):
                     continue
-                if (e.get("span_id") or "") in seen:
+                child_id = _str_field(e, "span_id")
+                if child_id and (child_id in next_seen or child_id in nested_seen):
                     continue
-                child, child_total = _delegation(e, seen)
+                if child_id:
+                    nested_seen.add(child_id)
+                child, child_total = _delegation(e, next_seen)
                 nested.append(child)
                 total.extend(child_total)
         payload = spawn.get("payload") if isinstance(spawn.get("payload"), dict) else {}
-        label = payload.get("description") or payload.get("agent_type") \
-            or payload.get("subagent_type") or ""
+        label = ""
+        for field in ("description", "agent_type", "subagent_type"):
+            cand = payload.get(field)
+            if isinstance(cand, str) and cand.strip():
+                label = cand.strip()[:200]
+                break
+        raw_child_sid = payload.get("child_session_id")
+        child_sid = (
+            raw_child_sid.strip()
+            if isinstance(raw_child_sid, str) and raw_child_sid.strip()
+            else None
+        )
         entry = {
             "span_id": spawn_id,
-            "label": str(label)[:200],
-            "child_session_id": payload.get("child_session_id"),
+            "label": label,
+            "child_session_id": child_sid,
             "events": events,
             "delegations": nested,
             "approvals": approvals,
         }
         return entry, total
 
+    attached_approval_gates: set[str] = set()
+    attached_spawns: set[str] = set()
     for turn in turns:
         for e in turn["events"]:
-            sid = e.get("span_id")
+            sid = _str_field(e, "span_id")
             # Attach approvals gated on any event in this turn.
-            if sid and sid in approvals_by_span:
+            if sid and sid in approvals_by_span and sid not in attached_approval_gates:
+                attached_approval_gates.add(sid)
                 turn["approvals"].extend(approvals_by_span[sid])
-            if (e.get("kind") or "").startswith("agent.spawn"):
+            if _str_field(e, "kind").startswith("agent.spawn"):
+                if sid and sid in attached_spawns:
+                    continue
+                if sid:
+                    attached_spawns.add(sid)
                 entry, delegated = _delegation(e, frozenset())
                 turn["delegations"].append(entry)
                 turn["approvals"].extend(delegated)
@@ -237,5 +305,5 @@ def _build_replay_tree(session_id: str, rows: list[dict]) -> dict:
         "branches":   branches,
         "turns":      turns,
         "workflows":  list(workflows_by_span.values()),
-        "row_count":  len(rows),
+        "row_count":  len(valid_rows),
     }
