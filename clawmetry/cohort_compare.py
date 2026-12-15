@@ -182,9 +182,21 @@ def _num(v: Any, default: float = 0.0) -> float:
         return default
     try:
         val = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return val if math.isfinite(val) else default
+
+
+def _pos_int(v: Any, default: int) -> int:
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        val = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(1, int(val))
 
 
 def _repo_of(cwd: Any) -> str:
@@ -265,7 +277,11 @@ def session_view(row: dict) -> dict:
         "outcome": outcome,
         "done": done,
         "done_basis": "git_commit" if git_links is not None else "outcome",
-        "signals": sorted(signals) if isinstance(signals, (list, set, tuple)) else None,
+        "signals": (
+            sorted(s.strip() for s in signals if isinstance(s, str) and s.strip())
+            if isinstance(signals, (list, set, tuple))
+            else None
+        ),
         "instructions_hash": str(row.get("instructions_hash") or "") or None,
     }
 
@@ -437,7 +453,7 @@ def verdict(stats_a: dict, stats_b: dict, deltas: dict, *, floor: int | None = N
     ``against`` the ones that moved the other way (present whenever
     ``mixed`` is true). A tie is reported as ``Same`` with ``mixed: true``.
     """
-    floor = min_sessions() if floor is None else max(1, int(floor))
+    floor = min_sessions() if floor is None else _pos_int(floor, min_sessions())
     na = int(stats_a.get("session_count") or 0)
     nb = int(stats_b.get("session_count") or 0)
     sample = {"a": na, "b": nb}
@@ -710,4 +726,4 @@ def similar_by_shape(target_seq: list[str], candidates: dict[str, list[str]],
             continue
         scored.append({"session_id": sid, "score": score, "tool_calls": len(seq)})
     scored.sort(key=lambda r: (-r["score"], r["session_id"]))
-    return scored[:max(1, int(limit))]
+    return scored[:_pos_int(limit, 10)]

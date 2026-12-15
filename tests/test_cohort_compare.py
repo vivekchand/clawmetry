@@ -161,6 +161,22 @@ class TestDeltas:
         assert sv["cost_usd"] == 0.0 and sv["tokens"] == 0 and sv["steps"] == 0
         assert sv["cache_read"] is None and sv["input_tokens"] is None
 
+    def test_malformed_signals_floor_and_limit_do_not_crash(self):
+        from clawmetry.cohort_compare import cohort_stats, session_view, similar_by_shape, verdict
+
+        sv = session_view({
+            "session_id": "s-bad-sig",
+            "signals": [None, 42, "frustration", "  ", "refusal"],
+        })
+        assert sv["signals"] == ["frustration", "refusal"]
+
+        empty_stats = cohort_stats([])
+        out = verdict(empty_stats, empty_stats, {}, floor=float("nan"))
+        assert out["verdict"] == "Not enough data"
+        assert similar_by_shape(["read"], {"s2": ["read"]}, limit=float("nan")) == [
+            {"session_id": "s2", "score": 1.0, "tool_calls": 1}
+        ]
+
     def test_run_compare_uses_the_same_rule(self):
         """/api/run-compare's deltas are the shared helper, so a green cell
         means the same thing on both surfaces."""
