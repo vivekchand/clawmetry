@@ -18,6 +18,7 @@ Operation types must also survive the bounded history and encrypted archive path
 - AC-PHX-OI-101.8: Selected source detail obeys field limits and application scope. Explicit privacy maintenance also rewrites stored source content.
 - AC-PHX-OI-101.9: Encrypted archive capture retains the operation type and bounded source detail within existing trace budgets. Missing source data stays unavailable.
 - AC-PHX-OI-101.10: The inspector shows recorded tools, documents, links, and source information through its existing selected-span fetch. Recorded HTML and URLs remain inert.
+  Narrow screens retain a usable operation selector and all inspector tabs without page-level horizontal overflow.
 
 ## Design and boundaries
 

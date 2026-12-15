@@ -2347,6 +2347,7 @@ jobs:
             tests/test_assistant_evidence_browser.py \
             tests/test_node_activity_browser.py \
             tests/test_trial_offer_browser.py \
+            tests/test_tracing_responsive.py \
             -v --tb=short -m 'not quarantine' \
             --junitxml=/tmp/junit-e2e-critical.xml
 

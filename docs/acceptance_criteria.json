@@ -3486,7 +3486,7 @@
       "id": "AC-PHX-OI-101.10",
       "doc": "OpenInference trace fidelity",
       "doc_id": "docs/product-records/openinference-trace-fidelity.md",
-      "text": "The inspector shows recorded tools, documents, links, and source information through its existing selected-span fetch. Recorded HTML and URLs remain inert."
+      "text": "The inspector shows recorded tools, documents, links, and source information through its existing selected-span fetch. Recorded HTML and URLs remain inert. Narrow screens retain a usable operation selector and all inspector tabs without page-level horizontal overflow."
     },
     {
       "id": "AC-PHX-BOT-101.1",
