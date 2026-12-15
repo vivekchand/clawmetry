@@ -70,6 +70,7 @@ Normalisation rules, each one a guard against a false reading:
 from __future__ import annotations
 
 import json
+import math
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
@@ -131,6 +132,22 @@ def _iso(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
 
 
+def _valid_epoch(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        epoch = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(epoch) or epoch <= 0:
+        return None
+    try:
+        datetime.fromtimestamp(epoch, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return epoch
+
+
 def _parse_args(raw: Any) -> Any:
     if isinstance(raw, (bytes, bytearray)):
         raw = bytes(raw).decode("utf-8", "replace")
@@ -175,20 +192,17 @@ def tool_events_from_span(row: dict, attrs: dict, *, profiled: bool = False,
         if not tool:
             return []
 
-        now = float(received_at or time.time())
-        try:
-            start = float(row.get("start_ts") or 0.0)
-        except (TypeError, ValueError):
-            start = 0.0
+        now = _valid_epoch(received_at)
+        if now is None:
+            now = time.time()
+        start = _valid_epoch(row.get("start_ts"))
         # A span with no time of its own is placed at receipt, the same rule
         # the log path follows (AC-OBS-006.1).
-        if start <= 0:
+        if start is None:
             start = now
-        try:
-            end = float(row.get("end_ts") or 0.0)
-        except (TypeError, ValueError):
-            end = 0.0
-        end = max(end, start)
+        end = _valid_epoch(row.get("end_ts"))
+        if end is None or end < start:
+            end = start
 
         raw_args = _first(attrs, _ARG_KEYS)
         args = _parse_args(raw_args) if raw_args is not None else None

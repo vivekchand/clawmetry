@@ -512,3 +512,43 @@ def test_decoder_tolerates_missing_resource():
     req = decode(json.dumps(body), "traces")
     assert req.resource_spans[0].resource is None
     assert req.resource_spans[0].scope_spans[0].spans[0].name == "n"
+
+
+def test_tool_events_from_span_handles_bool_nan_and_out_of_range_timestamps():
+    """Malformed start_ts/end_ts/received_at values (NaN, inf, bool, huge epoch)
+    must fall back cleanly instead of raising in _iso and dropping the span."""
+    from clawmetry.otlp_guard import tool_events_from_span
+
+    fallback = 1700000000.0
+    attrs = {"gen_ai.tool.name": "Read"}
+    for bad_start in (float("nan"), float("inf"), float("-inf"), True, 1e20, -5.0):
+        events = tool_events_from_span(
+            {
+                "session_id": "s1",
+                "agent_type": "claude",
+                "span_id": "sp1",
+                "start_ts": bad_start,
+                "end_ts": float("nan"),
+            },
+            attrs,
+            received_at=fallback,
+        )
+        assert len(events) == 2, f"dropped span for start_ts={bad_start!r}"
+        assert events[0]["ts"].startswith("2023-11-14T")
+        assert events[1]["ts"] == events[0]["ts"]
+
+    # Non-finite or out-of-range received_at must also fall back to current time
+    events = tool_events_from_span(
+        {
+            "session_id": "s1",
+            "agent_type": "claude",
+            "span_id": "sp1",
+            "start_ts": 0.0,
+            "end_ts": float("inf"),
+        },
+        attrs,
+        received_at=float("nan"),
+    )
+    assert len(events) == 2
+    assert events[1]["ts"] == events[0]["ts"]
+
