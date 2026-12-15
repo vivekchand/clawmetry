@@ -59,7 +59,8 @@ class Recorder:
 
     def cancel(self) -> None:
         """Report nothing (another recorder already owns this reply)."""
-        self._done = True
+        with self._lock:
+            self._done = True
 
     def feed(self, chunk: Any) -> None:
         reader = self._reader
@@ -70,6 +71,7 @@ class Recorder:
         reader = self._reader
         if reader is None:
             return empty(), None
+        reader.finish()
         return reader.result(), reader.model
 
     def finish(self, complete: bool) -> None:
@@ -180,9 +182,12 @@ def _already_read(response: Any, recorder: Recorder) -> bool:
 def tap_httpx(response: Any, recorder: Recorder) -> None:
     """Wrap ``response.stream`` (sync). Leaves the response alone on any doubt."""
     taps = _httpx_taps()
+    inner = getattr(response, "stream", None)
+    if isinstance(inner, taps["sync"]):
+        recorder.cancel()  # a redirect hop already tapped this reply
+        return
     if _already_read(response, recorder):
         return
-    inner = response.stream
     if not isinstance(inner, taps["sync_base"]):
         recorder.finish(False)
         return
@@ -194,9 +199,12 @@ def tap_httpx(response: Any, recorder: Recorder) -> None:
 def tap_httpx_async(response: Any, recorder: Recorder) -> None:
     """Wrap ``response.stream`` (async)."""
     taps = _httpx_taps()
+    inner = getattr(response, "stream", None)
+    if isinstance(inner, taps["asynchronous"]):
+        recorder.cancel()  # a redirect hop already tapped this reply
+        return
     if _already_read(response, recorder):
         return
-    inner = response.stream
     if not isinstance(inner, taps["async_base"]):
         recorder.finish(False)
         return
@@ -253,7 +261,10 @@ class _RawTap:
         if self._cm_readable(decode):
             recorder.feed(data)
         asked = args[0] if args else kwargs.get("amt")
-        if method == "read" and asked is None:
+        read_all = asked is None or (
+            isinstance(asked, int) and not isinstance(asked, bool) and asked < 0
+        )
+        if method == "read" and read_all:
             recorder.finish(True)  # one read of everything
         elif not data and asked != 0:
             recorder.finish(True)
@@ -264,6 +275,38 @@ class _RawTap:
 
     def read1(self, *args: Any, **kwargs: Any) -> Any:
         return self._cm_read("read1", args, kwargs)
+
+    def readline(self, *args: Any, **kwargs: Any) -> Any:
+        recorder = self._cm_recorder
+        try:
+            line = self._cm_raw.readline(*args, **kwargs)
+        except BaseException:
+            recorder.finish(False)
+            raise
+        if self._cm_readable():
+            recorder.feed(line)
+        asked = args[0] if args else kwargs.get("size", kwargs.get("limit"))
+        if not line and asked != 0:
+            recorder.finish(True)
+        return line
+
+    def readlines(self, *args: Any, **kwargs: Any) -> Any:
+        recorder = self._cm_recorder
+        try:
+            lines = self._cm_raw.readlines(*args, **kwargs)
+        except BaseException:
+            recorder.finish(False)
+            raise
+        if self._cm_readable():
+            for line in lines:
+                recorder.feed(line)
+        hint = args[0] if args else kwargs.get("hint")
+        read_all = hint is None or (
+            isinstance(hint, int) and not isinstance(hint, bool) and hint <= 0
+        )
+        if read_all or not lines:
+            recorder.finish(True)
+        return lines
 
     def close(self) -> Any:
         try:

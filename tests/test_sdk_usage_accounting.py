@@ -371,3 +371,78 @@ def test_openrouter_cached_tokens_are_not_charged_twice_for_a_claude_model():
     plain = interceptor._estimate_cost_with_cache(args[0], "openrouter", 1_000_000, 100_000, 0, 0)
     assert routed is not None and plain is not None
     assert routed < plain  # half the prompt was read from cache, so it costs less
+
+
+def test_stream_reader_captures_gemini_model_version_and_flushes_eof_without_newline():
+    from clawmetry import interceptor_stream as taps
+    stream = (
+        b'data: {"modelVersion": "gemini-2.5-pro", "candidates": [{"content": {"parts": [{"text": "Hi"}]}}]}\n\n'
+        b'data: {"usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 18}}'
+    )
+    reader = iu.StreamUsage("google")
+    cut = stream.index(b"\n\n") + 2
+    reader.feed(stream[:cut])
+    reader.feed(memoryview(stream[cut:]))
+    reader.finish()
+    assert reader.model == "gemini-2.5-pro"
+    assert reader.result() == {
+        "input_tokens": 42, "output_tokens": 18, "reasoning_tokens": 0,
+        "cache_read_tokens": 0, "cache_write_tokens": 0, "reported": True,
+    }
+
+    seen = []
+    rec = taps.Recorder("google", lambda usage, model, complete: seen.append((usage, model, complete)))
+    rec.feed(stream)
+    rec.finish(True)
+    assert len(seen) == 1
+    assert seen[0][1] == "gemini-2.5-pro"
+    assert (seen[0][0]["input_tokens"], seen[0][0]["output_tokens"], seen[0][0]["reported"]) == (42, 18, True)
+    assert seen[0][2] is True
+
+
+def test_requests_stream_without_trailing_newline_is_accounted(events):
+    stream = b'data: {"model": "gpt-4o-mini", "usage": {"prompt_tokens": 120, "completion_tokens": 30}}'
+    response = _post(_requests_session(stream), OPENAI, stream=True)
+    assert b"".join(response.iter_content(chunk_size=19)) == stream
+    (event,) = events()
+    assert (event["model"], event["input_tokens"], event["output_tokens"]) == ("gpt-4o-mini", 120, 30)
+    assert event["streamed"] is True and "stream_complete" not in event
+
+
+def test_raw_read_negative_amt_and_readline_readlines_are_accounted(events):
+    r_neg = _post(_requests_session(CHAT_STREAM), OPENAI, stream=True)
+    assert r_neg.raw.read(-1) == CHAT_STREAM
+
+    r_rl = _post(_requests_session(CHAT_STREAM), OPENAI, stream=True)
+    chunks = []
+    while True:
+        ln = r_rl.raw.readline()
+        if not ln:
+            break
+        chunks.append(ln)
+    assert b"".join(chunks) == CHAT_STREAM
+
+    r_rls = _post(_requests_session(CHAT_STREAM), OPENAI, stream=True)
+    assert b"".join(r_rls.raw.readlines()) == CHAT_STREAM
+
+    rows = events()
+    assert len(rows) == 3
+    for row in rows:
+        assert row["input_tokens"] == 120 and row["output_tokens"] == 30
+        assert row["streamed"] is True and "stream_complete" not in row
+
+
+def test_extract_usage_normalizes_provider_case_and_gemini_alias():
+    for prov in ("Google", "gemini", " GEMINI "):
+        usage = iu.extract_usage(
+            {"usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 5}},
+            prov,
+        )
+        assert (usage["input_tokens"], usage["output_tokens"], usage["reported"]) == (12, 5, True)
+    anth = iu.extract_usage(
+        {"usage": {"input_tokens": 10, "output_tokens": 4, "cache_read_input_tokens": 80}},
+        "ANTHROPIC",
+    )
+    assert (anth["input_tokens"], anth["output_tokens"], anth["cache_read_tokens"], anth["reported"]) == (
+        10, 4, 80, True,
+    )
