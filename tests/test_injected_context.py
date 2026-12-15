@@ -228,3 +228,79 @@ def test_self_closing_injected_and_attachment_tags_do_not_consume_prompt():
     assert human_prompt('<file name="/tmp/a.py"/>\nexplain this') == "explain this"
     assert human_prompt("<environment_context/>") == ""
     assert is_injected_context("<environment_context/>") is True
+
+
+def test_session_title_handles_input_text_blocks_and_utf8_bom_jsonl(tmp_path):
+    p = tmp_path / "bom.jsonl"
+    row = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": AGENTS_MD},
+                {"type": "input_text", "text": "fix the parser"},
+            ],
+        },
+    }
+    p.write_bytes(b"\xef\xbb\xbf" + (json.dumps(row) + "\n").encode("utf-8"))
+    assert st.derive_title_from_jsonl(p) == "fix the parser"
+    assert st.derive_title_from_jsonl(p, max_lines=0) == ""
+
+
+def test_session_title_helpers_guard_none_bare_string_and_non_string_inputs():
+    assert st.derive_title_from_texts(None) == ""
+    assert st.derive_title_from_texts("fix the login bug") == "fix the login bug"
+    assert st.truncate_title(None) == ""
+    assert st.truncate_title(123) == ""
+    assert st.looks_like_session_id(123, "claude_code:abc") is True
+    assert st.looks_like_session_id("real human title", 123) is False
+
+
+def test_derive_title_from_family_events_handles_dict_events_and_empty_content_fallback():
+    from types import SimpleNamespace
+
+    dict_events = [
+        {"role": "assistant", "content": "starting up"},
+        {"role": "user", "content": [{"type": "input_text", "text": "wire metrics"}]},
+    ]
+    assert st.derive_title_from_family_events(dict_events) == "wire metrics"
+
+    obj_events = [
+        SimpleNamespace(role="user", content="   ", text="fallback prompt"),
+    ]
+    assert st.derive_title_from_family_events(obj_events) == "fallback prompt"
+
+
+def test_find_claude_transcript_rejects_traversal_and_blank_config_dir(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "   ")
+    assert st.claude_projects_root() == Path(Path.home() / ".claude" / "projects")
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    proj_root = tmp_path / "claude" / "projects"
+    proj_root.mkdir(parents=True)
+    (proj_root / ".DS_Store").write_text("file")
+    (proj_root / "proj-a").mkdir()
+    target = proj_root / "proj-a" / "valid-id.jsonl"
+    target.write_text('{"type": "user", "message": {"content": "hello"}}\n')
+
+    assert st.find_claude_transcript("valid-id") == target
+    for bad in (None, 123, "", "   ", ".", "..", "a/b", "a\\b", "bad\x00id"):
+        assert st.find_claude_transcript(bad) is None
+
+
+def test_title_for_family_session_handles_non_string_args_and_caches_safely():
+    from types import SimpleNamespace
+
+    st._TITLE_CACHE.clear()
+    try:
+        ev = [SimpleNamespace(role="user", content="hi")]
+        assert st.title_for_family_session(None, None, ev) == ""
+        assert "None:None" not in st._TITLE_CACHE
+        assert st.title_for_family_session(
+            "codex", "s-dict", [{"role": "user", "content": "ship v2"}]
+        ) == "ship v2"
+        assert st._TITLE_CACHE.get("codex:s-dict") == "ship v2"
+    finally:
+        st._TITLE_CACHE.clear()

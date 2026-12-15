@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 from clawmetry.injected_context import human_prompt
@@ -47,6 +48,7 @@ _UUID_RE = re.compile(
 # re-reads the file head. Only NON-EMPTY results are cached: a session that
 # has no qualifying prompt yet must be re-tried once it grows one.
 _TITLE_CACHE: dict = {}
+_TITLE_CACHE_LOCK = threading.Lock()
 _TITLE_CACHE_MAX = 512
 
 
@@ -64,6 +66,8 @@ def clean_prompt_text(text) -> str:
 def truncate_title(text: str) -> str:
     """Cap to TITLE_MAX_CHARS total, ellipsised (matches the cloud
     ``_derive_transcript_title`` cap so list rows render consistently)."""
+    if not isinstance(text, str):
+        return ""
     if len(text) > TITLE_MAX_CHARS:
         return text[: TITLE_MAX_CHARS - 1].rstrip() + "…"
     return text
@@ -71,7 +75,16 @@ def truncate_title(text: str) -> str:
 
 def derive_title_from_texts(texts) -> str:
     """First qualifying text from an iterable of candidates, title-shaped."""
-    for t in texts:
+    if texts is None:
+        return ""
+    if isinstance(texts, str):
+        candidates = (texts,)
+    else:
+        try:
+            candidates = iter(texts)
+        except TypeError:
+            return ""
+    for t in candidates:
         t = clean_prompt_text(t)
         if t:
             return truncate_title(t)
@@ -83,12 +96,14 @@ def looks_like_session_id(title, session_id: str = "") -> bool:
     session id itself, or a truncated prefix of it) — i.e. not a real title
     worth preserving, so a derived one may replace it (the no-clobber rule
     only protects human-meaningful titles)."""
-    t = (title or "").strip()
+    if not isinstance(title, str):
+        return True
+    t = title.strip()
     if not t:
         return True
     if _UUID_RE.match(t):
         return True
-    sid = (session_id or "").strip()
+    sid = session_id.strip() if isinstance(session_id, str) else ""
     if sid:
         bare = sid.split(":", 1)[-1]
         if t in (sid, bare):
@@ -108,7 +123,7 @@ def _texts_from_content(content):
         for block in content:
             if isinstance(block, str):
                 yield block
-            elif isinstance(block, dict) and block.get("type") == "text":
+            elif isinstance(block, dict) and block.get("type") in ("text", "input_text"):
                 t = block.get("text")
                 if isinstance(t, str):
                     yield t
@@ -123,7 +138,9 @@ def iter_user_prompt_texts(jsonl_path, max_lines: int = 500):
     too. ``max_lines`` bounds the read — this is a head-read, never a full
     parse of a multi-MB transcript.
     """
-    with open(jsonl_path, "r", errors="replace") as f:
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines <= 0:
+        return
+    with open(jsonl_path, "r", encoding="utf-8-sig", errors="replace") as f:
         for i, line in enumerate(f):
             if i >= max_lines:
                 return
@@ -168,17 +185,24 @@ def derive_title_from_family_events(events) -> str:
     try:
         events = list(events or [])
 
+        def _field(ev, name, default=None):
+            if isinstance(ev, dict):
+                return ev.get(name, default)
+            return getattr(ev, name, default)
+
         def _texts(user_only):
             for e in events:
-                role = str(getattr(e, "role", "") or "").lower()
+                raw_role = _field(e, "role", "")
+                role = raw_role.strip().lower() if isinstance(raw_role, str) else ""
                 if user_only and role != "user":
                     continue
-                yielded = False
-                for c in _texts_from_content(getattr(e, "content", None)):
-                    yielded = True
+                yielded_nonempty = False
+                for c in _texts_from_content(_field(e, "content", None)):
+                    if c.strip():
+                        yielded_nonempty = True
                     yield c
-                if not yielded:
-                    t = getattr(e, "text", "")
+                if not yielded_nonempty:
+                    t = _field(e, "text", "")
                     if isinstance(t, str):
                         yield t
 
@@ -191,7 +215,7 @@ def derive_title_from_family_events(events) -> str:
 def claude_projects_root() -> Path:
     """Claude Code's projects dir (mirrors ``sync._claude_projects_root``;
     duplicated here so routes/ can use it without importing the daemon)."""
-    custom = os.environ.get("CLAUDE_CONFIG_DIR")
+    custom = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
     if custom:
         return Path(os.path.expanduser(custom)) / "projects"
     return Path(os.path.expanduser("~/.claude/projects"))
@@ -203,14 +227,26 @@ def find_claude_transcript(session_uuid: str):
     The slug encodes the agent's CWD, which we don't know — scan project
     dirs (there are tens, not thousands). Returns a Path or None.
     """
-    sid = (session_uuid or "").strip()
-    if not sid or "/" in sid or os.sep in sid:
+    if not isinstance(session_uuid, str):
+        return None
+    sid = session_uuid.strip()
+    if (
+        not sid
+        or sid in (".", "..")
+        or "/" in sid
+        or "\\" in sid
+        or "\x00" in sid
+        or os.sep in sid
+        or (os.altsep and os.altsep in sid)
+    ):
         return None
     try:
         root = claude_projects_root()
         if not root.is_dir():
             return None
-        for proj_dir in root.iterdir():
+        for proj_dir in sorted(root.iterdir(), key=lambda p: p.name):
+            if not proj_dir.is_dir():
+                continue
             p = proj_dir / f"{sid}.jsonl"
             if p.is_file():
                 return p
@@ -220,13 +256,14 @@ def find_claude_transcript(session_uuid: str):
 
 
 def _cache_put(key: str, title: str) -> None:
-    if len(_TITLE_CACHE) >= _TITLE_CACHE_MAX:
-        # FIFO eviction — plenty for the most-recent-N sessions we re-touch.
-        try:
-            _TITLE_CACHE.pop(next(iter(_TITLE_CACHE)))
-        except (StopIteration, KeyError):
-            _TITLE_CACHE.clear()
-    _TITLE_CACHE[key] = title
+    with _TITLE_CACHE_LOCK:
+        if len(_TITLE_CACHE) >= _TITLE_CACHE_MAX:
+            # FIFO eviction: plenty for the most-recent-N sessions we re-touch.
+            try:
+                _TITLE_CACHE.pop(next(iter(_TITLE_CACHE)))
+            except (StopIteration, KeyError):
+                _TITLE_CACHE.clear()
+        _TITLE_CACHE[key] = title
 
 
 def title_for_family_session(runtime: str, session_id: str, events=None) -> str:
@@ -236,14 +273,21 @@ def title_for_family_session(runtime: str, session_id: str, events=None) -> str:
     the in-memory adapter events. Other runtimes: events only (their native
     stores live behind pro adapters we don't re-open here). Never raises.
     """
-    key = f"{runtime}:{session_id}"
+    if not isinstance(runtime, str) or not isinstance(session_id, str):
+        return ""
+    rt = runtime.strip()
+    sid = session_id.strip()
+    if not rt or not sid:
+        return ""
+    key = f"{rt}:{sid}"
     try:
-        cached = _TITLE_CACHE.get(key)
+        with _TITLE_CACHE_LOCK:
+            cached = _TITLE_CACHE.get(key)
         if cached:
             return cached
         title = ""
-        if runtime == "claude_code":
-            path = find_claude_transcript(session_id)
+        if rt == "claude_code":
+            path = find_claude_transcript(sid)
             if path is not None:
                 title = derive_title_from_jsonl(path)
         if not title and events is not None:
