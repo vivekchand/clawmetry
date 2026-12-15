@@ -52,3 +52,31 @@ def test_top_sessions_unpriced_cost_is_none_not_zero(monkeypatch):
     assert rows["unpriced-sess"]["total_tokens"] == 55000
     assert rows["idle-sess"]["total_cost_usd"] == 0.0
     assert rows["priced-sess"]["total_cost_usd"] == 4.5
+
+
+def test_top_sessions_ignores_malformed_and_nonfinite_numeric_fields(monkeypatch):
+    def fake_ls_call(method, **kw):
+        if method == "query_sessions":
+            return [
+                None,
+                "not-a-dict",
+                {"session_id": "nan-sess", "cost_usd": float("nan"),
+                 "token_count": float("nan"), "message_count": "oops"},
+                {"session_id": "bool-sess", "cost_usd": True,
+                 "token_count": False, "message_count": True},
+                {"session_id": "ok-sess", "cost_usd": 1.25,
+                 "token_count": 500, "message_count": 4},
+            ]
+        return []
+
+    monkeypatch.setattr(usage, "_ls_call", fake_ls_call)
+
+    rows = {r["session_id"]: r for r in usage._ls_top_sessions_by_cost(limit=10)}
+    assert set(rows) == {"nan-sess", "bool-sess", "ok-sess"}
+    assert rows["nan-sess"]["total_cost_usd"] == 0.0
+    assert rows["nan-sess"]["total_tokens"] == 0
+    assert rows["nan-sess"]["message_count"] == 0
+    assert rows["bool-sess"]["total_cost_usd"] == 0.0
+    assert rows["bool-sess"]["total_tokens"] == 0
+    assert rows["bool-sess"]["message_count"] == 0
+    assert rows["ok-sess"]["total_cost_usd"] == 1.25
