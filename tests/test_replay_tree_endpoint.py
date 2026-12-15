@@ -499,3 +499,103 @@ def test_replay_tree_cap_fits_the_daemon_proxy_ceiling():
     asked = rs._REPLAY_TREE_MAX_EVENTS + 1
     got = sanitize("replay_events", {"session_id": "s", "limit": asked})
     assert got["limit"] == asked
+
+
+def test_build_tree_accepts_iterators_and_guards_malformed_rows_and_fields():
+    from clawmetry.replay_tree import _build_replay_tree, _replay_stored_branches
+
+    assert _build_replay_tree("sess-none", None)["turns"] == []
+    assert _replay_stored_branches([
+        {"session_id": "   "},
+        {"session_id": "pi:s1::ok"},
+    ]) == [{"session_id": "pi:s1::ok"}]
+
+    rows = [
+        None,
+        "bad-row",
+        _e(span_id="u1", kind="llm.call", ts=1.0, runtime="claude_code"),
+        {"span_id": ["unhashable"], "parent_span_id": {"bad": 1}, "kind": 123, "runtime": 99},
+        _e(span_id="a1", kind="llm.response", ts=2.0, parent_span_id="u1", runtime="   "),
+    ]
+    out = _build_replay_tree("s1", (r for r in rows))
+    assert len(out["turns"]) == 1
+    assert out["turns"][0]["turn_id"] == "u1"
+    assert out["runtime"] == "claude_code"
+    assert out["row_count"] == 3
+
+
+def test_build_tree_groups_nested_and_turn_parented_workflows_under_one_root():
+    from clawmetry.replay_tree import _build_replay_tree
+
+    rows = [
+        _e(span_id="u1", kind="llm.call", ts=1.0),
+        _e(span_id="wf1", kind="workflow.start", ts=1.1, parent_span_id="u1"),
+        _e(span_id="s1", kind="workflow.stage", ts=1.2, parent_span_id="wf1"),
+        _e(span_id="step1", kind="workflow.step", ts=1.3, parent_span_id="s1"),
+        _e(span_id="wfe", kind="workflow.end", ts=1.4, parent_span_id="wf1"),
+        _e(span_id="orphan1", kind="workflow.stage", ts=2.0, parent_span_id="wf-missing"),
+        _e(span_id="orphan2", kind="workflow.end", ts=2.1, parent_span_id="wf-missing"),
+    ]
+    out = _build_replay_tree("s1", rows)
+    by_root = {wf["span_id"]: [e["span_id"] for e in wf["events"]] for wf in out["workflows"]}
+    assert by_root == {
+        "wf1": ["wf1", "s1", "step1", "wfe"],
+        "wf-missing": ["orphan1", "orphan2"],
+    }
+
+
+def test_build_tree_preserves_self_parented_spawn_and_ignores_self_loop_links():
+    from clawmetry.replay_tree import _build_replay_tree
+
+    rows = [
+        _e(span_id="u1", kind="llm.call", ts=1.0),
+        _e(span_id="s0", kind="agent.spawn", ts=2.0, parent_span_id="s0",
+           payload={"description": "Self loop spawn"}),
+        _e(span_id="c1", kind="tool.call", ts=3.0, parent_span_id="s0"),
+    ]
+    out = _build_replay_tree("s1", rows)
+    assert len(out["turns"]) == 1
+    turn = out["turns"][0]
+    assert [e["span_id"] for e in turn["events"]] == ["u1", "s0"]
+    assert len(turn["delegations"]) == 1
+    assert turn["delegations"][0]["span_id"] == "s0"
+    assert [e["span_id"] for e in turn["delegations"][0]["events"]] == ["c1"]
+
+
+def test_build_tree_deduplicates_approvals_and_delegations_on_repeated_span_ids():
+    from clawmetry.replay_tree import _build_replay_tree
+
+    rows = [
+        _e(span_id="u1", kind="llm.call", ts=1.0),
+        _e(span_id="t1", kind="tool.call", ts=2.0, parent_span_id="u1"),
+        _e(span_id="t1", kind="tool.call", ts=2.1, parent_span_id="u1"),
+        _e(span_id="ap1", kind="approval.decided", ts=2.2, parent_span_id="t1",
+           approval={"status": "approved"}),
+        _e(span_id="sp1", kind="agent.spawn", ts=3.0, parent_span_id="t1"),
+        _e(span_id="sp1", kind="agent.spawn", ts=3.1, parent_span_id="t1"),
+        _e(span_id="c1", kind="tool.call", ts=3.2, parent_span_id="sp1"),
+        _e(span_id="cap1", kind="approval.decided", ts=3.3, parent_span_id="c1",
+           approval={"status": "approved"}),
+    ]
+    out = _build_replay_tree("s1", rows)
+    turn = out["turns"][0]
+    assert [a["span_id"] for a in turn["approvals"]] == ["ap1", "cap1"]
+    assert [d["span_id"] for d in turn["delegations"]] == ["sp1"]
+
+
+def test_build_tree_delegation_label_and_child_session_id_fallback():
+    from clawmetry.replay_tree import _build_replay_tree
+
+    rows = [
+        _e(span_id="u1", kind="llm.call", ts=1.0),
+        _e(span_id="sp1", kind="agent.spawn", ts=2.0, parent_span_id="u1",
+           payload={"description": "   ", "agent_type": "researcher", "child_session_id": "   "}),
+        _e(span_id="sp2", kind="agent.spawn", ts=3.0, parent_span_id="u1",
+           payload={"description": 42, "subagent_type": "  planner  ", "child_session_id": 123}),
+    ]
+    out = _build_replay_tree("s1", rows)
+    delegs = out["turns"][0]["delegations"]
+    assert delegs[0]["label"] == "researcher"
+    assert delegs[0]["child_session_id"] is None
+    assert delegs[1]["label"] == "planner"
+    assert delegs[1]["child_session_id"] is None
