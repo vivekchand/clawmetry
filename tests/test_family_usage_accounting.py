@@ -311,6 +311,25 @@ def test_hosted_periods_use_calendar_and_runtime_billing(monkeypatch):
     assert result['codex']['billingCoverage'] == {'runtime': 'codex'}
 
 
+def test_runtime_periods_skips_malformed_and_non_finite_rows(monkeypatch):
+    import dashboard
+    from clawmetry.usage_snapshot import runtime_periods
+
+    monkeypatch.setattr(dashboard, '_get_billing_coverage', lambda *a, **kw: {'runtime': kw['runtime']})
+    result = runtime_periods([
+        None,
+        'bad-row',
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': True, 'cost_usd': True},
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': 'n/a', 'cost_usd': 'n/a'},
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': float('nan'), 'cost_usd': float('inf')},
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': 25, 'cost_usd': 0.5},
+    ], '2026-10-01', '2026-09-28', '2026-10-01')
+    assert result['codex']['today'] == 25
+    assert result['codex']['todayCost'] == 0.5
+    assert result['codex']['week'] == 25
+    assert result['codex']['monthCost'] == 0.5
+
+
 def test_saved_anomaly_uses_current_totals_and_keeps_history(monkeypatch):
     from clawmetry import cost_anomaly as ca
     from datetime import date, timedelta
