@@ -427,3 +427,117 @@ def test_migration_heals_turn_counts_the_old_ingest_inflated(store):
     real = store.query_session_context(
         session_id="aaaaaaaa-0000-1111-2222-333333333333")
     assert real[0]["turns"] == 40
+
+
+def test_bad_context_file_size_bytes_does_not_abort_whole_event():
+    from clawmetry import session_context as sc
+
+    ev = {
+        "event_type": "context.compiled",
+        "session_id": "claude_code:ctx-bad-size",
+        "agent_type": "claude_code",
+        "ts": "2026-09-04T12:00:00Z",
+        "data": {
+            "systemPrompt": "Be helpful.",
+            "prompt": "check config",
+            "runtimeMeta": {
+                "contextFiles": [
+                    {"path": 123, "size_bytes": 5},
+                    {"path": "/repo/A.md", "size_bytes": "n/a", "content": "hello", "sha256": True},
+                    {"path": "/repo/B.md", "size_bytes": True, "content": "world!"},
+                    {"path": "/repo/C.md", "size_bytes": -10},
+                ],
+            },
+        },
+    }
+    rows = sc.rows_from_event(ev)
+    by_kind = _by_kind(rows)
+    assert "system_prompt" in by_kind and "user_prompt" in by_kind
+    cfiles = {r["summary"]: r for r in by_kind["context_file"]}
+    assert set(cfiles) == {"/repo/A.md", "/repo/B.md", "/repo/C.md"}
+    assert cfiles["/repo/A.md"]["size_bytes"] == 5
+    assert cfiles["/repo/A.md"]["sha256"] == hashlib.sha256(b"hello").hexdigest()
+    assert cfiles["/repo/B.md"]["size_bytes"] == 6
+    assert cfiles["/repo/C.md"]["size_bytes"] == 0
+
+
+def test_mcp_servers_and_tool_names_filter_blank_and_non_string_entries():
+    from clawmetry import session_context as sc
+
+    ev = {
+        "event_type": "context.compiled",
+        "session_id": "openclaw:ctx-names",
+        "agent_type": "openclaw",
+        "data": {
+            "tools": [
+                {"name": True},
+                {"name": 42},
+                {"name": "   ", "function": {"name": "bash"}},
+                "  read  ",
+            ],
+            "runtimeMeta": {
+                "mcpServers": [{"name": "   "}, {"name": True}, 123, {"name": " github "}],
+            },
+        },
+    }
+    by_kind = _by_kind(sc.rows_from_event(ev))
+    assert json.loads(by_kind["tools_available"][0]["summary"]) == ["bash", "read"]
+    assert json.loads(by_kind["mcp_servers"][0]["summary"]) == ["github"]
+
+    blank_only = {
+        "event_type": "context.compiled",
+        "session_id": "openclaw:ctx-blank-mcp",
+        "agent_type": "openclaw",
+        "data": {"runtimeMeta": {"mcpServers": [{"name": "   "}, {"name": False}]}},
+    }
+    assert "mcp_servers" not in _by_kind(sc.rows_from_event(blank_only))
+
+
+def test_messages_count_rejects_bool_and_negative_and_blank_session_id():
+    from clawmetry import session_context as sc
+
+    for bad_mc in (True, False, -5):
+        ev = {
+            "event_type": "context.compiled",
+            "session_id": "openclaw:mc-test",
+            "agent_type": "openclaw",
+            "data": {"prompt": "hi", "messagesCount": bad_mc},
+        }
+        by_kind = _by_kind(sc.rows_from_event(ev))
+        assert "runtime_meta" not in by_kind
+
+    for bad_sid in ("   ", 123, True):
+        ev = {
+            "event_type": "context.compiled",
+            "session_id": bad_sid,
+            "agent_type": "openclaw",
+            "data": {"prompt": "hi"},
+        }
+        assert sc.rows_from_event(ev) == []
+
+
+def test_runtime_of_event_and_find_payload_guard_non_dict_and_non_string_fields(monkeypatch):
+    from clawmetry import session_context as sc
+
+    assert sc.find_payload(None) is None
+    assert sc.runtime_of_event(None) == "openclaw"
+    monkeypatch.setattr(
+        "clawmetry.waste_flags.runtime_from_session_id",
+        lambda sid: str(sid).split(":", 1)[0],
+    )
+    assert sc.runtime_of_event({
+        "agent_type": True,
+        "session_id": "claude_code:abc",
+        "data": {"_runtime": 123},
+    }) == "claude_code"
+
+
+def test_compact_raw_event_data_caps_oversized_list_block_prompt():
+    from clawmetry import session_context as sc
+
+    big_blocks = [{"type": "text", "text": "a" * (sc.CONTENT_CAP + 5000)}]
+    compacted = sc.compact_raw_event_data({"extra": {"prompt": big_blocks}})
+    inner = compacted["extra"]
+    assert inner["promptTruncated"] is True
+    assert isinstance(inner["prompt"], str)
+    assert len(inner["prompt"].encode("utf-8")) <= sc.CONTENT_CAP

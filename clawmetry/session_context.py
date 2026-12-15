@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any
 
 CONTENT_CAP = 64 * 1024  # bytes of stored content per row
@@ -83,6 +84,29 @@ def _canon(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
 
 
+def _nonempty_str(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _nonneg_int(value: Any) -> "int | None":
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value >= 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            num = int(s)
+        except ValueError:
+            return None
+        return num if num >= 0 else None
+    return None
+
+
 def _as_dict(v: Any) -> dict:
     if isinstance(v, dict):
         return v
@@ -133,7 +157,7 @@ def _tool_names(tools: Any) -> list[str]:
             # OpenClaw: {name, description, parameters}. OpenAI-style
             # wrappers: {type:'function', function:{name,...}}.
             fn = t.get("function") if isinstance(t.get("function"), dict) else {}
-            n = str(t.get("name") or fn.get("name") or "").strip()
+            n = _nonempty_str(t.get("name")) or _nonempty_str(fn.get("name"))
         if n and n not in names:
             names.append(n)
     return sorted(names)
@@ -147,6 +171,8 @@ def find_payload(event: dict[str, Any]) -> dict[str, Any] | None:
     - family adapter Event: ``data = {role, content, extra: {...}}``
     - a direct emit: ``data = {...}``
     """
+    if not isinstance(event, dict):
+        return None
     data = _as_dict(event.get("data"))
     for cand in (data, _as_dict(data.get("data")), _as_dict(data.get("extra"))):
         if cand and any(k in cand for k in _PAYLOAD_KEYS):
@@ -175,18 +201,21 @@ def runtime_of_event(event: dict[str, Any]) -> str:
     Never invents: with none of the three it returns ``openclaw``, the only
     runtime a Free install has.
     """
-    declared = str(event.get("agent_type") or "").strip()
+    if not isinstance(event, dict):
+        return "openclaw"
+    declared = _nonempty_str(event.get("agent_type"))
     if declared:
         return declared
     data = _as_dict(event.get("data"))
-    stamped = str(data.get("_runtime") or "").strip()
+    stamped = _nonempty_str(data.get("_runtime"))
     if stamped:
         return stamped
-    sid = str(event.get("session_id") or "")
+    raw_sid = event.get("session_id")
+    sid = raw_sid if isinstance(raw_sid, str) else ""
     if ":" in sid:
         try:
             from clawmetry.waste_flags import runtime_from_session_id
-            rt = str(runtime_from_session_id(sid) or "").strip()
+            rt = _nonempty_str(runtime_from_session_id(sid))
         except Exception:
             rt = ""
         if rt:
@@ -205,18 +234,18 @@ def rows_from_event(event: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _rows_from_event(event: dict[str, Any]) -> list[dict[str, Any]]:
-    if str(event.get("event_type") or "") != EVENT_TYPE:
+    if not isinstance(event, dict) or event.get("event_type") != EVENT_TYPE:
         return []
     payload = find_payload(event)
     if payload is None:
         return []
     outer = _as_dict(event.get("data"))
     agent_type = runtime_of_event(event)
-    session_id = str(event.get("session_id") or "")
+    session_id = _nonempty_str(event.get("session_id"))
     if not session_id:
         return []
-    node_id = str(event.get("node_id") or "")
-    ts = str(event.get("ts") or "")
+    node_id = event.get("node_id") if isinstance(event.get("node_id"), str) else ""
+    ts = event.get("ts") if isinstance(event.get("ts"), str) else ""
     base = {
         "agent_type": agent_type,
         "session_id": session_id,
@@ -252,8 +281,11 @@ def _rows_from_event(event: dict[str, Any]) -> list[dict[str, Any]]:
     mcp = meta_in.get("mcpServers")
     if isinstance(mcp, list) and mcp:
         mcp_names = sorted({
-            str(m.get("name") if isinstance(m, dict) else m).strip()
-            for m in mcp if (m.get("name") if isinstance(m, dict) else m)
+            name for name in (
+                _nonempty_str(m.get("name") if isinstance(m, dict) else m)
+                for m in mcp
+            )
+            if name
         })
         if mcp_names:
             body = _canon(mcp)
@@ -268,12 +300,13 @@ def _rows_from_event(event: dict[str, Any]) -> list[dict[str, Any]]:
                 cf = {"path": cf}
             if not isinstance(cf, dict):
                 continue
-            path = str(cf.get("path") or "").strip()
+            path = _nonempty_str(cf.get("path"))
             if not path:
                 continue
             content = cf.get("content") if isinstance(cf.get("content"), str) else None
-            sha = str(cf.get("sha256") or (_sha(content) if content else _sha(path)))
-            size = int(cf.get("size_bytes") or (_size(content) if content else 0))
+            sha = _nonempty_str(cf.get("sha256")) or (_sha(content) if content else _sha(path))
+            parsed_size = _nonneg_int(cf.get("size_bytes"))
+            size = parsed_size if parsed_size is not None else (_size(content) if content else 0)
             rows.append(dict(base, kind=KIND_CONTEXT_FILE, sha256=sha,
                              size_bytes=size,
                              content=_prepare(content) if content else None,
@@ -284,27 +317,28 @@ def _rows_from_event(event: dict[str, Any]) -> list[dict[str, Any]]:
         if payload.get(k) not in (None, ""):
             meta[k] = payload.get(k)
     msgs = payload.get("messages")
+    mc = payload.get("messagesCount")
     if isinstance(msgs, list):
         meta["messages_count"] = len(msgs)
-    elif isinstance(payload.get("messagesCount"), int):
-        meta["messages_count"] = payload["messagesCount"]
+    elif isinstance(mc, int) and not isinstance(mc, bool) and mc >= 0:
+        meta["messages_count"] = mc
     if names:
         meta["tools_count"] = len(names)
     pvt = payload.get("providerVisibleTools")
     if isinstance(pvt, list):
         meta["provider_visible_tools_count"] = len(pvt)
     model = (
-        payload.get("model") or meta_in.get("model")
-        or outer.get("modelId") or event.get("model") or ""
+        _nonempty_str(payload.get("model")) or _nonempty_str(meta_in.get("model"))
+        or _nonempty_str(outer.get("modelId")) or _nonempty_str(event.get("model"))
     )
     if model:
-        meta["model"] = str(model)
-    provider = meta_in.get("provider") or outer.get("provider")
+        meta["model"] = model
+    provider = _nonempty_str(meta_in.get("provider")) or _nonempty_str(outer.get("provider"))
     if provider:
-        meta["provider"] = str(provider)
-    cwd = meta_in.get("cwd") or outer.get("workspaceDir")
+        meta["provider"] = provider
+    cwd = _nonempty_str(meta_in.get("cwd")) or _nonempty_str(outer.get("workspaceDir"))
     if cwd:
-        meta["cwd"] = str(cwd)
+        meta["cwd"] = cwd
     for k, v in meta_in.items():
         if k in _META_SPLIT_KEYS or k in ("model", "provider", "cwd"):
             continue
@@ -345,6 +379,10 @@ def compact_raw_event_data(data: Any) -> Any:
         v = inner.get(k)
         if isinstance(v, str) and _size(v) > CONTENT_CAP:
             inner[k] = _cap(v)
+            inner[k + "Truncated"] = True
+        elif k == "prompt" and isinstance(v, (list, dict)) and _size(_canon(v)) > CONTENT_CAP:
+            text = _prompt_text(v)
+            inner[k] = _cap(text if text else _canon(v))
             inner[k + "Truncated"] = True
     tools = inner.get("tools")
     if isinstance(tools, list) and _size(_canon(tools)) > CONTENT_CAP:
