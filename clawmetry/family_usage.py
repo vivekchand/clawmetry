@@ -9,33 +9,70 @@ from __future__ import annotations
 import math
 
 
+def _extra(row) -> dict:
+    if not isinstance(row, dict):
+        return {}
+    data = row.get("data")
+    if not isinstance(data, dict):
+        return {}
+    extra = data.get("extra")
+    return extra if isinstance(extra, dict) else {}
+
+
+def _nonneg_float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and num >= 0 else None
+
+
+def _nonneg_int(value) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return 0
+        num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return num if num > 0 else 0
+
+
 def allocate_usage(rows, session):
     """Prefer timestamped native usage; retain the legacy session fallback."""
-    native = [r for r in rows
-              if (r.get("data", {}).get("extra") or {}).get("usageBasis") == "per_call"]
+    if not rows:
+        return
+    native = [r for r in rows if _extra(r).get("usageBasis") == "per_call"]
     if native:
         for row in rows:
-            extra = row.get("data", {}).get("extra") or {}
+            extra = _extra(row)
             # Native usage rows own the cost. Transcript rows must not also
             # receive the session total (including old terminal allocations).
-            row["cost_usd"] = extra.get("costUsd", 0.0)
             if extra.get("usageBasis") == "per_call":
-                row["model"] = extra.get("model") or None
+                raw_cost = extra.get("costUsd", 0.0)
+                row["cost_usd"] = None if raw_cost is None else _nonneg_float(raw_cost)
+                raw_model = extra.get("model")
+                row["model"] = raw_model if isinstance(raw_model, str) and raw_model else None
             else:
+                row["cost_usd"] = 0.0
                 row["token_count"] = 0
         return
-    cost = getattr(session, "cost_usd", None)
-    if cost is None or not math.isfinite(float(cost)) or float(cost) < 0:
+    cost = _nonneg_float(getattr(session, "cost_usd", None))
+    if cost is None:
         return
-    total = sum(int(r.get("token_count") or 0) for r in rows)
+    counts = [_nonneg_int(r.get("token_count")) for r in rows]
+    total = sum(counts)
     if total:
-        for row in rows:
-            row["cost_usd"] = round(float(cost) * row["token_count"] / total, 8)
-    elif rows:
+        for row, count in zip(rows, counts):
+            row["cost_usd"] = round(cost * count / total, 8)
+    else:
         for row in rows:
             row["cost_usd"] = 0.0
-        rows[-1]["cost_usd"] = float(cost)
-        rows[-1]["token_count"] = int(getattr(session, "total_tokens", 0) or 0)
+        rows[-1]["cost_usd"] = cost
+        rows[-1]["token_count"] = _nonneg_int(getattr(session, "total_tokens", 0))
 
 
 def reconcile(store, session_id, rows):
@@ -52,7 +89,8 @@ def reconcile(store, session_id, rows):
         raise RuntimeError("family usage reconciliation requires the daemon writer")
     if not session_id or ":" not in session_id:
         raise ValueError("family usage requires a namespaced session")
-    if any(r.get("session_id") != session_id for r in rows):
+    rows = list(rows) if rows is not None else []
+    if any(not isinstance(r, dict) or r.get("session_id") != session_id for r in rows):
         raise ValueError("family usage rows must belong to the selected session")
     if not rows:
         return 0
@@ -73,7 +111,7 @@ def reconcile(store, session_id, rows):
                 if (row[0] in wanted and wanted[row[0]]["model"] != row[6])
                 or (row[7] == "usage" and row[0] in wanted and
                     (wanted[row[0]]["cost"], wanted[row[0]]["tokens"]) != (row[4], row[5]))
-                or (row[7] == "usage" and row[0] not in wanted and row[5])]
+                or (row[7] == "usage" and row[0] not in wanted and (row[4] or row[5] or row[6]))]
             blobs = {}
             for offset in range(0, len(split_ids), 200):
                 ids = split_ids[offset:offset + 200]
@@ -91,12 +129,16 @@ def reconcile(store, session_id, rows):
                 if desired is None:
                     continue
                 new = (desired["cost"], desired["tokens"], desired["model"])
+                if new[0] is not None and _nonneg_float(new[0]) is None:
+                    raise ValueError("family usage cost must be finite and non-negative")
+                if new[1] is not None and (
+                    isinstance(new[1], bool)
+                    or not isinstance(new[1], int)
+                    or new[1] < 0
+                ):
+                    raise ValueError("family usage tokens must be non-negative")
                 if new == (cost, tokens, model):
                     continue
-                if new[0] is not None and (not math.isfinite(float(new[0])) or new[0] < 0):
-                    raise ValueError("family usage cost must be finite and non-negative")
-                if new[1] is not None and new[1] < 0:
-                    raise ValueError("family usage tokens must be non-negative")
                 changes.append((eid, *new))
                 event = {"agent_type": atype, "session_id": sid, "ts": ts}
                 # An immutable usage row can be retired and restored. Its

@@ -455,3 +455,84 @@ def test_cost_anomaly_skips_malformed_bool_and_non_dict_rows(monkeypatch):
     assert refreshed[1] == 'bad-alert'
     assert 'today $21.00' in refreshed[2]['message']
     assert refreshed[3] == {'rule_id': 'agent_down', 'message': 'ok'}
+
+
+def test_allocate_usage_guards_missing_none_negative_tokens_and_invalid_session_fields():
+    from clawmetry.family_usage import allocate_usage
+
+    rows = [
+        {"id": "r1"},
+        {"id": "r2", "token_count": None},
+        {"id": "r3", "token_count": -50},
+        {"id": "r4", "token_count": 100},
+        {"id": "r5", "token_count": True},
+    ]
+    allocate_usage(rows, SimpleNamespace(cost_usd=10.0, total_tokens=100))
+    assert [r["cost_usd"] for r in rows] == [0.0, 0.0, 0.0, 10.0, 0.0]
+
+    untouched = [event("u1", cost=3.0, tokens=10)]
+    allocate_usage(untouched, SimpleNamespace(cost_usd=True, total_tokens=10))
+    assert untouched[0]["cost_usd"] == 3.0
+    allocate_usage(untouched, SimpleNamespace(cost_usd="not-a-number", total_tokens=10))
+    assert untouched[0]["cost_usd"] == 3.0
+
+    zero_rows = [event("z1", cost=0.0, tokens=0)]
+    allocate_usage(zero_rows, SimpleNamespace(cost_usd=4.5, total_tokens=True))
+    assert zero_rows[0]["cost_usd"] == 4.5
+    assert zero_rows[0]["token_count"] == 0
+
+
+def test_allocate_usage_native_branch_guards_null_data_and_invalid_cost_values():
+    from clawmetry.family_usage import allocate_usage
+
+    msg_null = {"id": "m1", "token_count": 50, "data": None}
+    msg_bad_extra = {"id": "m2", "token_count": 30, "data": {"extra": "bad"}}
+    u_valid = usage("u1", cost=2.5, tokens=100)
+    u_none = usage("u2", cost=None, tokens=50, model="")
+    u_bool = usage("u3", cost=True, tokens=50)
+    u_neg = usage("u4", cost=-1.0, tokens=50)
+    u_nan = usage("u5", cost=float("nan"), tokens=50)
+    rows = [msg_null, msg_bad_extra, u_valid, u_none, u_bool, u_neg, u_nan]
+
+    allocate_usage(rows, SimpleNamespace(cost_usd=99.0))
+    assert msg_null["cost_usd"] == 0.0 and msg_null["token_count"] == 0
+    assert msg_bad_extra["cost_usd"] == 0.0 and msg_bad_extra["token_count"] == 0
+    assert u_valid["cost_usd"] == 2.5 and u_valid["model"] == "gpt-5"
+    assert u_none["cost_usd"] is None and u_none["model"] is None
+    assert u_bool["cost_usd"] is None
+    assert u_neg["cost_usd"] is None
+    assert u_nan["cost_usd"] is None
+
+
+def test_reconcile_accepts_generator_without_retiring_existing_usage(store):
+    first = usage("gen1", cost=3.0, tokens=300)
+    reconcile(store, [first])
+    assert totals(store) == (3.0, 300)
+
+    updated = usage("gen1", cost=5.0, tokens=500)
+    changed = store.reconcile_family_event_usage(
+        "codex:session", (row for row in [updated])
+    )
+    assert changed == 1
+    assert totals(store) == (5.0, 500)
+
+
+def test_reconcile_rejects_bool_metrics_and_clears_zero_token_retired_splits(store):
+    store.ingest_many([event("b1", cost=0, tokens=0)])
+    with pytest.raises(ValueError, match="cost"):
+        store.reconcile_family_event_usage("codex:session", [event("b1", cost=True, tokens=10)])
+    with pytest.raises(ValueError, match="tokens"):
+        store.reconcile_family_event_usage("codex:session", [event("b1", cost=1.0, tokens=True)])
+
+    legacy = usage("zero_tok", cost=2.5, tokens=0)
+    legacy["data"]["extra"]["inputTokens"] = 40
+    legacy["data"]["extra"]["outputTokens"] = 10
+    reconcile(store, [legacy])
+    assert sum(r["tokens_in"] for r in store.query_rollup_model_daily()) == 40
+    assert sum(r["tokens_out"] for r in store.query_rollup_model_daily()) == 10
+
+    reconcile(store, [usage("replacement", cost=1.0, tokens=100)])
+    rollups = store.query_rollup_model_daily()
+    assert sum(r["tokens_in"] for r in rollups) == 100
+    assert sum(r["tokens_out"] for r in rollups) == 0
+    assert totals(store) == (1.0, 100)
