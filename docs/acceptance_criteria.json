@@ -39,7 +39,9 @@
     "AC-RPC-CP-",
     "AC-CHATGPT-",
     "AC-BRAND-",
-    "AC-PROM-"
+    "AC-PROM-",
+    "AC-PHX-OI-",
+    "AC-PHX-BOT-"
   ],
   "external_prefixes": {
     "AC-CLOUD-": "clawmetry-cloud",
@@ -3425,6 +3427,126 @@
       "doc": "Committed event cache visibility",
       "doc_id": "https://github.com/vivekchand/clawmetry-cloud/blob/fe66461d5ae2261791ef5de40e28c97bfcf9e440/docs/product-records/prune-cache-visibility.md",
       "text": "After fresh post-deletion results populate caches, repeated reads shall reuse them under the existing TTLs. The repair shall add no database scan, polling loop, dependency, persistent schema or raw-source read."
+    },
+    {
+      "id": "AC-PHX-OI-101.1",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Supported model, usage, and cost aliases produce validated values. Invalid candidates permit a valid fallback. Explicit zero remains distinct from missing data."
+    },
+    {
+      "id": "AC-PHX-OI-101.2",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Legacy chat totals require valid input and output counters. Versioned application accounting retains its existing conflict and reported-cost rules."
+    },
+    {
+      "id": "AC-PHX-OI-101.3",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Message extraction selects one source per direction. It preserves supplied roles, content blocks, tool names, arguments, and call identifiers."
+    },
+    {
+      "id": "AC-PHX-OI-101.4",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Extraction bounds sparse indices and message content. Limited content has a visible marker instead of an invented complete result."
+    },
+    {
+      "id": "AC-PHX-OI-101.5",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "The operation type remains separate from the transport kind. Header-only history reads use a bounded scalar without decompressing message content."
+    },
+    {
+      "id": "AC-PHX-OI-101.6",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Metadata mode withholds message and arbitrary source content. Normal secret filtering also covers source metadata."
+    },
+    {
+      "id": "AC-PHX-OI-101.7",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Scalar operation types and source metadata persist across restarts. Changed source evidence invalidates deduplication; unchanged legacy rows remain readable."
+    },
+    {
+      "id": "AC-PHX-OI-101.8",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Selected source detail obeys field limits and application scope. Explicit privacy maintenance also rewrites stored source content."
+    },
+    {
+      "id": "AC-PHX-OI-101.9",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "Encrypted archive capture retains the operation type and bounded source detail within existing trace budgets. Missing source data stays unavailable."
+    },
+    {
+      "id": "AC-PHX-OI-101.10",
+      "doc": "OpenInference trace fidelity",
+      "doc_id": "docs/product-records/openinference-trace-fidelity.md",
+      "text": "The inspector shows recorded tools, documents, links, and source information through its existing selected-span fetch. Recorded HTML and URLs remain inert."
+    },
+    {
+      "id": "AC-PHX-BOT-101.1",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Answer real documentation questions through a local model and bounded public-document retrieval."
+    },
+    {
+      "id": "AC-PHX-BOT-101.2",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Preserve bounded conversation history and expose sources and trace identifiers with each reply."
+    },
+    {
+      "id": "AC-PHX-BOT-101.3",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Export the same nested OpenInference spans to independently configured Phoenix and ClawMetry collectors."
+    },
+    {
+      "id": "AC-PHX-BOT-101.4",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Isolate browser ownership, reject cross-origin mutations, validate input, and serialize same-conversation work."
+    },
+    {
+      "id": "AC-PHX-BOT-101.5",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Dispatch only fixed read-only tools with validated arguments. No tool can execute shell commands or arbitrary file or network reads."
+    },
+    {
+      "id": "AC-PHX-BOT-101.6",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Return useful model errors within a documented bound. Collector failures must not replace a model answer."
+    },
+    {
+      "id": "AC-PHX-BOT-101.7",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Show a usable chat page that renders model text safely and supports keyboard navigation and narrow screens."
+    },
+    {
+      "id": "AC-PHX-BOT-101.8",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Extract supported tracing-helper signatures from the fixed public source file without importing or executing it."
+    },
+    {
+      "id": "AC-PHX-BOT-101.9",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Check generated Python examples against those signatures. Withhold an answer that calls an unsupported helper or keyword."
+    },
+    {
+      "id": "AC-PHX-BOT-101.10",
+      "doc": "Support bot reference workload",
+      "doc_id": "docs/product-records/support-bot-reference.md",
+      "text": "Record the quality decision and preserve the original model output in its model span. A failed check must return a useful retry message."
     }
   ]
 }

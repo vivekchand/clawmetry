@@ -387,12 +387,24 @@ def test_protobuf_sender_gets_a_protobuf_partial_success(client, store):
 _BEYOND_INTEGER = 3_000_000_000
 
 
+def _reject_unstorable_test_span(store, monkeypatch):
+    """Exercise actual writer fallback independently of numeric normalization."""
+    import duckdb
+    original = store._write_span_rows_locked
+    def write(rows):
+        if any(row[8] == "unstorable-test-span" for row in rows):
+            raise duckdb.ConversionException("Injected unstorable span")
+        return original(rows)
+    monkeypatch.setattr(store, "_write_span_rows_locked", write)
+
+
 def test_a_span_the_store_cannot_hold_is_refused_and_the_valid_span_is_stored(
-        client, store):
+        client, store, monkeypatch):
     """Before: the one-transaction batch failed on the bad value, the export
     was answered 503, every retry failed the same way, and the valid span in
     it never landed."""
-    bad = _span("4444444444444442")
+    _reject_unstorable_test_span(store, monkeypatch)
+    bad = _span("4444444444444442", name="unstorable-test-span")
     bad.attributes.extend([_kv("gen_ai.usage.input_tokens", i=_BEYOND_INTEGER)])
     body = _traces([_span("4444444444444441"), bad])
     for _ in range(3):
@@ -758,14 +770,47 @@ def test_every_mapper_reports_an_outcome(name, store):
 # ── AC-OBS-OIA-001.2 (new): refused spans keep live tiles clean ─────────────────
 
 def _beyond_span(span_hex, cost=0.5):
-    sp = _span(span_hex, cost=cost)
+    sp = _span(span_hex, cost=cost, name="unstorable-test-span")
     sp.attributes.extend([_kv("gen_ai.usage.input_tokens", i=_BEYOND_INTEGER)])
     return sp
 
 
-def test_a_span_the_store_refuses_lights_no_tile(client, store, tiles):
+def test_invalid_legacy_counter_is_unknown_and_lights_no_token_tile(client, store, tiles):
+    span = _span("4444444444444460")
+    span.attributes.extend([_kv("gen_ai.usage.input_tokens", i=_BEYOND_INTEGER),
+                            _kv("gen_ai.usage.output_tokens", i=3)])
+    assert _post(client, "traces", _traces([span])).status_code == 200
+    stored = store.query_spans(span_id="4444444444444460", limit=1)[0]
+    assert stored["tokens_input"] is None and stored["token_count"] is None
+    assert not [entry for category, entry in tiles if category == "tokens"]
+
+
+def test_openinference_zero_usage_and_model_reach_live_tiles(client, store, tiles):
+    span = _span("4444444444444461", name="generic step")
+    span.attributes.extend([_kv("openinference.span.kind", s="LLM"),
+        _kv("llm.model_name", s="local-model"), _kv("llm.token_count.prompt", i=0),
+        _kv("llm.token_count.completion", i=0)])
+    assert _post(client, "traces", _traces([span])).status_code == 200
+    tokens = [entry for category, entry in tiles if category == "tokens"]
+    assert len(tokens) == 1 and tokens[0]["total"] == 0
+    # The canonical GenAI model supplied by _span outranks the OI fallback.
+    assert tokens[0]["model"] == "gpt-5.4"
+    assert [category for category, entry in tiles].count("runs") == 1
+
+
+def test_explicit_retrieval_kind_overrides_chat_operation_and_name(client, store, tiles):
+    span = _span("4444444444444462", name="retrieval.chat")
+    span.attributes.extend([_kv("openinference.span.kind", s="RETRIEVER"),
+                            _kv("gen_ai.operation.name", s="chat")])
+    assert _post(client, "traces", _traces([span])).status_code == 200
+    assert not [entry for category, entry in tiles if category == "runs"]
+    assert store.query_spans(span_id="4444444444444462", limit=1)[0]["semantic_kind"] == "retrieval"
+
+
+def test_a_span_the_store_refuses_lights_no_tile(client, store, tiles, monkeypatch):
     """Before: tiles were lit ahead of the store write, so the refused span's
     cost and tokens showed in the live tiles and matched no stored row."""
+    _reject_unstorable_test_span(store, monkeypatch)
     body = _traces([_span("4444444444444451", cost=0.25),
                     _beyond_span("4444444444444452")])
     for _ in range(2):
@@ -778,7 +823,8 @@ def test_a_span_the_store_refuses_lights_no_tile(client, store, tiles):
 
 
 def test_a_corrected_span_under_a_refused_id_lights_the_tiles_once(
-        client, store, tiles):
+        client, store, tiles, monkeypatch):
+    _reject_unstorable_test_span(store, monkeypatch)
     assert _post(client, "traces",
                  _traces([_beyond_span("4444444444444453")])).status_code == 200
     assert tiles == []

@@ -270,8 +270,8 @@ def _detail(store, args):
     fields = ("span_id", "trace_id", "parent_span_id", "agent_type", "agent_id", "node_id",
               "session_id", "service_name", "name", "kind", "status_code", "status_message",
               "status", "start_ts", "end_ts", "duration_ms", "duration_ns", "model", "tool_name",
-              "cost_usd", "token_count", "tokens_input", "tokens_output")
-    blobs = ("input", "output", "attributes", "events", "links")
+              "cost_usd", "token_count", "tokens_input", "tokens_output", "semantic_kind")
+    blobs = ("input", "output", "attributes", "events", "links", "source_metadata")
     # Header/tree reads never materialize content. The selected operation loads
     # its payload separately with a limit on stored AND decompressed bytes.
     with_content = args["view"] == "span_detail"

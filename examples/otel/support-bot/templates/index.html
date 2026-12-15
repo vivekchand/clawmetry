@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>ClawMetry support</title>
+  <style>
+    :root { --paper:#f6f8fc; --ink:#17233c; --blue:#254b91; --quiet:#e8eef8; --coral:#c93c47; --green:#17684d; --line:#d7deeb; --muted:#536078; }
+    * { box-sizing:border-box; }
+    body { margin:0; color:var(--ink); background:var(--paper); font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    button,textarea { font:inherit; }
+    button,a,textarea,summary { -webkit-tap-highlight-color:transparent; }
+    button { cursor:pointer; }
+    button:disabled { cursor:wait; opacity:.55; }
+    :focus-visible { outline:3px solid var(--coral); outline-offset:4px; }
+    a { color:var(--blue); text-underline-offset:3px; }
+    .skip { position:absolute; top:-80px; left:12px; z-index:10; padding:10px; background:white; }
+    .skip:focus { top:12px; }
+    .shell { max-width:1420px; min-height:100vh; margin:auto; display:grid; grid-template-columns:252px minmax(0,1fr); }
+    .sidebar { padding:38px 28px; background:#edf2fa; border-right:1px solid var(--line); display:flex; flex-direction:column; gap:30px; }
+    .wordmark { font-size:23px; font-weight:750; letter-spacing:-.7px; color:var(--ink); }
+    .wordmark span { color:var(--coral); }
+    .side-title { margin:5px 0 0; color:var(--muted); font-size:14px; }
+    .new { padding:11px 16px; border:1px solid #b1c2df; border-radius:8px; background:white; color:var(--blue); text-align:left; font-weight:600; }
+    .side-note { font-size:13px; color:var(--muted); margin:0; }
+    .collectors { border-top:1px solid var(--line); padding-top:20px; margin-top:auto; }
+    .collectors h2 { font-size:14px; margin:0 0 8px; }
+    .collectors a { display:block; font-size:14px; margin:7px 0; }
+    .collectors p { font-size:12px; color:var(--muted); margin:12px 0 0; }
+    main { padding:32px 48px; min-width:0; display:flex; flex-direction:column; }
+    .topline { display:flex; justify-content:space-between; align-items:center; gap:16px; padding-bottom:18px; border-bottom:1px solid var(--line); font-size:13px; color:var(--muted); }
+    .local { display:flex; align-items:center; gap:8px; }
+    .local::before { content:""; width:7px; height:7px; border:2px solid var(--blue); border-radius:50%; }
+    #model-name { overflow-wrap:anywhere; text-align:right; }
+    .welcome { padding:46px 0 28px; max-width:660px; }
+    h1 { font:400 clamp(30px,3.8vw,46px)/1.2 Georgia,"Times New Roman",serif; margin:0 0 16px; letter-spacing:-1px; }
+    .welcome p { color:var(--muted); max-width:58ch; margin:0 0 24px; }
+    .suggestions { display:flex; flex-direction:column; align-items:stretch; gap:0; max-width:570px; }
+    .suggestions button { background:transparent; border:0; border-top:1px solid var(--line); color:var(--blue); padding:13px 0; text-align:left; font-size:14px; }
+    .suggestions button:last-child { border-bottom:1px solid var(--line); }
+    .suggestions button:hover { color:var(--coral); }
+    #conversation { padding-bottom:24px; }
+    .turn { padding:26px 0; border-top:1px solid var(--line); }
+    .turn.user { padding:20px 24px; background:var(--quiet); border:0; border-radius:10px 10px 2px 10px; margin:18px 0 4px; }
+    .speaker { margin:0 0 9px; font-size:13px; font-weight:700; color:var(--muted); }
+    .answer { max-width:74ch; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
+    .sources { padding:16px 0 0; }
+    .sources h3 { font-size:13px; margin:0 0 8px; color:var(--muted); }
+    .source-list { display:flex; flex-wrap:wrap; gap:7px; }
+    .source { font-size:12px; border:1px solid var(--line); padding:4px 9px; border-radius:5px; background:white; text-decoration:none; overflow-wrap:anywhere; }
+    details { margin-top:18px; font-size:13px; }
+    summary { color:var(--blue); cursor:pointer; width:fit-content; }
+    .evidence { margin-top:12px; padding:18px; border-left:3px solid #b1c2df; background:white; }
+    .evidence dl { display:grid; grid-template-columns:92px minmax(0,1fr); gap:8px 14px; margin:0; }
+    .evidence dt { color:var(--muted); }
+    .evidence dd { margin:0; overflow-wrap:anywhere; }
+    .identifier { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11px; }
+    .steps { padding-left:20px; margin:14px 0 0; }
+    .steps li { padding:3px 0; }
+    .step-status { color:var(--muted); }
+    .policy { color:var(--green); margin:14px 0 0; }
+    .policy.denied { color:#983543; }
+    .composer-wrap { margin-top:auto; padding-top:14px; }
+    .composer { background:white; border:1px solid #9aaccb; border-radius:12px; padding:16px; }
+    label { display:block; font-size:13px; font-weight:600; margin-bottom:8px; }
+    textarea { width:100%; min-height:88px; max-height:260px; resize:vertical; border:0; background:transparent; color:var(--ink); line-height:1.55; padding:0; }
+    textarea:focus { outline:none; }
+    .composer:focus-within { box-shadow:0 0 0 2px var(--blue); }
+    .composer-footer { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-top:8px; }
+    .hint { color:var(--muted); font-size:12px; }
+    .send { color:white; background:var(--blue); padding:9px 23px; font-weight:600; border:0; border-radius:7px; white-space:nowrap; }
+    #status { font-size:13px; color:var(--blue); min-height:25px; padding:9px 0 0; margin:0; }
+    #error { color:#8f2638; background:#fff0f2; border-left:3px solid var(--coral); padding:12px 15px; font-size:14px; margin:12px 0; }
+    [hidden] { display:none !important; }
+    .privacy { color:var(--muted); font-size:12px; margin:8px 0 0; }
+    @media (max-width:900px) { .shell { grid-template-columns:200px minmax(0,1fr); } .sidebar { padding:28px 20px; } main { padding:25px 28px; } }
+    @media (max-width:650px) {
+      .shell { display:block; } .sidebar { padding:18px 20px; border-right:0; border-bottom:1px solid var(--line); display:grid; grid-template-columns:1fr auto; gap:14px; align-items:center; }
+      .new { font-size:13px; padding:8px 12px; } .side-note,.collectors { grid-column:1/-1; } .side-note { display:none; }
+      .collectors { margin:0; padding:0; border:0; } .collectors h2,.collectors p { display:none; } .collectors a { display:inline; margin-right:20px; font-size:12px; }
+      main { min-height:calc(100vh - 160px); padding:20px; } .welcome { padding:30px 0 24px; } .topline { font-size:12px; }
+      .evidence dl { display:block; } .evidence dt { margin-top:9px; } .hint { max-width:180px; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#message">Skip to your question</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Support navigation">
+      <div><div class="wordmark">Claw<span>Metry</span></div><p class="side-title">Documentation support</p></div>
+      <button id="new-conversation" class="new" type="button" disabled>New conversation</button>
+      <p class="side-note" id="history-note">Conversation history belongs to this browser. Restarting the support service clears it.</p>
+      <div class="collectors"><h2>Inspect the recorded work</h2><nav id="collector-links" aria-label="Observability dashboards"></nav><p>These are configured destinations. Open each dashboard to check received traces.</p></div>
+    </aside>
+    <main id="main">
+      <div class="topline"><span class="local">Support application</span><span id="model-name">Loading model details</span></div>
+      <section class="welcome" id="welcome" aria-labelledby="welcome-title">
+        <h1 id="welcome-title">What can we help you understand?</h1>
+        <p>Ask about setup, application tracing, or governance. Each answer includes the documentation used and its recorded work.</p>
+        <div class="suggestions" aria-label="Example questions">
+          <button type="button" disabled>How do I connect a Python chatbot with OpenTelemetry?</button>
+          <button type="button" disabled>Where is my data stored, and what reaches the cloud?</button>
+          <button type="button" disabled>How does ClawMetry observe an application without changing it?</button>
+        </div>
+      </section>
+      <section id="conversation" aria-label="Conversation" role="log" aria-live="polite" aria-relevant="additions"></section>
+      <div class="composer-wrap">
+        <div id="error" role="alert" hidden></div>
+        <form id="chat-form" class="composer">
+          <label for="message">Your question</label>
+          <textarea id="message" name="message" maxlength="4000" placeholder="Describe what you want to do or what went wrong." required disabled></textarea>
+          <div class="composer-footer"><span class="hint">Enter to send. Shift + Enter for a new line.</span><button id="send" class="send" type="submit" disabled>Ask support</button></div>
+        </form>
+        <p id="status" role="status" aria-live="polite">Preparing your conversation.</p>
+        <p class="privacy">Do not include passwords, API keys, or personal data. Model answers can be incorrect. Check the source documents.</p>
+      </div>
+    </main>
+  </div>
+  <script>
+  'use strict';
+  (function () {
+    var config = {}, conversationId = null, busy = true;
+    var input = document.getElementById('message');
+    var form = document.getElementById('chat-form');
+    var log = document.getElementById('conversation');
+    var status = document.getElementById('status');
+    var error = document.getElementById('error');
+    var storageKey = 'clawmetry-support-conversation';
+    function element(tag, className, value) {
+      var node = document.createElement(tag);
+      if (className) node.className = className;
+      if (value !== undefined && value !== null) node.textContent = String(value);
+      return node;
+    }
+    function remember(value) { try { if (value) sessionStorage.setItem(storageKey, value); else sessionStorage.removeItem(storageKey); } catch (_) {} }
+    function recalled() { try { return sessionStorage.getItem(storageKey); } catch (_) { return null; } }
+    function showError(text) { error.textContent = text; error.hidden = false; }
+    function setBusy(value, text) {
+      busy = value;
+      input.disabled = value;
+      document.getElementById('send').disabled = value;
+      document.getElementById('new-conversation').disabled = value;
+      document.querySelectorAll('.suggestions button').forEach(function (b) { b.disabled = value; });
+      form.setAttribute('aria-busy', String(value));
+      status.textContent = text || '';
+    }
+    async function request(url, options) {
+      var controller = new AbortController();
+      var timer = setTimeout(function () { controller.abort(); }, 240000);
+      try {
+        var response = await fetch(url, Object.assign({credentials:'same-origin', signal:controller.signal}, options || {}));
+        var data;
+        try { data = await response.json(); } catch (_) { throw new Error('The support service returned an unreadable response. Try again after checking the service.'); }
+        if (!response.ok) {
+          var failure = new Error(typeof data.error === 'string' ? data.error : 'The request could not finish. Check the support service and try again.');
+          failure.status = response.status;
+          throw failure;
+        }
+        return data;
+      } catch (failure) {
+        if (failure.name === 'AbortError') throw new Error('The request took too long. Its outcome is unknown. Check the conversation before sending it again.');
+        if (failure instanceof TypeError) throw new Error('The support service cannot be reached. Check that it is running, then try again.');
+        throw failure;
+      } finally { clearTimeout(timer); }
+    }
+    function post(url, data) { return request(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)}); }
+    function link(url, label, collector) {
+      try {
+        var parsed = new URL(url);
+        if (collector) {
+          if (!['http:','https:'].includes(parsed.protocol) || !['localhost','127.0.0.1','[::1]'].includes(parsed.hostname)) return element('span', 'source', label);
+          if (parsed.pathname.replace(/\/$/,'') === '/v1/traces') parsed.pathname = '/';
+          parsed.search = ''; parsed.hash = '';
+        } else if (parsed.protocol !== 'https:') return element('span', 'source', label);
+        var node = element('a', collector ? '' : 'source', label);
+        node.href = parsed.href; node.target = '_blank'; node.rel = 'noopener noreferrer';
+        return node;
+      } catch (_) { return element('span', 'source', label); }
+    }
+    function appendMessage(role, text) {
+      document.getElementById('welcome').hidden = true;
+      var article = element('article', 'turn ' + (role === 'user' ? 'user' : 'assistant'));
+      article.append(element('h2','speaker',role === 'user' ? 'You' : 'ClawMetry support'), element('p','answer',text));
+      log.append(article);
+      return article;
+    }
+    function usageValue(value) { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value.toLocaleString() : 'Not reported'; }
+    function appendReply(data) {
+      var article = appendMessage('assistant', typeof data.answer === 'string' ? data.answer : 'No answer was returned. Check the recorded request.');
+      if (Array.isArray(data.sources) && data.sources.length) {
+        var sources = element('section','sources'), list = element('div','source-list');
+        sources.append(element('h3','','Source documents'));
+        data.sources.forEach(function (source) {
+          if (!source || typeof source !== 'object') return;
+          var label = source.title || source.path || 'Document';
+          if (typeof source.id === 'string' && source.id.trim()) label = '[' + source.id + '] ' + label;
+          var node = link(source.url, label, false);
+          if (typeof source.excerpt === 'string') node.title = source.excerpt.slice(0,500);
+          list.append(node);
+        });
+        sources.append(list); article.append(sources);
+      }
+      var details = element('details'), evidence = element('div','evidence'), dl = element('dl');
+      details.append(element('summary','','View recorded work'));
+      function fact(name, value, identifier) { dl.append(element('dt','',name), element('dd',identifier ? 'identifier' : '',value)); }
+      fact('Trace',data.trace_id || 'Not reported',true);
+      fact('Span',data.span_id || 'Not reported',true);
+      fact('Model',data.model || config.model || 'Not reported');
+      fact('Input tokens',usageValue(data.usage && data.usage.input_tokens));
+      fact('Output tokens',usageValue(data.usage && data.usage.output_tokens));
+      evidence.append(dl);
+      if (Array.isArray(data.steps) && data.steps.length) {
+        var steps = element('ol','steps');
+        data.steps.forEach(function (step) {
+          if (!step || typeof step !== 'object') return;
+          var li = element('li','',step.name || step.kind || 'Operation');
+          if (step.status) li.append(element('span','step-status',' (' + step.status + ')'));
+          steps.append(li);
+        });
+        evidence.append(steps);
+      }
+      if (data.policy && typeof data.policy === 'object') {
+        var denied = ['deny','denied','block','blocked'].includes(data.policy.decision);
+        evidence.append(element('p','policy' + (denied ? ' denied' : ''), 'Policy: ' + (data.policy.decision || 'Not reported') + (data.policy.reason ? '. ' + data.policy.reason : '')));
+      }
+      evidence.append(element('p','hint','A trace identifier does not prove that either collector received the request. Check the dashboards.'));
+      details.append(evidence); article.append(details);
+      return article;
+    }
+    async function newConversation() {
+      setBusy(true,'Starting a new conversation.'); error.hidden = true;
+      try {
+        var data = await post('/api/conversations',{});
+        if (typeof data.conversation_id !== 'string' || !data.conversation_id) throw new Error('The service did not create a conversation. Try again.');
+        conversationId = data.conversation_id; remember(conversationId);
+        log.replaceChildren(); document.getElementById('welcome').hidden = false; input.value = '';
+        setBusy(false,'Ready for your question.'); input.focus();
+      } catch (failure) { showError(failure.message); setBusy(false,'The conversation could not start.'); }
+    }
+    async function restore(id) {
+      var data = await request('/api/conversations/' + encodeURIComponent(id));
+      conversationId = data.conversation_id;
+      if (!conversationId) throw new Error('The conversation is no longer available. Start a new conversation.');
+      var replies = Array.isArray(data.replies) ? data.replies : [], replyIndex = 0;
+      (Array.isArray(data.messages) ? data.messages : []).forEach(function (message) {
+        if (!message || !['user','assistant'].includes(message.role)) return;
+        if (message.role === 'assistant' && replies[replyIndex]) appendReply(replies[replyIndex++]);
+        else appendMessage(message.role,message.content || '');
+      });
+      remember(conversationId);
+    }
+    form.addEventListener('submit',async function (event) {
+      event.preventDefault();
+      var message = input.value.trim();
+      if (busy || !message) return;
+      if (!conversationId) { showError('Start a new conversation before sending your question.'); return; }
+      error.hidden = true;
+      var user = appendMessage('user',message);
+      input.value = ''; setBusy(true,'Reading the documentation and preparing an answer.');
+      user.scrollIntoView({block:'nearest'});
+      try {
+        var data = await post('/api/chat',{conversation_id:conversationId,message:message});
+        appendReply(data); setBusy(false,'Answer received. You can ask a follow-up question.');
+      } catch (failure) {
+        user.remove(); input.value = message;
+        showError(failure.message);
+        if (failure.status === 404 || failure.status === 403) { conversationId = null; remember(null); }
+        setBusy(false,'The request did not return an answer.');
+      }
+      input.focus();
+    });
+    input.addEventListener('keydown',function (event) {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); }
+    });
+    document.getElementById('new-conversation').addEventListener('click',newConversation);
+    document.querySelectorAll('.suggestions button').forEach(function (button) {
+      button.addEventListener('click',function () { input.value = button.textContent; input.focus(); });
+    });
+    (async function () {
+      try {
+        config = await request('/api/config');
+        document.getElementById('model-name').textContent = config.model || 'Model not reported';
+        if (typeof config.history_note === 'string') document.getElementById('history-note').textContent = config.history_note;
+        var collectors = document.getElementById('collector-links');
+        (Array.isArray(config.collectors) ? config.collectors : []).forEach(function (collector) {
+          if (collector && typeof collector.url === 'string') collectors.append(link(collector.url,collector.name || 'Collector',true));
+        });
+        var previous = recalled();
+        if (previous) {
+          try { await restore(previous); setBusy(false,'Conversation restored.'); return; }
+          catch (failure) { if (failure.status !== 404 && failure.status !== 403) throw failure; remember(null); }
+        }
+        await newConversation();
+      } catch (failure) { showError(failure.message); setBusy(false,'The support service is not ready.'); }
+    })();
+  })();
+  </script>
+</body>
+</html>

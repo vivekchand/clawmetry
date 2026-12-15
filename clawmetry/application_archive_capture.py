@@ -11,8 +11,8 @@ MAX_TRACE_JSON_BYTES = 2 * 1024 * 1024
 FIELDS = ('span_id','trace_id','parent_span_id','agent_type','agent_id','node_id',
           'session_id','service_name','name','kind','status_code','status_message',
           'status','start_ts','end_ts','duration_ms','duration_ns','model','tool_name',
-          'cost_usd','token_count','tokens_input','tokens_output')
-BLOBS = ('input','output','attributes','events','links')
+          'cost_usd','token_count','tokens_input','tokens_output','semantic_kind')
+BLOBS = ('input','output','attributes','events','links','source_metadata')
 
 
 def capture_locked(conn, changes):
