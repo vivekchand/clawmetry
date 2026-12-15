@@ -318,20 +318,24 @@ def _lock_holder_verdict(rec, pid_path: Path = None) -> tuple:
             hb_age = time.time() - hb.stat().st_mtime
             if hb_age > _lock_stale_secs():
                 return "wedged", f"no_heartbeat_for_{int(hb_age)}s"
-            # Heartbeat is fresh: the daemon is alive and scheduling.
+            # Heartbeat is not stale: the daemon is alive and scheduling.
             # But if its ingest loop has been stuck for the full stall
             # window, treat it as wedged so the supervisor can recover.
-            # Three guards prevent false positives:
-            # 1. hb_age < 60 — within two heartbeat ticks; a machine
-            #    waking from long sleep would have a stale heartbeat too,
-            #    so "fresh heartbeat + stale sync" means the daemon is
-            #    genuinely running but stuck, not just waking up.
-            # 2. pid_path mtime > _STALLED_INGEST_SECS old — the daemon
+            # Two guards prevent false positives:
+            # 1. pid_path mtime > _STALLED_INGEST_SECS old — the daemon
             #    wrote the lock file long enough ago for a stall to be
             #    real; a daemon that just started hasn't had time yet.
-            # 3. last_sync is not None — None means no cycle has ever
+            # 2. last_sync is not None — None means no cycle has ever
             #    completed (first-run backfill in progress), not a stall.
-            if hb_age < 60 and pid_path is not None:
+            # The old guard "hb_age < 60" is intentionally removed: on
+            # Linux py3.12 DuckDB C-thread GIL pressure can delay the
+            # heartbeat thread beyond 60 s, causing the stall check to
+            # be silently skipped even for a daemon that has not synced
+            # in over an hour (field-failure #7063). The stale-heartbeat
+            # check above already covers hb_age > _lock_stale_secs();
+            # a sleep scenario where hb_age is 60-900 s AND sync_age is
+            # > 1 h means the daemon was already stalled before the sleep.
+            if pid_path is not None:
                 try:
                     lock_age = time.time() - pid_path.stat().st_mtime
                     if lock_age > _STALLED_INGEST_SECS:

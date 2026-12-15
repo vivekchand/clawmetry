@@ -303,6 +303,57 @@ def test_reclaims_a_holder_with_active_heartbeat_but_stalled_ingest(
     )
 
 
+def test_reclaims_holder_with_slightly_delayed_heartbeat_and_stalled_ingest(
+        home, lookalike_daemon, monkeypatch):
+    """Field-failure #7063: daemon_lock_refused on Linux py3.12.
+
+    On Python 3.12 DuckDB C-thread GIL pressure can delay the heartbeat
+    thread just past the 60 s threshold that previously gated the stall
+    check.  When hb_age is 60–900 s but ingest has been stuck for over an
+    hour, the old code skipped the stall-wedge check and returned "held",
+    so the supervisor restart loop never recovered.
+
+    The fix removes the hb_age < 60 guard: any non-stale heartbeat paired
+    with a genuinely stalled ingest (lock_age and sync_age both > 1 h)
+    should be treated as wedged and reclaimed.
+    """
+    import datetime
+    import json as _json
+
+    monkeypatch.setattr(sync, "_STALLED_INGEST_SECS", 60.0)
+    _write_lock(home, {"pid": lookalike_daemon.pid,
+                       "start": sync._proc_start_token_safe(lookalike_daemon.pid),
+                       "owner": "clawmetry-sync"})
+
+    # Heartbeat is 70 s old — just past the old 60 s guard, still far from
+    # the 900 s stale threshold, so the outer "stale heartbeat" check does
+    # not fire.
+    hb = home / ".clawmetry" / "sync.heartbeat"
+    hb.write_text("1")
+    hb_old = time.time() - 70
+    os.utime(hb, (hb_old, hb_old))
+
+    # Lock file is old enough that lock_age > _STALLED_INGEST_SECS (60 s).
+    pid_path = home / ".clawmetry" / "sync.pid"
+    lock_old = time.time() - 7200
+    os.utime(pid_path, (lock_old, lock_old))
+
+    # Ingest is stalled: last_sync was 2 hours ago.
+    stale_ts = (datetime.datetime.now(datetime.timezone.utc)
+                - datetime.timedelta(hours=2)).isoformat()
+    state_path = home / ".clawmetry" / "sync-state.json"
+    state_path.write_text(_json.dumps({"last_sync": stale_ts}))
+
+    assert sync._acquire_pid_lock() is True, (
+        "daemon was permanently locked out by a running-but-stuck holder "
+        "whose heartbeat was 70 s old (#7063)"
+    )
+    assert lookalike_daemon.poll() is not None, (
+        "stall-wedged holder (hb_age=70 s) was not stopped before the lock "
+        "was reclaimed"
+    )
+
+
 def test_a_fresh_daemon_with_stale_last_sync_is_not_wedged(
         home, lookalike_daemon, monkeypatch):
     """A daemon that just started (lock age < stall window) must not be killed
