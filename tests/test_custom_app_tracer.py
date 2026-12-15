@@ -174,3 +174,190 @@ def test_versioned_resource_is_opt_in_and_reinitialization_keeps_legacy_default(
     assert all(row["key"] != "clawmetry.application.version" for row in resources[-1])
     with pytest.raises(ValueError):
         tracer.init("app", application_version=True)
+
+
+def test_post_batch_handles_nonfinite_attrs_null_partial_success_snake_case_and_endpoint_ws(tracer, monkeypatch):
+    import io
+
+    sent_bodies = []
+    sent_urls = []
+    responses = [
+        b'{"partialSuccess": null}',
+        b'{"partialSuccess": {"rejectedSpans": null}}',
+        b'{"partial_success": {"rejected_spans": 2}}',
+    ]
+
+    def fake_urlopen(request, **kwargs):
+        sent_urls.append(request.full_url)
+        sent_bodies.append(request.data.decode("utf-8"))
+        return io.BytesIO(responses.pop(0))
+
+    monkeypatch.setattr(tracer.urllib.request, "urlopen", fake_urlopen)
+    tracer.init("  my-app  ", endpoint="  http://127.0.0.1:4318/v1/traces  ")
+    with tracer.span("calc") as sp:
+        sp.set("nan_score", float("nan"))
+        sp.set("inf_score", float("inf"))
+        sp.tokens(input=True, output=-3)
+    [span] = queued(tracer)
+
+    assert tracer._post_batch([span]) is True
+    assert sent_urls[-1] == "http://127.0.0.1:4318/v1/traces"
+    # Strict RFC 8259 JSON must reject NaN/Infinity tokens.
+    parsed = json.loads(
+        sent_bodies[-1],
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"bad constant {c}")),
+    )
+    attrs = {a["key"]: a["value"] for a in parsed["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]}
+    assert attrs["nan_score"] == {"stringValue": "nan"}
+    assert attrs["inf_score"] == {"stringValue": "inf"}
+    assert "gen_ai.usage.input_tokens" not in attrs
+    assert "gen_ai.usage.output_tokens" not in attrs
+
+    assert tracer._post_batch([span]) is True
+    assert tracer._post_batch([span]) is False
+
+    with pytest.raises(ValueError):
+        tracer.init("   ")
+    with pytest.raises(ValueError):
+        tracer.init(None)
+
+
+def test_worker_survives_post_batch_exception_and_flush_rejects_bool_timeout(tracer, monkeypatch):
+    assert tracer.flush(True) is False
+    assert tracer.flush(False) is False
+
+    calls = [0]
+
+    def flaky_post(batch):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("transport exploded")
+        return True
+
+    monkeypatch.setattr(tracer, "_post_batch", flaky_post)
+    worker = threading.Thread(target=tracer._worker_loop, daemon=True)
+    worker.start()
+
+    with tracer.span("first"):
+        pass
+    before = time.monotonic()
+    assert tracer.flush(1.0) is False
+    assert time.monotonic() - before < 0.5
+    assert worker.is_alive()
+
+    with tracer.span("second"):
+        pass
+    assert tracer.flush(1.0) is True
+
+
+def test_span_duration_stays_nonnegative_when_wall_clock_steps_back(tracer, monkeypatch):
+    times = iter([2_000_000_000_000_000_000, 1_000_000_000_000_000_000])
+    monkeypatch.setattr(tracer, "_now_ns", lambda: next(times))
+    with tracer.span("clock-step"):
+        pass
+    [span] = queued(tracer)
+    assert int(span["endTimeUnixNano"]) >= int(span["startTimeUnixNano"])
+
+
+def test_tool_call_serializes_non_json_input_and_span_survives_cross_context_reset(tracer):
+    import contextvars
+
+    tracer.tool_call("open_file", input={"path": Path("/tmp/demo.txt"), "score": float("nan")})
+    [tool_span] = queued(tracer)
+    attrs = {a["key"]: a["value"]["stringValue"] for a in tool_span["attributes"]}
+    assert "gen_ai.tool.input" in attrs
+    assert "/tmp/demo.txt" in attrs["gen_ai.tool.input"]
+
+    def make_gen():
+        with tracer.span("cross-ctx"):
+            yield 1
+
+    gen = make_gen()
+    assert next(gen) == 1
+    # Closing in a different context must not raise ValueError or drop the span.
+    contextvars.copy_context().run(gen.close)
+    [ctx_span] = queued(tracer)
+    assert ctx_span["name"] == "cross-ctx"
+
+
+def test_trace_decorator_handles_sync_and_async_generators_without_stack_leak(tracer):
+    @tracer.trace
+    def sync_stream():
+        with tracer.span("chunk-a"):
+            pass
+        yield "a"
+        with tracer.span("chunk-b"):
+            pass
+        yield "b"
+
+    gen = sync_stream()
+    assert next(gen) == "a"
+    # While suspended at yield, unrelated spans must not become children of sync_stream.
+    with tracer.span("unrelated-sync"):
+        pass
+    assert next(gen) == "b"
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    spans = {s["name"]: s for s in queued(tracer)}
+    root_name = sync_stream.__qualname__
+    assert spans["chunk-a"]["parentSpanId"] == spans[root_name]["spanId"]
+    assert spans["chunk-b"]["parentSpanId"] == spans[root_name]["spanId"]
+    assert "parentSpanId" not in spans["unrelated-sync"]
+    assert spans[root_name]["status"]["code"] == 1
+
+    @tracer.trace
+    async def async_stream(fail=False):
+        with tracer.span("achunk"):
+            await asyncio.sleep(0)
+        yield "x"
+        if fail:
+            raise ValueError("secret stream failure")
+        yield "y"
+
+    async def run_async():
+        agen = async_stream(fail=False)
+        assert await agen.__anext__() == "x"
+        with tracer.span("unrelated-async"):
+            pass
+        await agen.aclose()
+
+        bad = async_stream(fail=True)
+        assert await bad.__anext__() == "x"
+        with pytest.raises(ValueError):
+            await bad.__anext__()
+
+    asyncio.run(run_async())
+    aspans = queued(tracer)
+    by_name = {}
+    for s in aspans:
+        by_name.setdefault(s["name"], []).append(s)
+    assert "parentSpanId" not in by_name["unrelated-async"][0]
+    aroot = by_name[async_stream.__qualname__]
+    assert len(aroot) == 2
+    assert aroot[0]["status"]["code"] == 1
+    assert aroot[1]["status"]["code"] == 2
+    assert "secret stream failure" not in json.dumps(aroot[1])
+    assert any(a["key"] == "error.type" and a["value"]["stringValue"] == "ValueError" for a in aroot[1]["attributes"])
+
+
+def test_trace_decorator_handles_partial_and_callable_objects(tracer):
+    import functools
+
+    def add(a, b):
+        return a + b
+
+    class AsyncCallable:
+        async def __call__(self, x):
+            await asyncio.sleep(0)
+            return x * 2
+
+    traced_partial = tracer.trace(functools.partial(add, 2))
+    assert traced_partial(3) == 5
+
+    traced_async_obj = tracer.trace(AsyncCallable())
+    assert asyncio.run(traced_async_obj(21)) == 42
+
+    spans = queued(tracer)
+    assert len(spans) == 2
+    assert all(s["name"] and s["status"]["code"] == 1 for s in spans)

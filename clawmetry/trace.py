@@ -76,7 +76,7 @@ _failed = 0
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _now_ns() -> int:
-    return int(time.time() * 1e9)
+    return time.time_ns()
 
 
 def _rand_hex(n_bytes: int) -> str:
@@ -89,8 +89,40 @@ def _otlp_attr(key: str, value: Any) -> dict:
     if isinstance(value, int):
         return {"key": key, "value": {"intValue": value}}
     if isinstance(value, float):
-        return {"key": key, "value": {"doubleValue": value}}
+        if math.isfinite(value):
+            return {"key": key, "value": {"doubleValue": value}}
+        return {"key": key, "value": {"stringValue": str(value)}}
     return {"key": key, "value": {"stringValue": str(value)}}
+
+
+def _rejected_spans(result: Any) -> Optional[int]:
+    if not isinstance(result, dict):
+        return None
+    partial = result.get("partialSuccess")
+    if partial is None:
+        partial = result.get("partial_success")
+    if partial is None:
+        return 0
+    if not isinstance(partial, dict):
+        return None
+    raw = partial.get("rejectedSpans")
+    if raw is None:
+        raw = partial.get("rejected_spans")
+    if raw is None or raw == "":
+        return 0
+    if isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _reset_stack(token: Any) -> None:
+    try:
+        _span_stack.reset(token)
+    except ValueError:
+        pass
 
 
 def _post_batch(spans: list) -> bool:
@@ -122,20 +154,20 @@ def _post_batch(spans: list) -> bool:
     # and refused as the export failure this function already reports
     # (False), which the worker counts in `_failed`. See
     # clawmetry/url_guard.py.
-    if not _url_guard.is_http_url(_endpoint):
+    endpoint = _endpoint.strip() if isinstance(_endpoint, str) else ""
+    if not _url_guard.is_http_url(endpoint):
         return False
     try:
-        body = json.dumps(payload).encode()
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
         req = urllib.request.Request(
-            _endpoint,
+            endpoint,
             data=body,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as response:  # nosec B310 - url_guard.is_http_url
             result = json.loads(response.read(65536) or b"{}")
-        partial = result.get("partialSuccess", {})
-        return not int(partial.get("rejectedSpans", 0))
+        return _rejected_spans(result) == 0
     except Exception:
         return False
 
@@ -153,7 +185,10 @@ def _worker_loop() -> None:
         except queue.Empty:
             pass
         if batch:
-            delivered = _post_batch([item[1] for item in batch])
+            try:
+                delivered = bool(_post_batch([item[1] for item in batch]))
+            except Exception:
+                delivered = False
             with _progress:
                 _completed = batch[-1][0]
                 if not delivered:
@@ -202,6 +237,8 @@ def flush(timeout: float = 5.0) -> bool:
     The background sender may finish after a timeout; callers never wait for its
     socket. Use a standard OTel SDK/Collector when delivery needs retries.
     """
+    if isinstance(timeout, bool):
+        return False
     try:
         timeout = float(timeout)
         if timeout < 0 or not math.isfinite(timeout) or timeout > threading.TIMEOUT_MAX:
@@ -246,11 +283,13 @@ def init(
             exact application identities. Omit to keep existing trace identity.
     """
     global _service_name, _endpoint, _application_version
+    if not isinstance(app, str) or not app.strip():
+        raise ValueError("app must be a non-empty string")
     if application_version not in (None, "1"):
         raise ValueError("application_version must be the string 1 or None")
-    _service_name = app
+    _service_name = app.strip()
     _application_version = application_version
-    _endpoint = endpoint
+    _endpoint = endpoint.strip() if isinstance(endpoint, str) else ""
     _ensure_worker()
 
 
@@ -270,6 +309,7 @@ class _Span:
         self._span_id = _rand_hex(8)
         self._parent_span_id = parent_span_id
         self._start_ns = _now_ns()
+        self._start_mono_ns = time.monotonic_ns()
         self._attrs: list = []
         self._error = False
         if model:
@@ -285,9 +325,9 @@ class _Span:
         output: Optional[int] = None,
     ) -> "_Span":
         """Record token counts.  Returns *self* for chaining."""
-        if input is not None:
+        if isinstance(input, int) and not isinstance(input, bool) and input >= 0:
             self._attrs.append(_otlp_attr("gen_ai.usage.input_tokens", input))
-        if output is not None:
+        if isinstance(output, int) and not isinstance(output, bool) and output >= 0:
             self._attrs.append(_otlp_attr("gen_ai.usage.output_tokens", output))
         return self
 
@@ -299,13 +339,14 @@ class _Span:
     # ── OTLP serialisation ────────────────────────────────────────────────
 
     def _to_otlp(self) -> dict:
+        end_ns = self._start_ns + max(0, time.monotonic_ns() - self._start_mono_ns)
         d: dict = {
             "traceId": self._trace_id,
             "spanId": self._span_id,
             "name": self._name,
             "kind": 1,  # SPAN_KIND_INTERNAL
             "startTimeUnixNano": str(self._start_ns),
-            "endTimeUnixNano": str(_now_ns()),
+            "endTimeUnixNano": str(end_ns),
             "attributes": self._attrs,
             "status": {"code": 2 if self._error else 1},
         }
@@ -345,7 +386,7 @@ def span(
     _ensure_worker()
     stack = _current_stack()
     parent_span_id = stack[-1]._span_id if stack else None
-    trace_id = stack[0]._trace_id if stack else _rand_hex(16)
+    trace_id = stack[-1]._trace_id if stack else _rand_hex(16)
 
     sp = _Span(name, model=model, trace_id=trace_id, parent_span_id=parent_span_id)
     token = _span_stack.set(stack + (sp,))
@@ -356,7 +397,7 @@ def span(
         sp.set("error.type", type(exc).__name__)
         raise
     finally:
-        _span_stack.reset(token)
+        _reset_stack(token)
         _enqueue(sp._to_otlp())
 
 
@@ -379,16 +420,21 @@ def tool_call(
     _ensure_worker()
     stack = _current_stack()
     parent_span_id = stack[-1]._span_id if stack else None
-    trace_id = stack[0]._trace_id if stack else _rand_hex(16)
+    trace_id = stack[-1]._trace_id if stack else _rand_hex(16)
 
     sp = _Span(name, trace_id=trace_id, parent_span_id=parent_span_id)
     sp._attrs.append(_otlp_attr("gen_ai.operation.name", "execute_tool"))
     sp.set("gen_ai.tool.name", name)
     if input is not None:
         try:
-            sp._attrs.append(_otlp_attr("gen_ai.tool.input", json.dumps(input)[:4096]))
+            serialized: Optional[str] = json.dumps(input, default=str, allow_nan=False)[:4096]
         except Exception:
-            pass
+            try:
+                serialized = str(input)[:4096]
+            except Exception:
+                serialized = None
+        if serialized is not None:
+            sp._attrs.append(_otlp_attr("gen_ai.tool.input", serialized))
     if output is not None:
         try:
             sp._attrs.append(_otlp_attr("gen_ai.tool.output", str(output)[:4096]))
@@ -398,6 +444,10 @@ def tool_call(
         sp._error = True
         sp.set("error.type", "tool_error")
     _enqueue(sp._to_otlp())
+
+
+def _callable_name(func: Any) -> str:
+    return getattr(func, "__qualname__", None) or getattr(func, "__name__", None) or type(func).__qualname__
 
 
 def trace(func: Any) -> Any:
@@ -411,16 +461,123 @@ def trace(func: Any) -> Any:
         def handle(request):
             ...
     """
-    if inspect.iscoroutinefunction(func):
+    span_name = _callable_name(func)
+    call_attr = getattr(func, "__call__", None)
+
+    if inspect.isasyncgenfunction(func) or inspect.isasyncgenfunction(call_attr):
+        @functools.wraps(func)
+        async def _agen_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _ensure_worker()
+            stack = _current_stack()
+            parent_span_id = stack[-1]._span_id if stack else None
+            trace_id = stack[-1]._trace_id if stack else _rand_hex(16)
+            sp = _Span(span_name, trace_id=trace_id, parent_span_id=parent_span_id)
+            agen = func(*args, **kwargs)
+            sent: Any = None
+            pending_exc: Optional[BaseException] = None
+            started = False
+            try:
+                while True:
+                    cur = _current_stack()
+                    tok = _span_stack.set(cur + (sp,))
+                    try:
+                        if pending_exc is not None:
+                            exc_to_throw = pending_exc
+                            pending_exc = None
+                            item = await agen.athrow(exc_to_throw)
+                        elif not started:
+                            started = True
+                            item = await agen.__anext__()
+                        else:
+                            item = await agen.asend(sent)
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        _reset_stack(tok)
+                    try:
+                        sent = yield item
+                    except GeneratorExit:
+                        cur = _current_stack()
+                        tok = _span_stack.set(cur + (sp,))
+                        try:
+                            await agen.aclose()
+                        finally:
+                            _reset_stack(tok)
+                        raise
+                    except BaseException as exc:
+                        pending_exc = exc
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                sp._error = True
+                sp.set("error.type", type(exc).__name__)
+                raise
+            finally:
+                _enqueue(sp._to_otlp())
+        return _agen_wrapper
+
+    if inspect.isgeneratorfunction(func) or inspect.isgeneratorfunction(call_attr):
+        @functools.wraps(func)
+        def _gen_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _ensure_worker()
+            stack = _current_stack()
+            parent_span_id = stack[-1]._span_id if stack else None
+            trace_id = stack[-1]._trace_id if stack else _rand_hex(16)
+            sp = _Span(span_name, trace_id=trace_id, parent_span_id=parent_span_id)
+            gen = func(*args, **kwargs)
+            sent: Any = None
+            pending_exc: Optional[BaseException] = None
+            started = False
+            try:
+                while True:
+                    cur = _current_stack()
+                    tok = _span_stack.set(cur + (sp,))
+                    try:
+                        if pending_exc is not None:
+                            exc_to_throw = pending_exc
+                            pending_exc = None
+                            item = gen.throw(exc_to_throw)
+                        elif not started:
+                            started = True
+                            item = next(gen)
+                        else:
+                            item = gen.send(sent)
+                    except StopIteration as stop:
+                        return stop.value
+                    finally:
+                        _reset_stack(tok)
+                    try:
+                        sent = yield item
+                    except GeneratorExit:
+                        cur = _current_stack()
+                        tok = _span_stack.set(cur + (sp,))
+                        try:
+                            gen.close()
+                        finally:
+                            _reset_stack(tok)
+                        raise
+                    except BaseException as exc:
+                        pending_exc = exc
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                sp._error = True
+                sp.set("error.type", type(exc).__name__)
+                raise
+            finally:
+                _enqueue(sp._to_otlp())
+        return _gen_wrapper
+
+    if inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(call_attr):
         @functools.wraps(func)
         async def _async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            with span(func.__qualname__):
+            with span(span_name):
                 return await func(*args, **kwargs)
         return _async_wrapper
 
     @functools.wraps(func)
     def _wrapper(*args: Any, **kwargs: Any) -> Any:
-        with span(func.__qualname__):
+        with span(span_name):
             return func(*args, **kwargs)
     return _wrapper
 
