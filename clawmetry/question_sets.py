@@ -41,15 +41,28 @@ i.e. the runtime's own terminal prompt, exactly today's behaviour.
 """
 from __future__ import annotations
 
+import math
+
 MAX_QUESTIONS = 4
 MAX_OPTIONS = 4
 
 _FREE_TEXT_KEYS = ("allow_free_text", "allowFreeText", "free_text",
                    "freeText", "allowOther")
+_TRUE_STRINGS = frozenset(("1", "true", "yes", "on"))
+
+
+def _truthy_flag(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return math.isfinite(value) and value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUE_STRINGS
+    return False
 
 
 def _free_text_allowed(question: dict) -> bool:
-    return any(bool(question.get(k)) for k in _FREE_TEXT_KEYS)
+    return any(_truthy_flag(question.get(k)) for k in _FREE_TEXT_KEYS)
 
 
 def sanitize_question_set(tool_input) -> "list[dict] | None":
@@ -68,48 +81,81 @@ def sanitize_question_set(tool_input) -> "list[dict] | None":
     if not isinstance(raw, list) or not raw:
         return None
     out: list[dict] = []
-    for q in raw[:MAX_QUESTIONS]:
+    seen_questions: set[str] = set()
+    for q in raw:
+        if len(out) >= MAX_QUESTIONS:
+            break
         if not isinstance(q, dict):
             continue
-        text = str(q.get("question") or "").strip()
-        if not text:
+        raw_text = q.get("question")
+        if not isinstance(raw_text, str):
+            continue
+        text = raw_text.strip()
+        if not text or text in seen_questions:
             continue
         options: list[dict] = []
+        seen_labels: set[str] = set()
         raw_opts = q.get("options")
         if isinstance(raw_opts, list):
-            for o in raw_opts[:MAX_OPTIONS]:
+            for o in raw_opts:
+                if len(options) >= MAX_OPTIONS:
+                    break
                 if isinstance(o, dict):
-                    label = str(o.get("label") or "").strip()
-                    if not label:
+                    raw_label = o.get("label")
+                    if not isinstance(raw_label, str):
                         continue
+                    label = raw_label.strip()
+                    if not label or label in seen_labels:
+                        continue
+                    raw_desc = o.get("description")
+                    seen_labels.add(label)
                     options.append({
                         "label": label,
-                        "description": str(o.get("description") or ""),
+                        "description": raw_desc if isinstance(raw_desc, str) else "",
                     })
-                elif isinstance(o, str) and o.strip():
-                    options.append({"label": o.strip(), "description": ""})
+                elif isinstance(o, str):
+                    label = o.strip()
+                    if not label or label in seen_labels:
+                        continue
+                    seen_labels.add(label)
+                    options.append({"label": label, "description": ""})
+        allow_free = _free_text_allowed(q)
+        if not options and not allow_free:
+            continue
+        raw_header = q.get("header")
+        header = raw_header.strip() if isinstance(raw_header, str) else ""
         entry = {
             "question": text,
-            "header": str(q.get("header") or "").strip(),
+            "header": header,
             "options": options,
-            "multiSelect": bool(q.get("multiSelect")),
+            "multiSelect": _truthy_flag(q.get("multiSelect")),
         }
-        if _free_text_allowed(q):
+        if allow_free:
             entry["allow_free_text"] = True
+        seen_questions.add(text)
         out.append(entry)
     return out or None
 
 
 def question_summary(questions: list) -> str:
     """One-line preview for the row's ``action`` string and pending chip."""
+    if not isinstance(questions, list):
+        return "0 questions"
     heads = []
-    for q in questions or []:
+    n = 0
+    for q in questions:
         if not isinstance(q, dict):
             continue
-        head = str(q.get("header") or q.get("question") or "").strip()
+        n += 1
+        raw_header = q.get("header")
+        raw_question = q.get("question")
+        head = (
+            raw_header.strip()
+            if isinstance(raw_header, str) and raw_header.strip()
+            else (raw_question.strip() if isinstance(raw_question, str) else "")
+        )
         if head:
             heads.append(head[:40])
-    n = len(questions or [])
     label = "question" if n == 1 else "questions"
     return f"{n} {label}" + (f" — {'; '.join(heads)}" if heads else "")
 
@@ -135,17 +181,22 @@ def validate_answers(questions, answers) -> "str | None":
         return "no stored question set to validate against"
     if not isinstance(answers, dict) or not answers:
         return "answers must be a non-empty object keyed by question text"
-    by_text = {str(q.get("question")): q for q in questions
-               if isinstance(q, dict) and q.get("question")}
+    by_text = {q["question"]: q for q in questions
+               if isinstance(q, dict) and isinstance(q.get("question"), str)
+               and q["question"]}
     for qtext, value in answers.items():
-        q = by_text.get(str(qtext))
+        if not isinstance(qtext, str) or not qtext:
+            return f"question key must be a non-empty string: {repr(qtext)[:80]}"
+        q = by_text.get(qtext)
         if q is None:
-            return f"unknown question: {str(qtext)[:80]!r}"
-        labels = {o.get("label") for o in (q.get("options") or [])
-                  if isinstance(o, dict) and o.get("label")}
+            return f"unknown question: {qtext[:80]!r}"
+        raw_opts = q.get("options")
+        labels = {o["label"] for o in raw_opts
+                  if isinstance(o, dict) and isinstance(o.get("label"), str)
+                  and o["label"]} if isinstance(raw_opts, list) else set()
         free = _free_text_allowed(q)
         if isinstance(value, list):
-            if not q.get("multiSelect"):
+            if not _truthy_flag(q.get("multiSelect")):
                 return (f"question {str(qtext)[:60]!r} is single-choice — "
                         "the answer must be a string, not a list")
             if not value:
@@ -167,23 +218,34 @@ def merge_answers_into_input(tool_input, answers) -> dict:
     """The ``updatedInput`` the hook replies with: original tool input plus
     the ``answers`` map (labels as strings, multiSelect as lists)."""
     merged = dict(tool_input) if isinstance(tool_input, dict) else {}
+    answer_map = answers if isinstance(answers, dict) else {}
     merged["answers"] = {
         str(k): (list(v) if isinstance(v, list) else str(v))
-        for k, v in dict(answers).items()
+        for k, v in answer_map.items()
     }
     return merged
 
 
 def answers_summary(questions, answers) -> str:
     """Human-readable one-liner for ``decision_reason`` / audit log."""
+    if not isinstance(questions, list) or not isinstance(answers, dict):
+        return "answered"
     parts = []
-    for q in questions or []:
+    for q in questions:
         if not isinstance(q, dict):
             continue
-        value = (answers or {}).get(q.get("question"))
+        qtext = q.get("question")
+        if not isinstance(qtext, str) or not qtext:
+            continue
+        value = answers.get(qtext)
         if value is None:
             continue
-        head = str(q.get("header") or q.get("question") or "").strip()[:40]
+        raw_header = q.get("header")
+        head = (
+            raw_header.strip()
+            if isinstance(raw_header, str) and raw_header.strip()
+            else qtext.strip()
+        )[:40]
         text = ", ".join(str(v) for v in value) if isinstance(value, list) \
             else str(value)
         parts.append(f"{head}: {text[:80]}" if head else text[:80])
@@ -206,7 +268,11 @@ def apply_answer_decision(approval_id, row, answers, *, resolver,
     keeps its result; callers re-read the row afterwards to report what
     actually stands.
     """
-    args = row.get("args") if isinstance(row.get("args"), dict) else {}
+    args = (
+        row.get("args")
+        if isinstance(row, dict) and isinstance(row.get("args"), dict)
+        else {}
+    )
     questions = args.get("_cm_questions")
     if not isinstance(questions, list) or not questions:
         return (False,
@@ -226,6 +292,7 @@ def apply_answer_decision(approval_id, row, answers, *, resolver,
             "id": str(approval_id), "args": merged, "status": "pending"}):
         return False, "answer write failed (approval store unavailable)", 500
     summary = str(reason or answers_summary(questions, answers))[:300]
-    write("update_approval_decision", approval_id=str(approval_id),
-          decision="answered", resolver=resolver, reason=summary)
+    if not write("update_approval_decision", approval_id=str(approval_id),
+                 decision="answered", resolver=resolver, reason=summary):
+        return False, "answer status update failed (approval store unavailable)", 500
     return True, "answered", 200

@@ -210,3 +210,109 @@ def test_an_answer_after_the_window_changes_nothing(sync_with_store, monkeypatch
     store.expire_stale_approvals(grace_seconds=120)
     _relay(sync, monkeypatch, _key(), {QUESTION: "Reopen and ship it"})
     assert _row(store, "q1")["status"] == "expired"
+
+
+def test_question_set_flags_reject_false_strings_and_non_string_entries():
+    from clawmetry import question_sets as qsets
+
+    qs = qsets.sanitize_question_set({"questions": [
+        {"question": True, "options": [{"label": "a"}]},
+        {"question": 123, "options": [{"label": "a"}]},
+        {
+            "question": "Pick one?",
+            "header": ["not", "str"],
+            "multiSelect": "false",
+            "allowFreeText": "false",
+            "allow_free_text": "0",
+            "options": [
+                {"label": True, "description": "bad"},
+                {"label": 42, "description": "bad"},
+                {"label": "Alpha", "description": 99},
+                {"label": "Beta", "description": "valid"},
+            ],
+        },
+    ]})
+    assert qs == [{
+        "question": "Pick one?",
+        "header": "",
+        "options": [
+            {"label": "Alpha", "description": ""},
+            {"label": "Beta", "description": "valid"},
+        ],
+        "multiSelect": False,
+    }]
+    assert qsets.validate_answers(qs, {"Pick one?": "custom"}) is not None
+    assert qsets.validate_answers(qs, {"Pick one?": ["Alpha"]}) is not None
+
+
+def test_sanitize_filters_deduplicates_before_capping_and_skips_unanswerable():
+    from clawmetry import question_sets as qsets
+
+    qs = qsets.sanitize_question_set({"questions": [
+        {"question": "", "options": [{"label": "x"}]},
+        {"question": "Unanswerable?", "options": []},
+        {"question": "Q1", "options": ["", {"label": ""}, "A", "A", "B", "C", "D", "E"]},
+        {"question": "Q1", "options": ["Z"]},
+        {"question": "Q2", "options": ["X"]},
+        {"question": "Q3", "options": ["Y"]},
+        {"question": "Q4", "options": [], "allowFreeText": True},
+        {"question": "Q5", "options": ["W"]},
+    ]})
+    assert [q["question"] for q in qs] == ["Q1", "Q2", "Q3", "Q4"]
+    assert [o["label"] for o in qs[0]["options"]] == ["A", "B", "C", "D"]
+    assert qs[3]["options"] == [] and qs[3]["allow_free_text"] is True
+    assert qsets.validate_answers(qs, {"Q4": "typed reply"}) is None
+    assert qsets.sanitize_question_set({
+        "questions": [{"question": "No options?", "options": []}],
+    }) is None
+
+
+def test_apply_answer_decision_fails_when_status_update_fails_and_guards_non_dict_row():
+    from clawmetry import question_sets as qsets
+
+    ok_bad, err_bad, code_bad = qsets.apply_answer_decision(
+        "q-none", None, {QUESTION: "Split it up"},
+        resolver="op", reason=None, write=lambda *a, **k: True,
+    )
+    assert ok_bad is False and code_bad == 400 and "question-set" in err_bad
+
+    row = {"id": "q-fail", "args": {"_cm_questions": QUESTIONS}}
+    calls = []
+
+    def flaky_write(method, **kwargs):
+        calls.append(method)
+        return method == "ingest_approval"
+
+    ok, msg, code = qsets.apply_answer_decision(
+        "q-fail", row, {QUESTION: "Split it up"},
+        resolver="op", reason=None, write=flaky_write,
+    )
+    assert calls == ["ingest_approval", "update_approval_decision"]
+    assert ok is False and code == 500 and "failed" in msg
+
+
+def test_validate_answers_rejects_non_string_keys_and_string_false_flags():
+    from clawmetry import question_sets as qsets
+
+    stored = [{
+        "question": "123",
+        "options": [{"label": "Yes"}],
+        "multiSelect": "false",
+        "allow_free_text": "false",
+    }]
+    assert qsets.validate_answers(stored, {123: "Yes"}) is not None
+    assert qsets.validate_answers(stored, {"123": ["Yes"]}) is not None
+    assert qsets.validate_answers(stored, {"123": "free text"}) is not None
+    assert qsets.validate_answers(stored, {"123": "Yes"}) is None
+
+
+def test_summary_and_merge_helpers_handle_malformed_inputs_without_raising():
+    from clawmetry import question_sets as qsets
+
+    assert qsets.merge_answers_into_input({"questions": []}, None) == {
+        "questions": [], "answers": {},
+    }
+    summary = qsets.question_summary([None, "bad", {"header": "DB", "question": "Which?"}])
+    assert summary.startswith("1 question") and "DB" in summary
+    assert qsets.question_summary("not-a-list") == "0 questions"
+    assert qsets.answers_summary([{"question": "Which?"}], "not-a-dict") == "answered"
