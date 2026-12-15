@@ -31,6 +31,32 @@ _caches = weakref.WeakKeyDictionary()
 _caches_lock = threading.Lock()
 
 
+def decode_span_content(value, *, allow_text=False):
+    """Decode an already bounded, decompressed span field.
+
+    Input/output storage accepts both raw UTF8 and JSON. Structured metadata
+    remains JSON-only. Do not repair invalid UTF8 or strip observed text.
+    Malformed JSON in an input/output field is still useful observed text,
+    including JSON-looking strings altered by secret filtering.
+    """
+    if value is None:
+        return None
+    raw = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else value
+    def finite_float(token):
+        number = float(token)
+        if not math.isfinite(number):
+            raise ValueError("The recorded value is not a finite JSON number.")
+        return number
+    def reject_constant(token):
+        raise ValueError("The recorded value is not a JSON number.")
+    try:
+        return json.loads(raw, parse_float=finite_float, parse_constant=reject_constant)
+    except ValueError:
+        if allow_text:
+            return raw
+        raise
+
+
 def explicit_conversation(span, resource=None):
     """Return evidence, never the generated compatibility session fallback."""
     value = span.get("conversation_id")
@@ -296,8 +322,8 @@ def _detail(store, args):
                 value = ccr.maybe_decompress(row[key], max_bytes=65536)
                 limited = row.pop(key + "_limited", False) or (row[key] is not None and value is None)
                 try:
-                    row[key] = json.loads(value) if value else None
-                except (ValueError, TypeError, UnicodeError):
+                    row[key] = decode_span_content(value, allow_text=key in ("input", "output"))
+                except (ValueError, TypeError, UnicodeError, RecursionError):
                     row[key] = None
                 if limited:
                     row[key] = {"clawmetry.history.content_limited": True} if key == "attributes" else "[Unavailable: exceeds history content limit]"

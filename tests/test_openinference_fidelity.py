@@ -35,6 +35,55 @@ def test_invalid_numeric_falls_through(bad):
     assert row["token_count"] is None
 
 
+@pytest.mark.parametrize("value,expected", [
+    (float("nan"), {"clawmetry.otel.nonfinite_double": "NaN"}),
+    (float("inf"), {"clawmetry.otel.nonfinite_double": "Infinity"}),
+    (float("-inf"), {"clawmetry.otel.nonfinite_double": "-Infinity"}), (0.0, 0.0), (1.25, 1.25),
+])
+def test_wire_double_attributes_remain_strict_json(value, expected):
+    """AC-PHX-OI-101.1: Invalid usage cannot poison raw detail JSON."""
+    import dashboard
+    from flask import Flask, jsonify
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue
+
+    decoded = dashboard._otel_attr_value(AnyValue(double_value=value))
+    with Flask(__name__).app_context():
+        body = jsonify({"attributes": {"llm.token_count.prompt": decoded}}).get_data(as_text=True)
+    # Browser JSON.parse rejects these constants; Python's default accepts them.
+    def reject_constant(token):
+        raise ValueError("Not a JSON number: " + token)
+    parsed = json.loads(body, parse_constant=reject_constant)
+    assert parsed["attributes"]["llm.token_count.prompt"] == expected
+    projected = project(parsed["attributes"], {})
+    assert projected["tokens_input"] == (value if isinstance(expected, float) and value == 0 else None)
+
+
+def test_nonfinite_span_event_and_link_detail_is_valid_json():
+    import dashboard
+    from flask import Flask, jsonify
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+    from opentelemetry.proto.trace.v1.trace_pb2 import Span
+
+    def attribute(key, number):
+        return KeyValue(key=key, value=AnyValue(double_value=number))
+    wire = Span(name="detail", trace_id=b"t"*16, span_id=b"s"*8,
+                start_time_unix_nano=1_000_000_000, end_time_unix_nano=2_000_000_000)
+    wire.attributes.append(attribute("llm.token_count.prompt", float("nan")))
+    wire.events.add(name="measure").attributes.append(attribute("score", float("inf")))
+    wire.links.add(trace_id=b"l"*16, span_id=b"k"*8).attributes.append(attribute("score", float("-inf")))
+    row = dashboard._otel_to_row(wire, {})
+    # allow_nan=False verifies the whole receiver projection, including the
+    # evidence fields retained after typed numeric normalization.
+    json.dumps(row, allow_nan=False)
+    with Flask(__name__).app_context():
+        response = jsonify(row).get_data(as_text=True)
+    decoded = json.loads(response)
+    assert decoded["attributes"]["llm.token_count.prompt"] == {"clawmetry.otel.nonfinite_double": "NaN"}
+    assert decoded["events"][0]["attributes"]["score"] == {"clawmetry.otel.nonfinite_double": "Infinity"}
+    assert decoded["links"][0]["attributes"]["score"] == {"clawmetry.otel.nonfinite_double": "-Infinity"}
+    assert decoded["tokens_input"] is None
+
+
 def test_mixed_alias_precedence_and_no_namespace_splicing():
     attrs = {"gen_ai.request.model": "canonical", "llm.model_name": "other",
              "gen_ai.input.messages": [{"role": "user", "content": "original"}],
@@ -212,3 +261,56 @@ def test_legacy_flat_prompt_text_precedes_indexed_messages():
     value = project({"gen_ai.prompt": "original flat input",
         "gen_ai.prompt.0.content": "different indexed input"}, {})["input"]
     assert value == "original flat input"
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+@pytest.mark.parametrize("resource", [True, False])
+def test_wire_nonfinite_identity_cannot_shadow_valid_alias(fallback, resource, monkeypatch):
+    import dashboard
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+    from opentelemetry.proto.trace.v1.trace_pb2 import Span
+    from clawmetry.application_history import explicit_conversation
+    wire = Span(name="identity", trace_id=b"t"*16, span_id=b"s"*8,
+                start_time_unix_nano=1_000_000_000, end_time_unix_nano=2_000_000_000)
+    bad = ["gen_ai.request.model", "gen_ai.provider.name", "gen_ai.tool.name", "gen_ai.conversation.id", "agent.id", "host.name"]
+    resource_attrs = {"service.name": "wire-identity"}
+    for key in bad:
+        value = AnyValue(double_value=float("nan"))
+        if resource:
+            resource_attrs[key] = dashboard._otel_attr_value(value)
+        else:
+            wire.attributes.append(KeyValue(key=key, value=value))
+    if fallback:
+        for key in ["llm.model_name", "llm.provider", "tool.name", "session.id"]:
+            wire.attributes.append(KeyValue(key=key, value=AnyValue(string_value="actual-value")))
+    received = {}
+    def estimate(model, **kwargs):
+        received.update(model=model, **kwargs)
+        return None
+    monkeypatch.setattr("clawmetry.providers_pricing.estimate_event_cost_usd", estimate)
+    wire.attributes.append(KeyValue(key="llm.token_count.prompt", value=AnyValue(int_value=1)))
+    row = dashboard._otel_to_row(wire, resource_attrs)
+    assert row["model"] == ("actual-value" if fallback else None)
+    assert row["tool_name"] == ("actual-value" if fallback else None)
+    assert row["conversation_id"] == ("actual-value" if fallback else None)
+    assert row["agent_id"] == "main"
+    assert row["node_id"] is None
+    projected = project(row["attributes"], resource_attrs)
+    assert projected["provider"] == ("actual-value" if fallback else None)
+    if fallback:
+        assert received["provider"] == "actual-value"
+    else:
+        assert explicit_conversation({"attributes": row["attributes"]}, resource_attrs) == (None, None)
+    json.dumps(row, allow_nan=False)
+
+
+def test_sender_string_infinity_is_a_real_identity():
+    import dashboard
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+    from opentelemetry.proto.trace.v1.trace_pb2 import Span
+    wire = Span(name="identity", trace_id=b"t"*16, span_id=b"s"*8)
+    for key in ["gen_ai.request.model", "gen_ai.provider.name", "gen_ai.tool.name", "gen_ai.conversation.id"]:
+        wire.attributes.append(KeyValue(key=key, value=AnyValue(string_value="Infinity")))
+    row = dashboard._otel_to_row(wire, {})
+    assert row["model"] == row["tool_name"] == row["conversation_id"] == "Infinity"
+    assert project(row["attributes"], {})["provider"] == "Infinity"

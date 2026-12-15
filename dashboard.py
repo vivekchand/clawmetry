@@ -4035,7 +4035,16 @@ def _otel_attr_value(val):
     if val.HasField("int_value"):
         return val.int_value
     if val.HasField("double_value"):
-        return val.double_value
+        import math
+        number = val.double_value
+        # Bare NaN/Infinity break browser JSON.parse. Retain the ProtoJSON
+        # spelling in a diagnostic object so persisted identity readers cannot
+        # mistake an invalid double for a genuine sender string named "NaN".
+        # This shared decoder also covers event/link/resource/scope evidence.
+        if not math.isfinite(number):
+            spelling = "NaN" if math.isnan(number) else "Infinity" if number > 0 else "-Infinity"
+            return {"clawmetry.otel.nonfinite_double": spelling}
+        return number
     if val.HasField("bool_value"):
         return val.bool_value
     return str(val)
@@ -4645,6 +4654,16 @@ def _otel_to_row(span, resource_attrs, classification=None, source_metadata=None
     for attr in span.attributes:
         attrs[attr.key] = _otel_attr_value(attr.value)
 
+    # Preserve diagnostic evidence while keeping every typed identity/profile
+    # fallback on the original valid value space. Container diagnostics remain
+    # distinguishable after persistence and legacy conversation backfill.
+    raw_attrs, raw_resource_attrs = attrs, resource_attrs
+    def projection_attributes(values):
+        return {key: value for key, value in values.items() if not (
+            isinstance(value, dict) and set(value) == {"clawmetry.otel.nonfinite_double"})}
+    attrs = projection_attributes(attrs)
+    resource_attrs = projection_attributes(resource_attrs)
+
     from clawmetry.openinference import project as _oi_project, bounded_source_metadata
     _semantic = _oi_project(attrs, resource_attrs)
 
@@ -4962,7 +4981,7 @@ def _otel_to_row(span, resource_attrs, classification=None, source_metadata=None
         "name": span.name,
         "kind": kind_name,
         "semantic_kind": _semantic["semantic_kind"],
-        "source_metadata": bounded_source_metadata(source_metadata if source_metadata is not None else {"resource": resource_attrs}),
+        "source_metadata": bounded_source_metadata(source_metadata if source_metadata is not None else {"resource": raw_resource_attrs}),
         "status_code": status_code_name,
         "status_message": status_message,
         "status": status_code_name,
@@ -4978,7 +4997,7 @@ def _otel_to_row(span, resource_attrs, classification=None, source_metadata=None
         "tokens_output": tokens_output,
         "input": input_val,
         "output": output_val,
-        "attributes": attrs,
+        "attributes": {**raw_attrs, **attrs},
         "events": events,
         "links": links,
     })

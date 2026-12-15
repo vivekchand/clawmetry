@@ -362,3 +362,40 @@ def test_first_large_batch_groups_without_existing_summary(store, tmp_path):
     assert len(scans) == 1, 'First large traces should share one complete source scan.'
     assert store._fetch('SELECT span_count, token_count, cost_usd FROM application_history_traces ORDER BY trace_id', []) == [
         (1024, 1024, 0), (1024, 1024, 0)]
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("A plain retrieval query", "A plain retrieval query"),
+    ('[{"document":"retained"}]', [{"document":"retained"}]),
+    ('"a JSON string"', "a JSON string"),
+    ('42', 42), ('true', True), ('null', None),
+    ('[{"excerpt":"redacted \\[email]"}]', '[{"excerpt":"redacted \\[email]"}]'),
+    ('  exact whitespace\n', '  exact whitespace\n'),
+    ('NaN', 'NaN'),
+    ('Infinity', 'Infinity'),
+    ('-Infinity', '-Infinity'),
+    ('{"score":NaN}', '{"score":NaN}'),
+    ('1e400', '1e400'),
+    ('{"score":1e400}', '{"score":1e400}'),
+    ('', ''), (b'bad \xff UTF8', None),
+])
+def test_selected_content_retains_text_and_json_without_guessing_structured_fields(store, value, expected):
+    # AC-PHX-OI-101.3: real selected-operation payloads use raw UTF8 for text.
+    observed = None if isinstance(value, bytes) else value
+    store.ingest_span(span('content', 'text-request', 110, input=observed, output=observed))
+    if isinstance(value, bytes):
+        # Corrupt persisted bytes must exercise the reader, not ingestion privacy.
+        store._conn.execute("UPDATE spans SET input=?, output=? WHERE span_id='content'", [value, value])
+    detail = query(store, view='span_detail', trace_id='text-request', span_id='content')['span']
+    assert detail['input'] == expected
+    assert detail['output'] == expected
+    assert detail['attributes'] is None
+
+
+@pytest.mark.parametrize("value", [b"not JSON", b"NaN", b"Infinity", b"-Infinity", b'{"score":NaN}', b"1e400", b'{"score":1e400}'])
+def test_text_fallback_does_not_accept_corrupt_structured_metadata(store, value):
+    store.ingest_span(span('content', 'text-request', 110))
+    for field in ('attributes', 'events', 'links', 'source_metadata'):
+        store._conn.execute('UPDATE spans SET '+field+"=? WHERE span_id='content'", [value])
+    detail = query(store, view='span_detail', trace_id='text-request', span_id='content')['span']
+    assert all(detail[field] is None for field in ('attributes', 'events', 'links', 'source_metadata'))

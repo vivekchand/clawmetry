@@ -40,6 +40,23 @@ def history(store, view="trace_detail"):
         until_ms=200000, view=view, trace_id="t", span_id="a")
 
 
+def test_nonfinite_wire_conversation_stays_ungrouped_after_backfill(store):
+    import dashboard
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+    from opentelemetry.proto.trace.v1.trace_pb2 import Span
+    wire = Span(name="identity", trace_id=b"t"*16, span_id=b"s"*8,
+                start_time_unix_nano=110_000_000_000, end_time_unix_nano=111_000_000_000)
+    wire.attributes.append(KeyValue(key="gen_ai.conversation.id", value=AnyValue(double_value=float("nan"))))
+    row = dashboard._otel_to_row(wire, {"service.name": "wire-identity"})
+    assert row["conversation_id"] is None
+    store.ingest_span(row)
+    store._conn.execute("DELETE FROM application_history_state WHERE key LIKE 'conversation_backfill%'")
+    store.backfill_span_conversations()
+    persisted = store.query_spans(span_id=row["span_id"])[0]
+    assert store._fetch("SELECT conversation_id FROM spans WHERE span_id=?", [row["span_id"]]) == [(None,)]
+    assert persisted["attributes"]["gen_ai.conversation.id"] == {"clawmetry.otel.nonfinite_double": "NaN"}
+
+
 def test_semantic_and_source_roundtrip_updates_hash(store):
     value = span(semantic_kind="retrieval", source_metadata={"resource": {"service.name": "app"}})
     assert store.ingest_spans_batch([value]) == 1
