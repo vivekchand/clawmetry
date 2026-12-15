@@ -1033,7 +1033,7 @@ def _eval_count_over_threshold(
     ``window_sec``. Triggering event = the one whose ts pushes the rolling
     window count over the line."""
     et = rule.get("event_type")
-    window_sec = rule["window_sec"]
+    window_sec = _coerce_int(rule.get("window_sec"), DEFAULT_WINDOW_SEC)
     if window_sec <= 0:
         window_sec = DEFAULT_WINDOW_SEC
     threshold = _finite_float(rule.get("threshold"))
@@ -1090,7 +1090,7 @@ def _eval_error_rate(
     exceeds ``threshold`` (interpreted as a fraction in [0, 1]; values >1
     are treated as percentages and divided by 100). Min sample size of 5
     events to avoid firing on trivially small windows."""
-    window_sec = rule["window_sec"]
+    window_sec = _coerce_int(rule.get("window_sec"), DEFAULT_WINDOW_SEC)
     if window_sec <= 0:
         window_sec = DEFAULT_WINDOW_SEC
     threshold = _finite_float(rule.get("threshold"))
@@ -1104,7 +1104,14 @@ def _eval_error_rate(
     # An event is considered an error when its event_type contains "error",
     # ``data.status`` indicates failure, ``data.error`` is truthy, or the
     # explicit ``rule['condition'].get('error_event_types')`` list matches.
-    error_types = set(rule.get("condition", {}).get("error_event_types") or [])
+    cond = rule.get("condition") if isinstance(rule.get("condition"), dict) else {}
+    raw_err_types = cond.get("error_event_types")
+    if isinstance(raw_err_types, str):
+        error_types = {raw_err_types} if raw_err_types else set()
+    elif isinstance(raw_err_types, (list, tuple, set, frozenset)):
+        error_types = {t for t in raw_err_types if isinstance(t, str) and t}
+    else:
+        error_types = set()
 
     def _is_error(e: dict[str, Any]) -> bool:
         et = str(e.get("event_type") or "").lower()

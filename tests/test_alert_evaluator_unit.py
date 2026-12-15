@@ -287,6 +287,58 @@ def test_error_rate_percentage_threshold_is_normalised():
     assert len(matches) == 1
 
 
+def test_count_over_threshold_and_error_rate_guard_window_sec_and_condition():
+    events = _events("error", [0, 5, 10, 15, 20])
+    for bad_window, expected_window in (
+        (None, alert_evaluator.DEFAULT_WINDOW_SEC),
+        (True, alert_evaluator.DEFAULT_WINDOW_SEC),
+        ("bad", alert_evaluator.DEFAULT_WINDOW_SEC),
+        ("60", 60),
+    ):
+        cot = alert_evaluator._eval_count_over_threshold(
+            {"event_type": "error", "threshold": 3, "window_sec": bad_window},
+            events,
+        )
+        assert cot is not None and cot["metadata"]["window_sec"] == expected_window
+
+    cot_missing = alert_evaluator._eval_count_over_threshold(
+        {"event_type": "error", "threshold": 3},
+        events,
+    )
+    assert cot_missing is not None and cot_missing["metadata"]["window_sec"] == alert_evaluator.DEFAULT_WINDOW_SEC
+
+    err_null_cond = alert_evaluator._eval_error_rate(
+        {"threshold": 0.5, "condition": None, "window_sec": "60"},
+        events,
+    )
+    assert err_null_cond is not None and err_null_cond["metadata"]["window_sec"] == 60
+
+    err_missing = alert_evaluator._eval_error_rate(
+        {"threshold": 0.5, "condition": None},
+        events,
+    )
+    assert err_missing is not None and err_missing["metadata"]["window_sec"] == alert_evaluator.DEFAULT_WINDOW_SEC
+
+    # Scalar error_event_types string must match the whole string, not split chars.
+    probe_events = [
+        {"id": f"e{i}", "event_type": "custom_timeout" if i < 3 else "ok",
+         "ts": f"2026-05-13T04:00:{i:02d}Z", "data": {}}
+        for i in range(5)
+    ]
+    char_only_events = [
+        {"id": f"c{i}", "event_type": "c" if i < 3 else "ok",
+         "ts": f"2026-05-13T04:00:{i:02d}Z", "data": {}}
+        for i in range(5)
+    ]
+    rule_scalar = {
+        "threshold": 0.5,
+        "window_sec": 60,
+        "condition": {"error_event_types": "custom_timeout"},
+    }
+    assert alert_evaluator._eval_error_rate(rule_scalar, probe_events) is not None
+    assert alert_evaluator._eval_error_rate(rule_scalar, char_only_events) is None
+
+
 # ── 5. tool_call_pattern ─────────────────────────────────────────────────────
 
 
