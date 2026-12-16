@@ -59,9 +59,11 @@ Honesty rules this module will not break
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import html
 import json
 import logging
+import math
 import re
 from typing import Any, Iterable, Optional
 
@@ -568,10 +570,49 @@ def _snippet_around(text: str, start: int, end: int, width: int = 60) -> str:
     return _clean_evidence(_readable(text[lo:hi]))
 
 
+_FRAC_SEC_RE = re.compile(r"(\.\d+)")
+
+
+def _ts_epoch(ts: Any) -> Optional[float]:
+    """Parse an ISO-8601 timestamp or numeric epoch (s/ms) to UTC seconds."""
+    if ts is None or isinstance(ts, bool):
+        return None
+    if isinstance(ts, (int, float)):
+        f = float(ts)
+        if not math.isfinite(f):
+            return None
+        return f / 1000.0 if abs(f) >= 1e11 else f
+    if not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if not s:
+        return None
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    iso = _FRAC_SEC_RE.sub(lambda m: (m.group(1) + "000000")[:7], iso, count=1)
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    try:
+        f = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(f):
+        return None
+    return f / 1000.0 if abs(f) >= 1e11 else f
+
+
 def _ts_of(event: dict) -> str:
-    """The event's timestamp as a sortable string ('' when absent)."""
+    """The event's timestamp as a sortable string ('' when absent or invalid)."""
     ts = event.get("ts")
-    return str(ts) if ts not in (None, "") else ""
+    if ts in (None, "") or isinstance(ts, bool):
+        return ""
+    if isinstance(ts, float) and not math.isfinite(ts):
+        return ""
+    return str(ts).strip()
 
 
 def _cost_of(event: dict) -> float:
@@ -580,19 +621,21 @@ def _cost_of(event: dict) -> float:
     The store's ``events.cost_usd`` column is authoritative when present.
     Family adapters additionally carry it at ``data.extra.costUsd`` (the
     shape ``usage`` events use), so we fall back to that before giving up.
-    Never raises: a malformed number is 0.0, not a crash.
+    Never raises: a malformed number or boolean is 0.0, not a crash.
     """
     raw = event.get("cost_usd")
-    if raw in (None, ""):
+    if raw in (None, "") or isinstance(raw, bool):
         extra = _as_dict(event.get("data")).get("extra")
         if isinstance(extra, dict):
             raw = extra.get("costUsd", extra.get("cost_usd"))
+    if raw in (None, "") or isinstance(raw, bool):
+        return 0.0
     try:
-        value = float(raw or 0.0)
+        value = float(raw)
     except (TypeError, ValueError):
         return 0.0
     # A negative or non-finite cost is bad input, not a credit.
-    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+    if not math.isfinite(value) or value < 0:
         return 0.0
     return value
 
@@ -600,26 +643,32 @@ def _cost_of(event: dict) -> float:
 def chronological(events: Iterable[dict]) -> list[dict]:
     """Oldest-first event list.
 
-    ``local_store.query_events`` returns newest-first. We sort on ``ts``
-    when every event has one (robust against a caller that already
-    reversed), and otherwise fall back to reversing the input, which is the
-    convention ``detectors.normalize_events`` relies on.
+    ``local_store.query_events`` returns newest-first. We sort by parsed UTC
+    epoch when every event carries a parseable timestamp (handling mixed
+    timezone offsets and numeric epochs), fall back to string ordering when
+    every event has an opaque non-empty timestamp, and otherwise reverse the
+    input to match ``detectors.normalize_events``.
     """
     evlist = [e for e in events if isinstance(e, dict)]
     if not evlist:
         return []
-    stamps = [_ts_of(e) for e in evlist]
-    if all(stamps):
-        # Stable sort: equal timestamps keep their relative input order.
-        order = sorted(range(len(evlist)), key=lambda i: stamps[i])
-        ascending = order == list(range(len(evlist)))
-        descending = order == list(reversed(range(len(evlist))))
-        if ascending:
-            return evlist
-        if descending:
+    epochs = [_ts_epoch(e.get("ts")) for e in evlist]
+    if all(ep is not None for ep in epochs):
+        keys: list[Any] = epochs
+    else:
+        stamps = [_ts_of(e) for e in evlist]
+        if not all(stamps):
             return list(reversed(evlist))
-        return [evlist[i] for i in order]
-    return list(reversed(evlist))
+        keys = stamps
+    # Stable sort: equal timestamps keep their relative input order.
+    order = sorted(range(len(evlist)), key=lambda i: keys[i])
+    ascending = order == list(range(len(evlist)))
+    descending = order == list(reversed(range(len(evlist))))
+    if ascending:
+        return evlist
+    if descending:
+        return list(reversed(evlist))
+    return [evlist[i] for i in order]
 
 
 def _command_window(text: str, pos: int) -> tuple[int, int]:
@@ -1101,13 +1150,17 @@ def _fold_into(bucket: dict, key: tuple, row: dict) -> None:
         existing["evidence"] = keeper
 
 
-def _distribute_pr_cost(per_pr: dict, prs: dict) -> tuple[dict, float]:
+def _distribute_pr_cost(
+    per_pr: dict,
+    prs: dict,
+    repos: Optional[dict] = None,
+) -> tuple[dict, float]:
     """Charge every segment of the cost split to exactly one artifact row.
 
     :func:`split_cost` keys a segment on the repository it could see AT THE
     TIME it walked the stream, so its keys and the folded artifact keys do
     not line up one for one. The previous mapping was a lookup with a
-    fallback — ``per_pr[repo#pr]`` or else ``per_pr[#pr]`` — and it was wrong
+    fallback (``per_pr[repo#pr]`` or else ``per_pr[#pr]``) and it was wrong
     in both directions on live data:
 
     * the fallback fired for a repo-qualified row while a bare row was
@@ -1118,18 +1171,40 @@ def _distribute_pr_cost(per_pr: dict, prs: dict) -> tuple[dict, float]:
       in one session alone).
 
     This walks the segments instead of the rows, so each segment lands once
-    and nothing is read twice. Whatever cannot be placed on a single row is
-    returned as the remainder, which the caller reports as unattributed:
-    under-claiming is honest, double-counting is not.
+    and nothing is read twice. Exact, case-folded, and prefix-repaired repo
+    keys resolve unambiguously before falling back to a unique PR number.
+    Whatever cannot be placed on a single row is returned as the remainder,
+    which the caller reports as unattributed: under-claiming is honest,
+    double-counting is not.
     """
     by_number: dict[str, list[tuple]] = {}
+    by_lower: dict[tuple[str, str], list[tuple]] = {}
+    known_lower: set[str] = set()
     for key in prs:
         by_number.setdefault(key[1], []).append(key)
+        if key[0]:
+            low = str(key[0]).lower()
+            by_lower.setdefault((low, key[1]), []).append(key)
+            known_lower.add(low)
+    for rkey in (repos or ()):
+        rname = rkey[0] if isinstance(rkey, tuple) and rkey else rkey
+        if rname:
+            known_lower.add(str(rname).lower())
     charged: dict[tuple, float] = {}
     leftover = 0.0
     for key, usd in per_pr.items():
         repo, _, pr = key.rpartition("#")
         target = (repo, pr) if (repo, pr) in prs else None
+        if target is None and repo:
+            low_matches = by_lower.get((repo.lower(), pr)) or []
+            if len(low_matches) == 1:
+                target = low_matches[0]
+        if target is None and repo and known_lower:
+            whole_low = _whole_repo_name(repo.lower(), known_lower)
+            if whole_low != repo.lower():
+                rep_matches = by_lower.get((whole_low, pr)) or []
+                if len(rep_matches) == 1:
+                    target = rep_matches[0]
         if target is None:
             siblings = by_number.get(pr) or []
             if len(siblings) == 1:
@@ -1518,10 +1593,11 @@ def extract_session_delivery(
     # ``persist_session_attribution`` keys rows on. Both spellings are set
     # here so the caller cannot accidentally file a Codex session's delivery
     # under the 'openclaw' default.
+    rt = "" if isinstance(runtime, bool) else str(runtime or "").strip()
     result = {
         "session_id": str(session_id or ""),
-        "runtime": str(runtime or "") or None,
-        "agent_type": str(runtime or "") or "openclaw",
+        "runtime": rt or None,
+        "agent_type": rt or "openclaw",
         "artifacts": [],
         "unattributed_usd": 0.0,
         "total_usd": 0.0,
@@ -1529,7 +1605,8 @@ def extract_session_delivery(
         "event_count": 0,
     }
     try:
-        chron = chronological(events)
+        raw_events = list(events) if events is not None else []
+        chron = chronological(raw_events)
     except Exception:
         log.warning("attribution: cannot order events for %s", session_id)
         return result
@@ -1626,7 +1703,7 @@ def extract_session_delivery(
             "cost_usd": round(float(cost), 6) if cost is not None else None,
         })
 
-    charged, unplaced = _distribute_pr_cost(split["per_pr"], prs)
+    charged, unplaced = _distribute_pr_cost(split["per_pr"], prs, repos)
     for key, row in prs.items():
         _emit(KIND_PR, key[1], row, charged.get(key, 0.0))
     for (name,), row in repos.items():
@@ -1635,7 +1712,7 @@ def extract_session_delivery(
         _emit(KIND_BRANCH, name, row)
     for (sha,), row in commits.items():
         _emit(KIND_COMMIT, sha, row)
-    for name, row in _file_refs_from_steps(events).items():
+    for name, row in _file_refs_from_steps(raw_events).items():
         _emit(KIND_FILE, name, row)
 
     result["artifacts"] = artifacts

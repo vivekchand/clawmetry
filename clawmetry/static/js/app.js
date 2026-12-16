@@ -136,8 +136,8 @@
     pro: window.CMTrialOffer.tr('trial.offer.pro_blurb', null, 'Set tool rules, check output quality, and spot wasted spend.'),
   };
   var PLAN_FEATURES = {
-    starter: ['Unlimited channels + cloud sync', 'Approval queue'],
-    pro: ['Everything in Starter', 'Tool policy + evals + cost optimizer'],
+    starter: ['Unlimited channels + cloud sync', 'Approval queue', 'Anomaly detection + cost optimizer'],
+    pro: ['Everything in Starter', 'Tool policy + evals'],
   };
   // Publish the table so the OTHER in-app upgrade surface — the self-host
   // modal's expired-trial step (static/js/onboarding.js, loaded after this
@@ -4448,6 +4448,55 @@ function _renderWasteSummary() {
   }).catch(function(){});
 }
 
+// Per-source totals for the out-loop card. A model call whose cost is null has
+// no known price (an unknown model, a reply with no usage block, an
+// OpenAI-compatible endpoint): it is counted as unpriced and kept out of the
+// dollar figure, never added as $0. An explicit 0 is a price. `kind` says what
+// a row is; rows older than that column are model calls when they carry a
+// model, tokens or an endpoint. A call made inside a gateway is priced by the
+// gateway's own record, so it is not reported as unpriced.
+function _cmOutLoopGroups(rows) {
+  var by = Object.create(null);
+  var fleetCost = 0, fleetUnpriced = 0;
+  (rows || []).forEach(function(c){
+    if (!c || !c.source) return;
+    var k = String(c.source);
+    var g = by[k] || (by[k] = { calls: 0, errors: 0, lat: 0, cost: 0, unpriced: 0, tokens: 0, hosts: {}, models: {} });
+    var tok = (Number(c.input_tokens) || 0) + (Number(c.output_tokens) || 0);
+    var hasCost = c.cost_usd !== null && c.cost_usd !== undefined && c.cost_usd !== '' && isFinite(Number(c.cost_usd));
+    g.calls += 1;
+    if (Number(c.status_code) >= 400) g.errors += 1;
+    g.lat += Number(c.latency_ms) || 0;
+    if (hasCost) { g.cost += Number(c.cost_usd); fleetCost += Number(c.cost_usd); }
+    else if (c.kind === 'llm_call' || (!c.kind && (c.model || tok > 0 || c.endpoint_host))) { g.unpriced += 1; fleetUnpriced += 1; }
+    g.tokens += tok;
+    if (c.host) g.hosts[c.host] = 1;
+    if (c.model) g.models[c.model] = 1;
+  });
+  var keys = Object.keys(by).sort(function(a, b){
+    return by[b].cost - by[a].cost || by[b].calls - by[a].calls || (a < b ? -1 : a > b ? 1 : 0);
+  });
+  return { by: by, keys: keys, fleetCost: fleetCost, fleetUnpriced: fleetUnpriced };
+}
+
+function _cmOutLoopFmtCost(v){ return v >= 1 ? ('$' + v.toFixed(2)) : ('$' + v.toFixed(4)); }
+// The figure shown beside one source. Says so when part or all of the source
+// has no known price, so the dollar figure is not read as the whole bill and a
+// source with no figure is not read as free.
+function _cmOutLoopCostText(g) {
+  var s = g.cost > 0 ? _cmOutLoopFmtCost(g.cost) : '';
+  if (!g.unpriced) return s;
+  if (s) return s + ' + ' + g.unpriced + ' not priced';
+  return g.unpriced < g.calls ? (g.unpriced + ' not priced') : 'not priced';
+}
+// The total in the card header.
+function _cmOutLoopFleetText(groups) {
+  var s = groups.fleetCost > 0 ? (' · ' + _cmOutLoopFmtCost(groups.fleetCost) + ' total') : '';
+  var n = groups.fleetUnpriced;
+  if (n) s += ' · ' + n + ' call' + (n == 1 ? '' : 's') + ' not priced';
+  return s;
+}
+
 function _renderOutLoopSources() {
   // Overview "out-loop sources" card — surfaces named sources reported by
   // clawmetry.track.set_source()/CLAWMETRY_SOURCE from production agents built
@@ -4460,21 +4509,8 @@ function _renderOutLoopSources() {
     var rows = (d && Array.isArray(d.rows)) ? d.rows : (Array.isArray(d) ? d : []);
     var named = rows.filter(function(c){ return c && c.source; });
     if (!named.length) { if (ex) ex.remove(); return; }
-    var by = {};
-    named.forEach(function(c){
-      var k = String(c.source);
-      var g = by[k] || (by[k] = { calls: 0, errors: 0, lat: 0, cost: 0, tokens: 0, hosts: {}, models: {} });
-      g.calls += 1;
-      if (Number(c.status_code) >= 400) g.errors += 1;
-      g.lat += Number(c.latency_ms) || 0;
-      g.cost += Number(c.cost_usd) || 0;
-      g.tokens += (Number(c.input_tokens) || 0) + (Number(c.output_tokens) || 0);
-      if (c.host) g.hosts[c.host] = 1;
-      if (c.model) g.models[c.model] = 1;
-    });
-    var keys = Object.keys(by).sort(function(a, b){ return by[b].cost - by[a].cost || by[b].calls - by[a].calls; });
-    var fleetCost = keys.reduce(function(s, k){ return s + by[k].cost; }, 0);
-    function _fmtCost(v){ return v >= 1 ? ('$' + v.toFixed(2)) : ('$' + v.toFixed(4)); }
+    var groups = _cmOutLoopGroups(named);
+    var by = groups.by, keys = groups.keys;
     function _fmtTok(n){ return n >= 1000 ? (Math.round(n / 100) / 10) + 'k' : String(n); }
     var inner = keys.map(function(k){
       var g = by[k];
@@ -4487,13 +4523,13 @@ function _renderOutLoopSources() {
         + ' · ' + (models.length === 1 ? models[0] : hosts.length + ' provider' + (hosts.length == 1 ? '' : 's'))
         + ' · ~' + avg + 'ms'
         + (g.errors ? ' · ' + errPct + '% errors' : '');
-      var costStr = g.cost > 0 ? _fmtCost(g.cost) : '';
+      var costStr = _cmOutLoopCostText(g);
       return '<div style="display:flex;gap:8px;align-items:baseline;font-size:13px;color:var(--text-secondary);padding:4px 0;">'
         + '<span>🔌</span><strong style="color:var(--text-primary);">' + escHtml(k) + '</strong>'
         + (costStr ? '<strong style="color:#8b5cf6;">' + escHtml(costStr) + '</strong>' : '')
         + '<span style="color:var(--text-muted);">' + escHtml(meta) + '</span></div>';
     }).join('');
-    var fleetStr = fleetCost > 0 ? (' · ' + _fmtCost(fleetCost) + ' total') : '';
+    var fleetStr = _cmOutLoopFleetText(groups);
     var html = '<div id="cm-outloop-sources" style="background:var(--bg-secondary,#161b22);border:1px solid var(--border-primary,#30363d);border-left:3px solid #8b5cf6;border-radius:10px;padding:14px 18px;margin:0 0 16px;">'
       + '<div style="font-size:13px;font-weight:700;color:var(--text-primary,#e6edf3);margin-bottom:8px;">🔌 Out-loop sources '
       + '<span style="font-weight:500;color:var(--text-muted,#6b7280);">— ' + keys.length + ' production agent' + (keys.length == 1 ? '' : 's') + ' reporting via the SDK' + fleetStr + '</span></div>'
@@ -5518,11 +5554,16 @@ async function loadEvaluators() {
 // functions stay defined below (they're still used by other surfaces like
 // the Overview evaluators strip); only the tab bootstrap changed.
 function loadEvalsTab() {
+  if(window.CMQualityContextChanged)window.CMQualityContextChanged();
   // Detect the redesigned tab shell by its marker attribute — if we land
   // on an older cached template (e.g. cloud pin hasn't rolled yet), fall
   // back to the legacy renderer so the tab still shows something honest.
   var host = document.getElementById('page-evals');
   if (host && host.getAttribute('data-quality-tab') === '1') {
+    var application = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(_cmRuntimeFilter());
+    ['q-card','q-outcomes','q-spot'].forEach(function(id){var item=document.getElementById(id);if(item)item.hidden=!!application;});
+    var patterns=host.querySelector('.q-below');if(patterns)patterns.hidden=!!application;
+    if(application) { var line=document.getElementById('q-status-line');if(line)line.textContent='Review recorded application work';return; }
     loadQualityTab();
     return;
   }
@@ -12835,7 +12876,7 @@ var _CM_RT_ALL_TABS = ['node-activity','flow','brain','models','tracing','turn-a
 // model/tool/usage metadata stays in those traces; native-runtime screens
 // require a separately verified integration and are not implied by OTLP.
 var _CM_OTLP_CAPS = ['TRACES'];
-var _CM_APP_TABS = {tracing:1, usage:1, inventory:1};
+var _CM_APP_TABS = {tracing:1, usage:1, inventory:1, evals:1};
 function _cmCapsForRuntime(rt) {
   if (_cmIsOtlpRuntime(rt)) return _CM_OTLP_CAPS;
   return _CM_RT_CAPS[rt];
@@ -12851,6 +12892,7 @@ function _cmShownTabsForRuntime(rt) {
   return show;
 }
 function _cmApplyRuntimeTabVisibility() {
+  if(window.CMQualityContextChanged)window.CMQualityContextChanged();
   var rt = (typeof _cmRuntimeFilter === 'function') ? _cmRuntimeFilter() : 'all';
   var customApp = _cmIsOtlpRuntime(rt);
   document.documentElement.classList.toggle('cm-app-workspace', customApp);
@@ -16413,11 +16455,12 @@ window._traceCollapsed = Object.create(null);
 
 var _TRACE_KIND_COLORS = {
   agent: '#ec4899', prompt: '#3b82f6', llm: '#8b5cf6', reasoning: '#e879f9',
-  tool: '#10b981', retrieval: '#06b6d4', attachment: '#6b7280', event: '#94a3b8'
+  tool: '#10b981', retrieval: '#06b6d4', embedding: '#06b6d4', reranker: '#0891b2',
+  guardrail: '#f59e0b', evaluator: '#84cc16', chain: '#a78bfa', attachment: '#6b7280', event: '#94a3b8'
 };
 var _TRACE_KIND_ICONS = {
   agent: '🤖', llm: '🧠', reasoning: '💭', tool: '🔧', prompt: '💬', retrieval: '📚',
-  attachment: '📎', event: '•'
+  embedding: '🔢', reranker: '↕', guardrail: '🛡', evaluator: '✓', chain: '⛓', attachment: '📎', event: '•'
 };
 // Legend order for the trace header. `reasoning` is the model's thinking
 // (its own span kind); the execute_tool spans it drove nest under it.
@@ -17142,7 +17185,7 @@ function _traceRenderGraph(graph) {
 // stable — they appear even when the OTel span row hasn't loaded yet, so the
 // UI doesn't flicker tab additions after the fetch. Each tab handles its own
 // empty state.
-var _TRACE_SPAN_TABS = ['chat', 'inputs', 'outputs', 'attributes', 'events'];
+var _TRACE_SPAN_TABS = ['chat', 'inputs', 'outputs', 'attributes', 'events', 'documents', 'links', 'source'];
 
 function traceShowSpan(spanId) {
   var d = window._traceData;
@@ -17184,6 +17227,7 @@ function traceShowSpan(spanId) {
     + '<div style="font-weight:700;font-size:14px;color:' + (isErr ? '#f87171' : 'var(--text-primary)') + ';flex:1;min-width:0;word-break:break-word;">' + _traceIcon(s) + ' ' + escHtml(s.name) + '</div>'
     + '</div>'
     + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">' + chips.join('') + '</div>'
+    + '<div class="qw-trace-actions"><button type="button" onclick="CMQuality.fromTrace(\'span\')">Review this work</button><button type="button" onclick="CMQuality.fromTrace(\'trace\')">Review request</button><button type="button" onclick="CMQuality.fromTrace(\'session\')">Review conversation</button><label>Document index <input id="qw-document-index" type="number" min="0" value="0"></label><button type="button" onclick="CMQuality.fromTrace(\'document\')">Review document</button></div>'
     + '<div id="span-tabs-bar" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border-primary);">'
     + _TRACE_SPAN_TABS.map(function(t) { return _traceSpanTabBtn(t, t === window._traceActiveTab); }).join('')
     + '</div>'
@@ -17251,6 +17295,9 @@ function _traceSpanRenderActive(s) {
   else if (t === 'outputs')   _traceSpanRenderBlob('output');
   else if (t === 'attributes')_traceSpanRenderBlob('attributes');
   else if (t === 'events')    _traceSpanRenderBlob('events');
+  else if (t === 'documents') _traceSpanRenderDocuments();
+  else if (t === 'links')     _traceSpanRenderBlob('links');
+  else if (t === 'source')    _traceSpanRenderBlob('source_metadata');
 }
 
 // MLflow-style Chat tab — renders the conversation turn at this span as a
@@ -17302,11 +17349,19 @@ function _traceExtractMessages(s, full) {
     if (typeof val === 'string') { add(fallbackRole, val); return; }
     if (typeof val !== 'object') return;
     var role = val.role || fallbackRole;
+    if (val.content_limited) { add('notice', 'Additional content exceeds the recorded content limit.'); return; }
+    // Recorded calls and media remain inert text. Never resolve a recorded URL.
+    if (Array.isArray(val.tool_calls)) val.tool_calls.slice(0, 64).forEach(function(call) {
+      add('tool_call', call);
+    });
+    if (val.function_call) add('tool_call', val.function_call);
+    if (val.tool_call_id) add('tool_result', {id: val.tool_call_id});
     // Anthropic-style content list: [{type:'text',text:'...'},{type:'tool_use',...}]
     if (Array.isArray(val.content)) {
       val.content.forEach(function(b) {
         if (b && typeof b === 'object' && typeof b.text === 'string') add(role, b.text);
         else if (typeof b === 'string') add(role, b);
+        else if (b && typeof b === 'object') add('recorded_content', b);
       });
       return;
     }
@@ -17365,6 +17420,33 @@ function _traceExtractMessages(s, full) {
     if (t) add('user', t);
   }
   return out;
+}
+
+function _traceSpanRenderDocuments() {
+  var content = document.getElementById('span-tab-content');
+  if (!content) return;
+  var full = window._traceSpanCache[window._traceActiveSpanId];
+  var attrs = full && full.attributes;
+  var groups = Object.create(null);
+  var limited = false;
+  if (attrs && typeof attrs === 'object') Object.keys(attrs).forEach(function(key) {
+    var match = /^retrieval\.documents\.(\d{1,4})\.document\.(.+)$/.exec(key);
+    if (!match) return;
+    var index = parseInt(match[1], 10);
+    if (!groups[index] && Object.keys(groups).length >= 256) { limited = true; return; }
+    if (!groups[index]) groups[index] = Object.create(null);
+    groups[index][match[2]] = attrs[key];
+  });
+  var docs = Object.keys(groups).sort(function(a,b) { return Number(a)-Number(b); }).map(function(key) { return groups[key]; });
+  if (!docs.length) {
+    content.innerHTML = '<p style="color:var(--text-muted)">No retrieval documents were recorded for this operation. Withheld or limited content may be unavailable.</p>';
+    return;
+  }
+  content.innerHTML = docs.map(function(doc, index) {
+    return '<section style="margin-bottom:12px"><b>Document ' + (index + 1) + '</b>'
+      + '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto">'
+      + escHtml(JSON.stringify(doc, null, 2)) + '</pre></section>';
+  }).join('') + (limited ? '<p>Additional documents exceed the display limit.</p>' : '');
 }
 
 function _traceSpanRenderBlob(blobKey) {

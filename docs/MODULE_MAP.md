@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-381 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+394 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -216,6 +216,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/cursor_connector.py` | medium | Opt-in pull of Cursor cloud-agent usage, with the operator's own key. |
 | `clawmetry/cursor_identity.py` | medium | Read-only evidence that a Cursor CLI process owns one native session. |
 | `clawmetry/custom_operations.py` | medium | Pure, bounded identity and numeric evidence for custom OTLP operations. |
+| `clawmetry/custom_runs.py` | medium | CustomRunsMixin for LocalStore. |
 | `clawmetry/daemon_registration.py` | medium | one place that knows how to make the sync daemon survive a reboot/logoff/crash, on every OS. |
 | `clawmetry/deepeval_bridge.py` | medium | optional DeepEval metric engine (local-first). |
 | `clawmetry/delegated_usage.py` | medium | Usage for work a runtime handed to another vendor's agent. |
@@ -282,6 +283,10 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/installs.py` | medium | Install census — find every clawmetry copy on this machine and flag stale ones. |
 | `clawmetry/instrument.py` | medium | ``clawmetry instrument <runtime>`` — switch a runtime's own OpenTelemetry exporter on and point it at the local ClawMetry receiver (WO-57). |
 | `clawmetry/interceptor.py` | medium | Zero-config HTTP interceptor for LLM API cost tracking. |
+| `clawmetry/interceptor_endpoints.py` | small | Which hosts speak the OpenAI model API besides OpenAI itself. |
+| `clawmetry/interceptor_stats.py` | small | In-process counters for what the HTTP interceptor captured. |
+| `clawmetry/interceptor_stream.py` | medium | Pass-through taps that let the interceptor see a streamed reply. |
+| `clawmetry/interceptor_usage.py` | medium | Token usage out of a provider reply, whole or streamed. |
 | `clawmetry/investigation_catalog.py` | small | Bounded persisted session discovery and the entitled error-group seam. |
 | `clawmetry/investigations.py` | medium | Scoped, bounded investigation reads shared by local and encrypted clients. |
 | `clawmetry/latency_tracker.py` | small | Per-endpoint p50/p95 handler-latency tracker (in-memory rolling window). |
@@ -309,8 +314,11 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/openclaw_schedule_identity.py` | small | One read-side schedule authority check for HTTP and daemon actions. |
 | `clawmetry/openclaw_sources.py` | small | Native OpenClaw sources and reversible per-agent storage identities. |
 | `clawmetry/openclaw_sqlite.py` | medium | OpenClaw 2026.9.x SQLite transcript store -> JSONL mirror. |
+| `clawmetry/openinference.py` | medium | Bounded OpenInference/GenAI convenience projection without SDK dependencies. |
 | `clawmetry/org_key.py` | small | The organisation key: one secret, shared by the people in one organisation. |
 | `clawmetry/otel_discovery.py` | medium | Find applications on this machine that already emit OpenTelemetry (#4784). |
+| `clawmetry/otel_export_cursor.py` | small | Durable position of the periodic OTLP exporter. |
+| `clawmetry/otel_export_store.py` | small | OtelExportStoreMixin for LocalStore. |
 | `clawmetry/otel_exporter.py` | medium | Outbound OTLP trace exporter for ClawMetry. |
 | `clawmetry/otel_openclaw.py` | small | Free OpenClaw exporter compatibility, independent of configured service name. |
 | `clawmetry/otel_profiles.py` | medium | OTel runtime profiles — the seam between the generic OTLP receiver and runtime-specific knowledge (WO-57). |
@@ -320,6 +328,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/otlp_intake.py` | medium | what the OTLP receiver kept, and how it answers. |
 | `clawmetry/otlp_json.py` | medium | stdlib OTLP/JSON decoder (issue #4781). |
 | `clawmetry/otlp_sources.py` | medium | Which source records a tool call reported over OTLP (REQ-OBS-OTG-001). |
+| `clawmetry/otlp_time.py` | small | Convert a stored timestamp to OTLP ``timeUnixNano``, exactly. |
 | `clawmetry/outcome_classifier.py` | large | Auto-label every session with an outcome. |
 | `clawmetry/policy_engine.py` | medium | Guard policies — turn a detector incident into an enforcement decision. |
 | `clawmetry/pr_provenance.py` | large | Pull-request provenance: which agent sessions wrote which changed files. |
@@ -337,6 +346,9 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/proxy.py` | large | ClawMetry Proxy — opt-in enforcement layer between OpenClaw and LLM providers. |
 | `clawmetry/published_benchmarks.py` | small | Published (harness, model) benchmark pairs for the Harness Engineering tab. |
 | `clawmetry/quality.py` | medium | the Quality tab's plain-English layer. |
+| `clawmetry/quality_auth.py` | medium | Verified local OS-owner authority for quality commands. |
+| `clawmetry/quality_bridge.py` | medium | Typed quality transport. |
+| `clawmetry/quality_protocol.py` | medium | Sealed quality reads and process-local authority; never a mutation token. |
 | `clawmetry/quality_signals.py` | large | evidence-bearing quality signals. |
 | `clawmetry/quality_thresholds.py` | small | per-runtime threshold calibration. |
 | `clawmetry/query_contract.py` | medium | the declared q/1 query contract registry. |
@@ -354,6 +366,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/retention.py` | small | How long this node keeps event data — one answer, with its reason. |
 | `clawmetry/risk.py` | medium | Hallucination Risk Indicator (issue #567). |
 | `clawmetry/robotics.py` | small | OSS CLI seam. |
+| `clawmetry/run_ingest_gate.py` | small | Credentials for the custom run endpoints (``/api/v1/runs/*``). |
 | `clawmetry/runtime_gates.py` | medium | Pre-tool gates for Cursor and GitHub Copilot CLI — "block before it runs". |
 | `clawmetry/runtime_memory.py` | large | Per-runtime Memory & Skills file browser. |
 | `clawmetry/runtime_presence.py` | small | Bounded process evidence, separate from recorded session activity. |

@@ -951,7 +951,7 @@ def _eval_signal_kinds(
         sev = str(sig.get("severity") or "warning").lower()
         if _ATTENTION_SEVERITY_RANK.get(sev, 1) < min_sev:
             continue
-        seen = _parse_iso_ts(str(sig.get("last_seen") or "")) if sig.get("last_seen") else None
+        seen = _parse_iso_ts(sig.get("last_seen"))
         if seen is not None and seen < cutoff:
             continue
         sid = str(sig.get("session_id") or "")
@@ -1033,7 +1033,7 @@ def _eval_count_over_threshold(
     ``window_sec``. Triggering event = the one whose ts pushes the rolling
     window count over the line."""
     et = rule.get("event_type")
-    window_sec = rule["window_sec"]
+    window_sec = _coerce_int(rule.get("window_sec"), DEFAULT_WINDOW_SEC)
     if window_sec <= 0:
         window_sec = DEFAULT_WINDOW_SEC
     threshold = _finite_float(rule.get("threshold"))
@@ -1090,7 +1090,7 @@ def _eval_error_rate(
     exceeds ``threshold`` (interpreted as a fraction in [0, 1]; values >1
     are treated as percentages and divided by 100). Min sample size of 5
     events to avoid firing on trivially small windows."""
-    window_sec = rule["window_sec"]
+    window_sec = _coerce_int(rule.get("window_sec"), DEFAULT_WINDOW_SEC)
     if window_sec <= 0:
         window_sec = DEFAULT_WINDOW_SEC
     threshold = _finite_float(rule.get("threshold"))
@@ -1104,7 +1104,14 @@ def _eval_error_rate(
     # An event is considered an error when its event_type contains "error",
     # ``data.status`` indicates failure, ``data.error`` is truthy, or the
     # explicit ``rule['condition'].get('error_event_types')`` list matches.
-    error_types = set(rule.get("condition", {}).get("error_event_types") or [])
+    cond = rule.get("condition") if isinstance(rule.get("condition"), dict) else {}
+    raw_err_types = cond.get("error_event_types")
+    if isinstance(raw_err_types, str):
+        error_types = {raw_err_types} if raw_err_types else set()
+    elif isinstance(raw_err_types, (list, tuple, set, frozenset)):
+        error_types = {t for t in raw_err_types if isinstance(t, str) and t}
+    else:
+        error_types = set()
 
     def _is_error(e: dict[str, Any]) -> bool:
         et = str(e.get("event_type") or "").lower()
@@ -1241,30 +1248,45 @@ def _eval_tool_call_pattern(
 
 def _event_sort_key(e: dict[str, Any]) -> tuple[int, float, str, str]:
     ts_raw = e.get("ts")
-    parsed = _parse_iso_ts(ts_raw) if isinstance(ts_raw, str) else None
+    parsed = _parse_iso_ts(ts_raw)
     if parsed is not None:
         return (1, parsed, "", str(e.get("id") or ""))
     return (0, 0.0, str(ts_raw or ""), str(e.get("id") or ""))
 
 
-def _parse_iso_ts(ts: str | None) -> float | None:
-    """Parse an ISO 8601 timestamp into epoch seconds. Returns None on bad
-    input (which causes the evaluator to skip that event — preferred over
-    raising)."""
-    if not ts or not isinstance(ts, str):
+_ISO_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}$|$)")
+
+
+def _parse_iso_ts(ts: Any) -> float | None:
+    """Parse an ISO 8601 string or epoch number (seconds or ms) into epoch
+    seconds. Returns None on bad input (which causes the evaluator to skip
+    that event — preferred over raising)."""
+    if ts is None or isinstance(ts, bool):
+        return None
+    if isinstance(ts, (int, float)):
+        val = float(ts)
+        if not math.isfinite(val) or val < 0:
+            return None
+        return val / 1000.0 if val > 1e11 else val
+    if not isinstance(ts, str):
         return None
     try:
-        # Python's fromisoformat handles "2026-05-13T04:28:43Z" only on
-        # 3.11+. Strip a trailing Z and add an explicit offset for older
-        # interpreters too.
+        # Python's fromisoformat handles "2026-05-13T04:28:43Z", compact
+        # offsets, and non-6-digit fractions only on 3.11+. Normalize first
+        # for Python 3.9+ compatibility.
         s = ts.strip()
-        if s.endswith(("Z", "z")):
+        if not s:
+            return None
+        if s[-1] in ("Z", "z"):
             s = s[:-1] + "+00:00"
+        s = _ISO_OFFSET_RE.sub(r"\1:\2", s)
+        s = _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), s)
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 

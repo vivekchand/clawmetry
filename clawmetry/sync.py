@@ -318,20 +318,24 @@ def _lock_holder_verdict(rec, pid_path: Path = None) -> tuple:
             hb_age = time.time() - hb.stat().st_mtime
             if hb_age > _lock_stale_secs():
                 return "wedged", f"no_heartbeat_for_{int(hb_age)}s"
-            # Heartbeat is fresh: the daemon is alive and scheduling.
+            # Heartbeat is not stale: the daemon is alive and scheduling.
             # But if its ingest loop has been stuck for the full stall
             # window, treat it as wedged so the supervisor can recover.
-            # Three guards prevent false positives:
-            # 1. hb_age < 60 — within two heartbeat ticks; a machine
-            #    waking from long sleep would have a stale heartbeat too,
-            #    so "fresh heartbeat + stale sync" means the daemon is
-            #    genuinely running but stuck, not just waking up.
-            # 2. pid_path mtime > _STALLED_INGEST_SECS old — the daemon
+            # Two guards prevent false positives:
+            # 1. pid_path mtime > _STALLED_INGEST_SECS old — the daemon
             #    wrote the lock file long enough ago for a stall to be
             #    real; a daemon that just started hasn't had time yet.
-            # 3. last_sync is not None — None means no cycle has ever
+            # 2. last_sync is not None — None means no cycle has ever
             #    completed (first-run backfill in progress), not a stall.
-            if hb_age < 60 and pid_path is not None:
+            # The old guard "hb_age < 60" is intentionally removed: on
+            # Linux py3.12 DuckDB C-thread GIL pressure can delay the
+            # heartbeat thread beyond 60 s, causing the stall check to
+            # be silently skipped even for a daemon that has not synced
+            # in over an hour (field-failure #7063). The stale-heartbeat
+            # check above already covers hb_age > _lock_stale_secs();
+            # a sleep scenario where hb_age is 60-900 s AND sync_age is
+            # > 1 h means the daemon was already stalled before the sleep.
+            if pid_path is not None:
                 try:
                     lock_age = time.time() - pid_path.stat().st_mtime
                     if lock_age > _STALLED_INGEST_SECS:
@@ -597,7 +601,8 @@ def _report_if_ingest_stalled() -> None:
         step = _STALL_WATCH.get("current_step") or "unknown"
         log.warning("daemon_ingest_stalled: last completed sync %.0fs ago (stuck in: %s)", age, step)
         _fr.report_daemon_failure("daemon_ingest_stalled",
-                                  version=_get_version())
+                                  version=_get_version(),
+                                  stall_step=step)
     except Exception as e:  # noqa: BLE001 - the watchdog must never die
         log.debug("stall check skipped: %s", e)
 
@@ -9694,6 +9699,14 @@ def send_heartbeat(config: dict) -> bool:
     except Exception:
         # Never advertise readiness before writer/receipt initialization.
         payload["assistant_relay"] = {"v": 1, "epoch": "", "enabled": False, "paused": False}
+    # Only opaque registered epochs travel in plaintext. Scope selectors and
+    # all quality content stay inside the encrypted snapshot/read protocol.
+    try:
+        from clawmetry.quality_protocol import descriptor as _quality_descriptor
+        from clawmetry.local_store import get_store as _quality_store
+        payload["quality_review"] = _quality_descriptor(_quality_store(), config, public=True)
+    except Exception:
+        payload["quality_review"] = {"protocol": "quality-review/1", "enabled": False}
     # Stuck-agent signal (clawmetry-hardware#15). The WiFi desk device fetches
     # the CLOUD device_summary (built from Postgres), NOT the local dashboard or
     # the legacy E2E snapshot, so the daemon's loop_signals never reached it.
@@ -9926,7 +9939,7 @@ _PENDING_SHAPES = {
     # Added in P4 (#2990): new live shapes from P2 materialized rollups.
     "runtimes", "models", "rollup_sessions",
     # Added in P3 (#2989): rollup-backed span/trace shapes.
-    "spans", "traces", "external_calls", "search", "application_history",
+    "spans", "traces", "external_calls", "search", "application_history", "quality_review",
     # Replay history paging: snapshot carries the capped tail, this shape
     # serves older pages on demand (rendered daemon-side before encryption).
     "transcript_page",
@@ -9944,6 +9957,9 @@ def _canonical_args_hash(args: dict) -> str:
     if isinstance(args, dict) and args.get("protocol") == "application-history/1":
         from clawmetry.history_protocol import validate_envelope
         return validate_envelope(args)["fingerprint"]
+    if isinstance(args, dict) and args.get("protocol") == "quality-review/1":
+        from clawmetry.quality_protocol import validate_envelope as _quality_envelope
+        return _quality_envelope(args)["fingerprint"]
     canonical = json.dumps(args or {}, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -13000,6 +13016,18 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
                 decrypted_args = open_request(args, enc_key, node_id)
                 history = _local_dispatch(shape, decrypted_args)
                 payload = result_envelope(history, args["fingerprint"], node_id)
+            elif shape == "quality_review":
+                # This is the authenticated heartbeat response boundary, never
+                # public generic query/RPC dispatch. IDs alone grant no read.
+                from clawmetry import local_store as _quality_ls
+                from clawmetry.quality_protocol import _mint_authenticated_read, result_envelope as _quality_result
+                _quality_writer = _quality_ls.get_store(read_only=False)
+                _quality_args, _quality_authority = _mint_authenticated_read(
+                    _quality_writer, config, args, q.get("quality_authorization"), query_id=qid)
+                _quality_data = _quality_writer.query_quality_review(
+                    **_quality_args, read_authority=_quality_authority)
+                payload = _quality_result(_quality_data, args["fingerprint"], node_id,
+                                          _quality_authority, enc_key)
             elif shape == "events" and isinstance(cache_key, str) \
                     and cache_key.startswith("brain:"):
                 # Date-time range investigation: when the cloud's enqueue
@@ -13041,6 +13069,9 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
             if shape == "application_history":
                 from clawmetry.history_protocol import result_key
                 response_key = result_key(enc_key)
+            elif shape == "quality_review":
+                from clawmetry.quality_protocol import result_key as _quality_result_key
+                response_key = _quality_result_key(enc_key, node_id)
             else:
                 response_key = enc_key
             blob = encrypt_payload(payload, response_key)
@@ -13051,7 +13082,9 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
                 "blob": blob,
                 "shape": shape,
                 "args_hash": _canonical_args_hash(args),
-                "ttl": (15 if shape == "application_history" else
+                **({"quality_lease": {key: payload["quality_binding"][key] for key in
+                    ("key_epoch", "scope_epoch", "issued_at", "valid_until")}} if shape == "quality_review" else {}),
+                "ttl": (15 if shape in ("application_history", "quality_review") else
                         5 if shape in {"robotics_runs", "robotics_events", "physical_ai_runs", "physical_ai_events"} else
                         15 if shape in ("incidents", "investigation", "activity", "error_groups", "session_catalog") else 3600),
             }, api_key)
@@ -14663,7 +14696,6 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
         seen_key = f"{device_id}:{approval_method}"
         if seen_key in _SEEN_PAIRING_DEVICES:
             continue
-        _SEEN_PAIRING_DEVICES[seen_key] = now_iso
 
         approved_at = dev.get("approvedAt") or now_iso
         scope_cap = dev.get("scopeCap")
@@ -14680,6 +14712,8 @@ def sync_device_pairing_events(config: dict, state: dict = None, paths: dict = N
                 "identity": dev.get("label"),
                 "node_id": node_id,
             })
+            # A failed write must remain eligible for the next poll.
+            _SEEN_PAIRING_DEVICES[seen_key] = now_iso
             n += 1
         except Exception:
             log.debug("sync_device_pairing_events: ingest failed")
@@ -20968,7 +21002,11 @@ def _build_external_calls():
                 "method":      (c.get("method") or "")[:10],
                 "status_code": c.get("status_code"),
                 "latency_ms":  c.get("latency_ms"),
-                "cost_usd":    c.get("cost_usd") or 0,
+                # None means "no price known" and stays None: sending 0
+                # made the hosted card total an unknown price as free.
+                "cost_usd":    c.get("cost_usd"),
+                "endpoint_host": (c.get("endpoint_host") or "")[:120],
+                "kind":        (c.get("kind") or "")[:32],
                 "input_tokens":  c.get("input_tokens") or 0,
                 "output_tokens": c.get("output_tokens") or 0,
                 "model":       (c.get("model") or "")[:60],
@@ -26033,6 +26071,13 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
     except Exception as _sd_e:  # noqa: BLE001
         log.debug("selfReports snapshot slice failed (continuing): %s", _sd_e)
 
+    try:
+        from clawmetry.quality_protocol import descriptor as _quality_descriptor
+        from clawmetry.local_store import get_store as _quality_store
+        payload["qualityWorkspace"] = _quality_descriptor(_quality_store(), config)
+    except Exception:
+        payload["qualityWorkspace"] = {"protocol": "quality-review/1", "enabled": False}
+
     log.info(
         f"System snapshot: {len(subagents_list)} subagents ({active_count} active)"
     )
@@ -26675,6 +26720,7 @@ def run_daemon() -> None:
     try:
         from clawmetry import extensions as _store_extensions
         _store_extensions.emit("daemon.store.ready", {"node_id": config.get("node_id")})
+        _store_extensions.emit("quality.maintenance", {"store": _startup_store})
     except Exception as _e:
         log.warning("local extension collectors could not start: %s", _e)
 
@@ -27199,6 +27245,14 @@ def run_daemon() -> None:
                                 )
                 except Exception as _re:
                     log.warning(f"retention prune tick failed: {_re}")
+                # Drain already accepted erasure even with unlimited retention
+                # or expired entitlement. Existing worker, outside store locks.
+                try:
+                    from clawmetry import extensions as _quality_extensions
+                    from clawmetry import local_store as _quality_ls
+                    _quality_extensions.emit("quality.maintenance", {"store": _quality_ls.get_store()})
+                except Exception as _qe:
+                    log.warning("Quality maintenance could not finish this tick (%s).", type(_qe).__name__)
                 _retention_stop.wait(timeout=interval_secs)
 
         t_ret = threading.Thread(

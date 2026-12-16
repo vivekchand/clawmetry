@@ -150,3 +150,115 @@ def test_brain_history_stamps_token_confidence_when_logprobs_present(monkeypatch
     br._annotate_token_confidence(events)
     assert events[0].get("token_confidence", {}).get("summary", {}).get("token_count") == 1
     assert "token_confidence" not in events[1]
+
+
+def test_extract_skips_nonfinite_and_bool_logprobs():
+    """NaN, Inf, and bool logprobs must not poison summary stats or alt lists."""
+    import json
+
+    ev = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [
+                _entry(
+                    "good",
+                    math.log(0.9),
+                    top=[
+                        ("nan_alt", float("nan")),
+                        ("inf_alt", float("inf")),
+                        ("bool_alt", True),
+                        ("valid_alt", math.log(0.05)),
+                    ],
+                ),
+                _entry("nan_tok", float("nan")),
+                _entry("inf_tok", float("inf")),
+                _entry("ninf_tok", float("-inf")),
+                _entry("bool_tok", True),
+            ]
+        },
+    }
+    out = extract_token_confidence(ev)
+    assert out is not None
+    assert [r["token"] for r in out["tokens"]] == ["good"]
+    assert [a["token"] for a in out["tokens"][0]["top_k"]] == ["valid_alt"]
+    assert out["summary"]["token_count"] == 1
+    assert math.isfinite(out["summary"]["avg_prob"])
+    assert math.isfinite(out["summary"]["min_prob"])
+    json.dumps(out, allow_nan=False)
+
+
+def test_extract_returns_none_when_only_invalid_logprobs_present():
+    ev = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [
+                _entry("nan_tok", float("nan")),
+                _entry("bool_tok", False),
+            ]
+        },
+    }
+    assert extract_token_confidence(ev) is None
+
+
+def test_tool_alternatives_skips_nonfinite_and_bool_logprobs():
+    from clawmetry.token_confidence import extract_tool_alternatives
+
+    events = [
+        {
+            "type": "AGENT",
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "read_file",
+                        "logprob": float("nan"),
+                        "top_logprobs": [
+                            {"token": "bad_nan", "logprob": float("nan")},
+                            {"token": "bad_bool", "logprob": True},
+                            {"token": "write_file", "logprob": math.log(0.2)},
+                        ],
+                    }
+                ]
+            },
+        },
+        {"event_type": "tool.call", "tool_name": "read_file"},
+    ]
+    out = extract_tool_alternatives(events)
+    assert len(out) == 1
+    assert out[0]["chosen_score"] is None
+    assert [a["name"] for a in out[0]["alternatives"]] == ["write_file"]
+
+
+def test_token_rank_uses_unrounded_prob_and_full_top_logprobs():
+    """Ties/lower probs must not outrank chosen via rounding; rank is not capped by _TOP_K."""
+    # Both 0.49998 and 0.499951 round to 0.5000, yet alt is strictly lower than chosen.
+    ev_tie = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [
+                _entry(
+                    "chosen",
+                    math.log(0.49998),
+                    top=[
+                        ("equal", math.log(0.49998)),
+                        ("slightly_lower", math.log(0.499951)),
+                    ],
+                ),
+            ]
+        },
+    }
+    out_tie = extract_token_confidence(ev_tie)
+    assert out_tie is not None
+    assert out_tie["tokens"][0]["rank"] == 1
+
+    # 7 higher-probability alternatives outrank chosen -> rank 8 (not capped at 6 by _TOP_K=5).
+    higher = [(f"alt{i}", math.log(0.20 - i * 0.01)) for i in range(7)]
+    ev_deep = {
+        "type": "AGENT",
+        "logprobs": {
+            "content": [_entry("picked", math.log(0.05), top=higher)]
+        },
+    }
+    out_deep = extract_token_confidence(ev_deep)
+    assert out_deep is not None
+    assert len(out_deep["tokens"][0]["top_k"]) == 5
+    assert out_deep["tokens"][0]["rank"] == 8

@@ -82,7 +82,13 @@
   /* The blue radial glow reads as a tint on near-black; dark stays flat. */
   [data-theme="dark"] body { background: var(--bg-primary); }
 
-  .nav { background: color-mix(in srgb, var(--bg-secondary) 90%, transparent); border-bottom: 1px solid var(--border-primary); padding: 8px 16px; display: flex; align-items: center; gap: 12px; overflow: visible; box-shadow: 0 1px 2px rgba(16,24,40,0.06); position: sticky; top: 0; z-index: 10; backdrop-filter: blur(8px); }
+  .nav { background: color-mix(in srgb, var(--bg-secondary) 90%, transparent); border-bottom: 1px solid var(--border-primary); padding: 8px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; overflow: visible; box-shadow: 0 1px 2px rgba(16,24,40,0.06); position: sticky; top: 0; z-index: 10; backdrop-filter: blur(8px); }
+  /* Runtime discovery and trial state can populate the header after paint.
+     Keep every action on a wrapped row rather than widening the page. */
+  .nav #cm-global-runtime-wrap { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+  .nav #cm-global-runtime { min-width: 0; max-width: 100%; min-height: 44px; }
+  .nav #cm-trial-pill-slot { max-width: 100%; flex-wrap: wrap; }
+  .nav #cm-trial-pill-btn, .nav #cm-profile-btn { min-width: 44px; min-height: 44px; }
   .nav h1 { font-size: 18px; font-weight: 700; color: var(--text-primary); white-space: nowrap; letter-spacing: -0.3px; }
   .nav h1 span { color: var(--text-accent); }
   .version-badge { font-size: 11px; color: var(--text-secondary); background: var(--bg-secondary); border: 1px solid var(--border-primary); border-radius: 6px; padding: 2px 8px; white-space: nowrap; cursor: default; transition: all 0.2s; user-select: none; }
@@ -4487,6 +4493,17 @@ html.cm-app-workspace #connector-down-banner,
 html.cm-app-workspace #anomaly-engine-banner,
 html.cm-app-workspace #alerts-bell-btn,
 html.cm-app-workspace #cm-waiting-strip-bar { display: none !important; }
+
+/* Preserve the operation picker when the inspector cannot fit beside it. */
+#trace-split {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,520px);gap:10px;align-items:stretch;}
+#trace-left, #trace-span-pane {min-width:0;min-height:340px;max-width:100%;}
+#span-tab-content input {min-width:0;}
+@media (max-width:900px) {
+  #trace-split {grid-template-columns:minmax(0,1fr);}
+  #trace-left, #trace-span-pane {min-height:0;}
+  #trace-treegantt {min-width:640px;}
+  #trace-left .trace-row, #span-tabs-bar button {min-height:44px;}
+}
 
 /* Dated application investigations share the existing Tracing canvas. */
 .app-history-toolbar {display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px;}

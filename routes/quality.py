@@ -36,6 +36,123 @@ from flask import Blueprint, jsonify, request
 
 bp_quality = Blueprint("quality", __name__)
 
+
+def _quality_response(result):
+    response=jsonify(result.get("data") or {})
+    response.status_code=result.get("status",503)
+    response.headers["Cache-Control"]="no-store"
+    if result.get("etag"):
+        response.headers["ETag"]=result["etag"]
+    return response
+
+
+def _quality_request(operation, resource_id=None, example_id=None):
+    from clawmetry.quality_bridge import daemon_request, READS, entitled, request_json, request_error_message
+    from clawmetry.quality_auth import browser_context, AuthorityError, public_authority_message
+    if not entitled():
+        return _quality_response({"status":402,"data":{"error":"upgrade_required","feature":"eval_suite"}})
+    try:
+        context=browser_context(request)
+        if request.content_length is not None and request.content_length>1024*1024:
+            return _quality_response({"status":413,"data":{"message":"The quality request exceeds its size limit."}})
+        body=request_json(request) if request.method!="GET" else {}
+        if not isinstance(body,dict):
+            return _quality_response({"status":400,"data":{"message":"Send a JSON object."}})
+        args=dict(app_id=request.args.get("app_id"),id=resource_id,body=body,
+                  cursor=request.args.get("cursor"),limit=request.args.get("limit",50),version=request.args.get("version"))
+        if operation=="export.page":
+            args["format"]=request.args.get("format","jsonl")
+        if example_id is not None:
+            args["example_id"]=example_id
+        return _quality_response(daemon_request(operation,args,context,read=operation in READS))
+    except AuthorityError as exc:
+        return _quality_response({"status":403,"data":{"message":public_authority_message(exc)}})
+    except ValueError as exc:
+        return _quality_response({"status":400,"data":{"message":request_error_message(exc)}})
+
+
+@bp_quality.route("/api/quality/session",methods=["POST","GET"])
+def quality_session():
+    from clawmetry.quality_auth import browser_context, AuthorityError, COOKIE, public_authority_message
+    from clawmetry.quality_bridge import daemon_request, request_json, request_error_message
+    try:
+        context=browser_context(request)
+        if request.method=="GET":
+            return _quality_response(daemon_request("auth.scope",context=context))
+        if request.content_length is None or request.content_length>1024:
+            return _quality_response({"status":413,"data":{"message":"The setup request exceeds its size limit."}})
+        body=request_json(request,1024)
+        if not isinstance(body,dict) or set(body)!={"nonce"}:
+            return _quality_response({"status":400,"data":{"message":"Use the local setup link."}})
+        result=daemon_request("auth.exchange",dict(nonce=body["nonce"],origin=context["origin"]))
+        data=dict(result.get("data") or {})
+        token=data.pop("session",None)
+        result=dict(result,data=data)
+        response=_quality_response(result)
+        if token:
+            response.set_cookie(COOKIE,token,max_age=1800,httponly=True,samesite="Strict",secure=request.is_secure,path="/api/quality")
+        return response
+    except AuthorityError as exc:
+        return _quality_response({"status":403,"data":{"message":public_authority_message(exc)}})
+    except ValueError as exc:
+        return _quality_response({"status":400,"data":{"message":request_error_message(exc)}})
+
+
+@bp_quality.route("/api/quality/annotation-configs",methods=["GET","POST"])
+@bp_quality.route("/api/quality/annotation-configs/<resource_id>",methods=["GET","PATCH"])
+def quality_annotation_configs(resource_id=None):
+    return _quality_request("configs.list" if request.method=="GET" else "configs.update" if resource_id else "configs.create",resource_id)
+
+
+@bp_quality.route("/api/quality/feedback",methods=["GET","POST"])
+@bp_quality.route("/api/quality/feedback/<resource_id>",methods=["GET","PATCH","DELETE"])
+def quality_feedback(resource_id=None):
+    return _quality_request({"GET":"feedback.list","POST":"feedback.create","PATCH":"feedback.update","DELETE":"feedback.retract"}[request.method],resource_id)
+
+
+@bp_quality.route("/api/quality/datasets",methods=["GET","POST"])
+@bp_quality.route("/api/quality/datasets/<resource_id>",methods=["GET","PATCH"])
+def quality_datasets(resource_id=None):
+    operation="datasets.get" if request.method=="GET" and resource_id else "datasets.list" if request.method=="GET" else "datasets.rename" if resource_id else "datasets.create"
+    return _quality_request(operation,resource_id)
+
+
+@bp_quality.route("/api/quality/datasets/<resource_id>/examples",methods=["GET","POST"])
+@bp_quality.route("/api/quality/datasets/<resource_id>/examples/<example_id>",methods=["PATCH","DELETE"])
+def quality_examples(resource_id,example_id=None):
+    return _quality_request({"GET":"examples.list","POST":"examples.manual","PATCH":"examples.edit","DELETE":"examples.remove"}[request.method],resource_id,example_id)
+
+
+@bp_quality.route("/api/quality/datasets/<resource_id>/splits",methods=["PUT"])
+def quality_splits(resource_id):
+    return _quality_request("splits.set",resource_id)
+
+
+@bp_quality.route("/api/quality/datasets/<resource_id>/<action>/<stage>",methods=["POST"])
+def quality_previews(resource_id,action,stage):
+    allowed={"capture.preview","capture.commit","import.preview","import.commit","erasure.preview","erasure.commit"}
+    operation=action+"."+stage
+    if operation not in allowed:
+        return _quality_response({"status":404,"data":{"message":"This quality action is unavailable."}})
+    return _quality_request(operation,resource_id)
+
+
+@bp_quality.route("/api/quality/sources/<stage>",methods=["POST"])
+def quality_sources(stage):
+    if stage not in {"preview","bind"}:
+        return _quality_response({"status":404,"data":{"message":"This source action is unavailable."}})
+    return _quality_request("sources."+stage)
+
+
+@bp_quality.route("/api/quality/datasets/<resource_id>/export",methods=["GET"])
+def quality_export(resource_id):
+    return _quality_request("export.page",resource_id)
+
+
+@bp_quality.route("/api/quality/erasures/<resource_id>",methods=["GET"])
+def quality_erasures(resource_id):
+    return _quality_request("erasures.get",resource_id)
+
 # How many sessions get their events replayed for evidence. Ordered by cost
 # desc, so the deep scan always covers what the tab ranks highest. Reported in
 # the payload as ``deep_scanned`` — no silent caps.

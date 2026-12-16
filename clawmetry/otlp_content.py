@@ -35,6 +35,12 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from clawmetry.openinference import ALIASES as _OI_ALIASES, KINDS as _OI_KINDS, number as _oi_number
+
+_NUMERIC_ATTRS = {key: field for field, keys in _OI_ALIASES.items()
+                  if field not in ("model", "provider", "tool_name") for key in keys}
+_OI_IDENTITIES = frozenset({"llm.model_name", "llm.provider", "embedding.model_name", "reranker.model_name"})
+
 PROFILE_ENV = "CLAWMETRY_OTLP_CONTENT"
 PROFILES = ("full", "redacted", "metadata")
 DEFAULT_PROFILE = "redacted"
@@ -53,6 +59,13 @@ PII_NOT_DETECTED = ("names", "street addresses", "dates of birth", "record numbe
 # timing, operation and tool names, status. Nothing here is free text a user
 # or an agent wrote.
 METADATA_ATTR_KEYS = frozenset({
+    "openinference.span.kind", "llm.model_name", "llm.provider",
+    "embedding.model_name", "reranker.model_name",
+    "llm.token_count.prompt", "llm.token_count.completion", "llm.token_count.total",
+    "llm.token_count.prompt_details.cache_read", "llm.token_count.prompt_details.cache_write",
+    "llm.token_count.prompt_details.cache_input", "llm.token_count.prompt_details.audio",
+    "llm.token_count.completion_details.audio", "llm.token_count.completion_details.reasoning",
+    "llm.cost.total", "llm.cost.prompt", "llm.cost.completion",
     "gen_ai.operation.name", "gen_ai.system", "gen_ai.provider.name",
     "gen_ai.request.model", "gen_ai.response.model", "gen_ai.response.id",
     "gen_ai.response.finish_reasons", "gen_ai.request.max_tokens",
@@ -117,7 +130,18 @@ def _minimise_attrs(attrs: Any, withheld: set) -> Any:
     for key, value in attrs.items():
         if key in RESERVED_ATTR_KEYS:
             continue
-        if _metadata_attr(key) or value in (None, ""):
+        numeric = _NUMERIC_ATTRS.get(key)
+        new_count = isinstance(key, str) and key.startswith("llm.token_count.")
+        new_cost = isinstance(key, str) and key.startswith("llm.cost.")
+        new_identity = key in _OI_IDENTITIES
+        valid = True
+        if key == "openinference.span.kind":
+            valid = isinstance(value, str) and value in _OI_KINDS
+        elif numeric or new_count or new_cost:
+            valid = _oi_number(value, count=(new_count or numeric not in (None, "cost_usd"))) is not None
+        elif new_identity:
+            valid = isinstance(value, str) and 0 < len(value) <= 256
+        if (_metadata_attr(key) and valid) or value in (None, ""):
             out[key] = value
         else:
             out[key] = WITHHELD
@@ -129,6 +153,23 @@ def _strip_reserved(attrs: Any) -> Any:
     if not isinstance(attrs, dict):
         return attrs
     return {k: v for k, v in attrs.items() if k not in RESERVED_ATTR_KEYS}
+
+
+def _minimise_source(source, withheld):
+    result = {}
+    resource = source.get("resource")
+    result["resource"] = _minimise_attrs(resource, withheld) if isinstance(resource, dict) else WITHHELD
+    scope = source.get("scope")
+    if isinstance(scope, dict):
+        result["scope"] = {key: (_minimise_attrs(value, withheld)
+            if key == "attributes" and isinstance(value, dict) else WITHHELD)
+            for key, value in scope.items()}
+    elif scope is not None:
+        result["scope"] = WITHHELD
+    for key in ("resource_schema", "scope_schema"):
+        if key in source:
+            result[key] = WITHHELD
+    return result
 
 
 def minimise_span_row(row: dict) -> dict:
@@ -148,6 +189,15 @@ def minimise_span_row(row: dict) -> dict:
             out["attributes"] = attrs
             return out
         withheld: set = set()
+        source = out.get("source_metadata")
+        if isinstance(source, dict):
+            if source.get("content_limited") is True:
+                source = {"content_limited": True, "message": "Source metadata exceeds the capture limit."}
+                out["source_metadata"] = source
+            else:
+                out["source_metadata"] = _minimise_source(source, withheld)
+        elif source is not None:
+            out["source_metadata"] = WITHHELD
         for col in ("input", "output"):
             if out.get(col) not in (None, ""):
                 out[col] = WITHHELD
@@ -180,7 +230,7 @@ def minimise_span_row(row: dict) -> dict:
         # than store content the operator asked not to keep.
         if profile() == "metadata" and isinstance(row, dict):
             safe = dict(row)
-            for col in ("input", "output", "status_message", "attributes", "events", "links"):
+            for col in ("input", "output", "status_message", "attributes", "events", "links", "source_metadata"):
                 safe[col] = None
             safe["attributes"] = {MARKER_KEY: "metadata", "clawmetry.redaction": "withheld:error"}
             return safe

@@ -17,7 +17,7 @@ from __future__ import annotations
 import os as _os
 
 # Allow opting out even when this module is explicitly imported
-_disabled = _os.environ.get("CLAWMETRY_NO_INTERCEPT", "").strip() in ("1", "true", "yes")
+_disabled = _os.environ.get("CLAWMETRY_NO_INTERCEPT", "").strip().lower() in ("1", "true", "yes")
 
 if not _disabled:
     try:
@@ -28,12 +28,33 @@ if not _disabled:
 
 
 def get_stats() -> dict:
-    """Return current session cost/token stats dict."""
+    """What this process has captured so far.
+
+    Keys: ``calls``, ``input_tokens``, ``output_tokens``, ``total_tokens``,
+    ``reasoning_tokens``, ``cost_usd`` (the sum of every recorded cost, model
+    and speech calls), ``priced_calls`` and ``unpriced_calls`` (model calls
+    with and without a recorded cost; the second is never counted as zero),
+    ``cache_read_tokens``, ``cache_write_tokens``, ``usage_unreported_calls``
+    (calls whose provider sent no usage, a stream that was not asked for it
+    included), ``tts_calls``, ``external_calls``, ``dropped`` and ``since``.
+
+    Reading the counters never activates interception: with
+    ``CLAWMETRY_NO_INTERCEPT=1`` this stays at zero and patches nothing.
+    """
     try:
-        from clawmetry.interceptor import get_session_stats
-        return get_session_stats()
+        from clawmetry import interceptor_stats
+        return interceptor_stats.snapshot()
     except Exception:
         return {}
+
+
+def reset_stats() -> None:
+    """Start the counters returned by :func:`get_stats` again from zero."""
+    try:
+        from clawmetry import interceptor_stats
+        interceptor_stats.reset()
+    except Exception:
+        pass
 
 
 def set_source(name: str) -> None:
@@ -55,4 +76,4 @@ def set_source(name: str) -> None:
         pass
 
 
-__all__ = ["get_stats", "set_source"]
+__all__ = ["get_stats", "reset_stats", "set_source"]

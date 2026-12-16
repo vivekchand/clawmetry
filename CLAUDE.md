@@ -257,6 +257,7 @@ OPENCLAW_HOME=~/.openclaw              # OpenClaw workspace (auto-detected)
 OPENCLAW_GATEWAY_TOKEN=token           # Gateway auth token
 CLAWMETRY_PROVIDER=local|turso         # Data backend (default: local)
 CLAWMETRY_INTERCEPT=1                  # Enable HTTP interceptor
+CLAWMETRY_INTERCEPT_LLM_HOSTS=...      # host[:port][=name],... OpenAI-compatible endpoints SDK capture should read as model calls (recorded without a cost). docs/SDK_TRACKING.md
 CLAWMETRY_FLEET_KEY=...               # Multi-node fleet auth key
 CLAWMETRY_FAMILY_SESSION_LIMIT=50      # Max sessions/runtime to ingest for Claude Code/Codex/Cursor/… (most-recent N; raise for deeper history)
 CLAWMETRY_UPDATE_CHECK_SECS=60         # Daemon PyPI update-check cadence (default 60s; fleet tracks the latest release within minutes)
@@ -303,6 +304,7 @@ CLAWMETRY_AUTO_COMPACT=0               # Kill switch for startup compaction
 
 # Received telemetry (OTLP)
 CLAWMETRY_OTLP_CONTENT=redacted        # full | redacted (default) | metadata: how much span/log content the OTLP receivers store. Secret masking (CLAWMETRY_REDACT) and personal-data filtering (CLAWMETRY_REDACT_PII) stay separate switches. clawmetry/otlp_content.py
+CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS=24 # Periodic OTLP exporter: how far back a destination with no saved position starts (`all` = everything retained). CLAWMETRY_OTEL_EXPORT_MAX_PAGES (20) bounds the pages of 500 events sent per tick
 
 # Egress
 CLAWMETRY_OFFLINE=1                    # Air-gapped: no install ping, no version check. See docs/EGRESS.md

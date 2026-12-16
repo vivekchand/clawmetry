@@ -287,6 +287,58 @@ def test_error_rate_percentage_threshold_is_normalised():
     assert len(matches) == 1
 
 
+def test_count_over_threshold_and_error_rate_guard_window_sec_and_condition():
+    events = _events("error", [0, 5, 10, 15, 20])
+    for bad_window, expected_window in (
+        (None, alert_evaluator.DEFAULT_WINDOW_SEC),
+        (True, alert_evaluator.DEFAULT_WINDOW_SEC),
+        ("bad", alert_evaluator.DEFAULT_WINDOW_SEC),
+        ("60", 60),
+    ):
+        cot = alert_evaluator._eval_count_over_threshold(
+            {"event_type": "error", "threshold": 3, "window_sec": bad_window},
+            events,
+        )
+        assert cot is not None and cot["metadata"]["window_sec"] == expected_window
+
+    cot_missing = alert_evaluator._eval_count_over_threshold(
+        {"event_type": "error", "threshold": 3},
+        events,
+    )
+    assert cot_missing is not None and cot_missing["metadata"]["window_sec"] == alert_evaluator.DEFAULT_WINDOW_SEC
+
+    err_null_cond = alert_evaluator._eval_error_rate(
+        {"threshold": 0.5, "condition": None, "window_sec": "60"},
+        events,
+    )
+    assert err_null_cond is not None and err_null_cond["metadata"]["window_sec"] == 60
+
+    err_missing = alert_evaluator._eval_error_rate(
+        {"threshold": 0.5, "condition": None},
+        events,
+    )
+    assert err_missing is not None and err_missing["metadata"]["window_sec"] == alert_evaluator.DEFAULT_WINDOW_SEC
+
+    # Scalar error_event_types string must match the whole string, not split chars.
+    probe_events = [
+        {"id": f"e{i}", "event_type": "custom_timeout" if i < 3 else "ok",
+         "ts": f"2026-05-13T04:00:{i:02d}Z", "data": {}}
+        for i in range(5)
+    ]
+    char_only_events = [
+        {"id": f"c{i}", "event_type": "c" if i < 3 else "ok",
+         "ts": f"2026-05-13T04:00:{i:02d}Z", "data": {}}
+        for i in range(5)
+    ]
+    rule_scalar = {
+        "threshold": 0.5,
+        "window_sec": 60,
+        "condition": {"error_event_types": "custom_timeout"},
+    }
+    assert alert_evaluator._eval_error_rate(rule_scalar, probe_events) is not None
+    assert alert_evaluator._eval_error_rate(rule_scalar, char_only_events) is None
+
+
 # ── 5. tool_call_pattern ─────────────────────────────────────────────────────
 
 
@@ -760,3 +812,70 @@ def test_quality_window_minutes_clamps_positive_and_flattens_config_fields():
     assert flattened["min_severity"] == "critical"
     assert flattened["error_event_types"] == ["tool_timeout"]
     assert flattened["cooldown_sec"] == 30
+
+
+def test_parse_iso_ts_accepts_compact_offsets_fractions_and_numeric_epochs():
+    from datetime import datetime, timezone
+
+    expected = datetime(2026, 5, 13, 4, 28, 43, tzinfo=timezone.utc).timestamp()
+    assert alert_evaluator._parse_iso_ts("2026-05-13T06:28:43+0200") == pytest.approx(expected)
+    assert alert_evaluator._parse_iso_ts("2026-05-12T23:28:43-0500") == pytest.approx(expected)
+    assert alert_evaluator._parse_iso_ts("2026-05-13T04:28:43.5Z") == pytest.approx(expected + 0.5)
+    assert alert_evaluator._parse_iso_ts("2026-05-13T04:28:43.123456789+00:00") == pytest.approx(
+        expected + 0.123456
+    )
+
+    assert alert_evaluator._parse_iso_ts(int(expected)) == pytest.approx(expected)
+    assert alert_evaluator._parse_iso_ts(expected + 0.25) == pytest.approx(expected + 0.25)
+    assert alert_evaluator._parse_iso_ts(int(expected * 1000)) == pytest.approx(expected)
+
+    for bad in (None, "", "   ", True, False, float("nan"), float("inf"), float("-inf"), -10, -10.5):
+        assert alert_evaluator._parse_iso_ts(bad) is None
+
+
+def test_numeric_epoch_and_compact_offset_timestamps_drive_rolling_windows_and_signals():
+    import time as _time
+    from datetime import datetime, timezone
+
+    rule = _rule(
+        "r-epoch",
+        type="count_over_threshold",
+        event_type="error",
+        threshold=3,
+        window_sec=30,
+        cooldown_sec=0,
+    )
+    base = datetime(2026, 5, 13, 4, 0, 0, tzinfo=timezone.utc).timestamp()
+    events = [
+        {"id": "compact-early", "event_type": "error", "ts": "2026-05-13T06:00:00+0200", "data": {}},
+        {"id": "epoch-sec", "event_type": "error", "ts": base + 10.0, "data": {}},
+        {"id": "epoch-ms", "event_type": "error", "ts": int((base + 20) * 1000), "data": {}},
+    ]
+    matches = alert_evaluator.evaluate([rule], events, {})
+    assert len(matches) == 1
+    assert matches[0]["event"]["id"] == "epoch-ms"
+
+    now = _time.time()
+    sig_rule = _rule(
+        "r-sig-epoch",
+        type="stuck_session",
+        threshold=1,
+        window_minutes=30,
+        cooldown_sec=0,
+    )
+    stale_sig = {
+        "session_id": "s-stale",
+        "signature": "daemon_stuck",
+        "severity": "warning",
+        "last_seen": now - 7200,
+    }
+    fresh_sig = {
+        "session_id": "s-fresh",
+        "signature": "daemon_stuck",
+        "severity": "warning",
+        "last_seen": int((now - 60) * 1000),
+    }
+    assert alert_evaluator.evaluate([sig_rule], [], {}, loop_signals=[stale_sig]) == []
+    sig_matches = alert_evaluator.evaluate([sig_rule], [], {}, loop_signals=[stale_sig, fresh_sig])
+    assert len(sig_matches) == 1
+    assert sig_matches[0]["event"]["session_id"] == "s-fresh"

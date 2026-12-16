@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
           # Matches the publish path deliberately: a cache hit here would
@@ -692,7 +692,7 @@ jobs:
       # dashboard JS bundle died, stranding every user on the boot
       # overlay. `node --check` catches this in <1s. Required gate.
       - name: Setup Node (for JS syntax check)
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
       - name: Check JS syntax (all clawmetry/static/js/*.js)
@@ -1038,6 +1038,33 @@ jobs:
       - name: Module map rows are whole sentences
         run: python3 -m pytest tests/test_module_map_summaries_are_whole.py -q
 
+  # Native authority failures should report before the long general lint job.
+  # The complete cross-platform API matrix below remains mandatory.
+  quality-windows-native:
+    name: Windows quality authority (native)
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install locked test dependencies
+        run: pip install --require-hashes -r .github/requirements/ci-api-tests.txt
+      - name: Verify native owner creation and permissions
+        timeout-minutes: 3
+        run: >-
+          python -m pytest --noconftest
+          tests/test_quality_authority.py tests/test_quality_cli.py
+          -q --tb=short
+      - name: Record safe native ownership diagnostics
+        timeout-minutes: 1
+        run: >-
+          python -m pytest --noconftest tests/test_quality_authority.py
+          -q -s --tb=short -k native_windows_owner_creation_diagnostic
+
   # ── API tests across all 3 platforms ─────────────────────────────────────────────────────────────────────────────────────────
   api-tests:
     name: API Tests (${{ matrix.os }})
@@ -1106,6 +1133,30 @@ jobs:
         run: >-
           python3 -m pytest --noconftest
           tests/test_quality_signals_contract.py tests/test_quality_tool_correlation.py
+          -q --tb=short
+
+      - name: Quality OS-owner authority and daemon transport (native)
+        timeout-minutes: 3
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_authority.py
+          tests/test_quality_cli.py
+          tests/test_quality_pro_consumer.py
+          -q --tb=short
+
+      - name: Windows quality creation owner diagnostic
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_authority.py
+          -q -s --tb=short -k native_windows_owner_creation_diagnostic
+
+      - name: Pairing audit write retries (owned store)
+        timeout-minutes: 2
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_device_pairing_retry.py
           -q --tb=short
 
       - name: Assistant Windows process-tree cancellation
@@ -1307,6 +1358,14 @@ jobs:
             tests/test_session_live_state.py \
             tests/test_outcome_trend.py \
             tests/test_otel_export_sessions_shape.py \
+            tests/test_custom_run_contract.py \
+            tests/test_run_ingest_credentials.py \
+            tests/test_proxied_loopback_under_waitress.py \
+            tests/test_documented_api_examples.py \
+            tests/test_otel_exporter_backlog.py \
+            tests/test_otel_exporter_spans.py \
+            tests/test_otel_export.py \
+            tests/test_otel_pull_export_time.py \
             tests/test_query_contract_drift.py \
             tests/test_public_api_keys.py \
             tests/test_ingest_key.py \
@@ -1339,6 +1398,13 @@ jobs:
             tests/test_cost_basis_remaining_surfaces.py \
             tests/test_transcript_local_store.py \
             tests/test_interceptor_daemon_tail.py \
+            tests/test_sdk_activation_and_stats.py \
+            tests/test_sdk_usage_accounting.py \
+            tests/test_compatible_endpoint_capture.py \
+            tests/test_unknown_call_cost_is_not_zero.py \
+            tests/test_interceptor.py \
+            tests/test_track_source.py \
+            tests/test_track.py \
             tests/test_snapshot_transcripts_runtime_fair.py \
             tests/test_moat_perf_benchmark.py \
             tests/test_runtime_detection_snapshot.py \
@@ -1562,6 +1628,8 @@ jobs:
             tests/test_entitlement*.py \
             tests/test_entitlements*.py \
             tests/test_entitlement_has_capacity_batch.py \
+            tests/test_anomaly_detection_route_gates.py \
+            tests/test_cost_optimizer_route_gates.py \
             tests/test_required_tier_canonical.py \
             tests/test_tier_catalog.py \
             tests/test_tier_cli.py \
@@ -1948,25 +2016,38 @@ jobs:
         run: |
           pip install --require-hashes -r .github/requirements/ci-tests.txt
           pip install --require-hashes -r .github/requirements/ci-otel-extra.txt
+          pip install --require-hashes -r .github/requirements/ci-support-bot.txt
       - name: Assert the protobuf decoder is actually available
         run: |
           python3 -c "
           import dashboard
+          from importlib.metadata import version
+          import opentelemetry.sdk.trace
+          import opentelemetry.exporter.otlp.proto.http.trace_exporter
+          assert tuple(map(int, version('flask').split('.')[:2])) >= (3, 1)
           assert dashboard._HAS_OTEL_PROTO, (
               'otel extra did not import -- the suite below would silently skip')
           print('OTLP protobuf decoder present')
           "
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Node 20 accepts concatenated gzip, unlike browsers and WHATWG.
           # Fixed upstream: nodejs/node#58247; test the browser contract.
           node-version: "24.22.2"
+      - name: Require native browser crypto runtime
+        run: node -e "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)"
       - name: Run the OTLP receiver suite
         run: |
           python3 -m pytest \
             tests/test_otlp_daemon_free_intake.py \
             tests/test_otlp_trace_guard_redaction.py \
             tests/test_otlp_span_parity_sources_content.py \
+            tests/test_openinference_fidelity.py \
+            tests/test_openinference_storage.py \
+            tests/test_support_bot.py \
+            tests/test_quality_protocol.py \
+            tests/test_quality_protocol_browser.py \
+            tests/test_quality_sync.py \
             tests/test_otlp_logs.py \
             tests/test_genai_cache_semconv.py \
             tests/test_otlp_metrics_edge_cases.py \
@@ -2313,8 +2394,10 @@ jobs:
             tests/test_e2e_oss_all_tabs.py \
             tests/test_archive_compression_browser.py \
             tests/test_assistant_evidence_browser.py \
+            tests/test_quality_workspace_browser.py \
             tests/test_node_activity_browser.py \
             tests/test_trial_offer_browser.py \
+            tests/test_tracing_responsive.py \
             -v --tb=short -m 'not quarantine' \
             --junitxml=/tmp/junit-e2e-critical.xml
 
@@ -2536,6 +2619,10 @@ jobs:
           # `-e .` stays unpinned -- it is this repo's working tree, the code
           # under test. See that file's header for the boundary.
           pip install -e .
+      # Runs here, and with unittest, because this is the job that installs
+      # httpx and it has no pytest. Before the kill-switch: it needs no key.
+      - name: SDK capture accounts streamed usage through httpx
+        run: python -m unittest discover -s tests -p test_sdk_usage_accounting_httpx.py -v
       - name: Check kill-switch
         id: gate
         env:

@@ -102,6 +102,14 @@ def _arg(required: bool = False, **extra) -> dict:
 
 
 QUERY_CONTRACT: dict = {
+    "quality_review": {
+        "status": STATUS_LIVE,
+        "args": {"owner_id":_arg(required=True),"node_id":_arg(required=True),"generation":_arg(required=True),
+                 "app_id":_arg(required=True),"operation":_arg(default="capabilities"),"id":_arg(),
+                 "cursor":_arg(),"version":_arg(),"format":_arg(),"limit":_arg(default=50,lo=1,hi=100)},
+        "trust": TRUST_E2E,"scope":SCOPE_CONTENT,"backing":"query_quality_review",
+        "doc":"quality_review/1: bounded owner-scoped feedback and dataset reads. No commands.",
+    },
     "error_groups": {
         "status": STATUS_LIVE,
         "args": {"node_id": _arg(), "runtime": _arg(), "session_id": _arg(),
@@ -329,7 +337,7 @@ QUERY_CONTRACT: dict = {
         "trust": TRUST_E2E,
         "scope": SCOPE_TRACES,
         "backing": "query_external_calls",
-        "doc": "External (non-LLM) API calls captured by the interceptor.",
+        "doc": "Outbound API calls captured by the interceptor, model calls included. A null cost_usd means no price is known, not zero.",
     },
     "search": {
         "status": STATUS_LIVE,

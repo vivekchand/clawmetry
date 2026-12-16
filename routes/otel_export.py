@@ -38,6 +38,7 @@ import logging
 from flask import Blueprint, jsonify, request
 
 from clawmetry._gate import gate
+from clawmetry.otlp_time import to_unix_nano
 
 logger = logging.getLogger("clawmetry.routes.otel_export")
 
@@ -51,11 +52,8 @@ _WINDOW_SECS = {"1h": 3600, "1d": 86400, "24h": 86400,
 
 def _event_to_log_record(ev: dict) -> dict:
     """Map a ClawMetry event row to an OTLP LogRecord (JSON)."""
-    ts = ev.get("ts") or ev.get("timestamp") or 0
-    try:
-        ts_ns = str(int(float(ts) * 1_000_000_000))
-    except Exception:
-        ts_ns = "0"
+    nanos = to_unix_nano(ev.get("ts")) or to_unix_nano(ev.get("timestamp"))
+    ts_ns = str(nanos) if nanos else "0"
     event_type = str(ev.get("event_type") or ev.get("type") or "event")
     body = event_type
     role = ev.get("role") or ev.get("data", {}).get("role") if isinstance(ev.get("data"), dict) else ev.get("role")
@@ -80,6 +78,9 @@ def _event_to_log_record(ev: dict) -> dict:
     _add("model", ev.get("model"))
     _add("agent_type", _runtime_of(ev.get("agent_type"), ev.get("session_id")))
     _add("runtime", _runtime_of(ev.get("agent_type"), ev.get("session_id")))
+    if not nanos:
+        # OTLP reads 0 as "unknown"; say so, or the record looks dated 1970.
+        _add("clawmetry.time_unknown", True)
 
     return {
         "timeUnixNano": ts_ns,
@@ -154,15 +155,8 @@ def _session_to_log_record(row: dict) -> dict:
     ClawMetry would be.
     """
     ts = row.get("last_active_at") or row.get("ended_at") or row.get("started_at")
-    ts_ns = "0"
-    if ts:
-        from datetime import datetime
-
-        try:
-            t = str(ts).strip().replace("Z", "+00:00")
-            ts_ns = str(int(datetime.fromisoformat(t).timestamp() * 1_000_000_000))
-        except (ValueError, OverflowError, OSError):
-            ts_ns = "0"
+    nanos = to_unix_nano(ts)
+    ts_ns = str(nanos) if nanos else "0"
 
     outcome = str(row.get("outcome") or "") or "unknown"
     sev_num, sev_text = _OUTCOME_SEVERITY.get(outcome, (9, "INFO"))
@@ -211,6 +205,8 @@ def _session_to_log_record(row: dict) -> dict:
         _add("duration_sec", dur)
     _add("started_at", row.get("started_at"))
     _add("ended_at", row.get("ended_at") or row.get("last_active_at"))
+    if not nanos:
+        _add("clawmetry.time_unknown", True)
 
     return {
         "timeUnixNano": ts_ns,
@@ -267,8 +263,15 @@ def _fetch_events(limit: int) -> list[dict]:
         from routes.local_query import _dispatch
 
         body = _dispatch("events", {"limit": limit})
-        evs = body.get("events") if isinstance(body, dict) else None
-        return evs if isinstance(evs, list) else []
+        if not isinstance(body, dict):
+            return []
+        # The dispatcher answers ``{"rows": [...]}``. Reading only the older
+        # ``events`` key exported an empty stream on every install.
+        for key in ("rows", "events"):
+            evs = body.get(key)
+            if isinstance(evs, list):
+                return evs
+        return []
     except Exception as exc:
         logger.warning("otel_export: event fetch failed: %s", exc)
         return []

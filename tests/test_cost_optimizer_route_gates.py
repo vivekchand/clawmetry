@@ -1,7 +1,7 @@
 """Enforce/grace-mode contract tests for the ``bp_config`` cost-optimizer
 endpoints in ``routes/infra.py``.
 
-``cost_optimizer`` is a Pro-only feature (see ``PRO_ONLY_FEATURES`` in
+``cost_optimizer`` is a Starter feature (see ``STARTER_FEATURES`` in
 ``clawmetry/entitlements.py``). Both public cost-optimizer JSON endpoints
 implement it, so they both wear the ``@gate("cost_optimizer")`` decorator:
 
@@ -16,7 +16,7 @@ silently drop the gate:
 
   1. Enforce mode: each endpoint returns the shared 402 ``upgrade_required``
      envelope with ``feature="cost_optimizer"`` and
-     ``required_tier=TIER_CLOUD_PRO``. Because the gate check fires before
+     ``required_tier=TIER_CLOUD_STARTER``. Because the gate check fires before
      any handler code runs, the 402 short-circuits before the DuckDB /
      ``dashboard.py`` helpers are even touched — no ``dashboard`` stub
      is needed for the enforce path.
@@ -50,7 +50,7 @@ from flask import Flask
 @pytest.fixture
 def enforce(monkeypatch, tmp_path):
     """OSS install under ``CLAWMETRY_ENFORCE=1`` — the tier is oss and
-    ``cost_optimizer`` (a Pro-only feature) is NOT allowed."""
+    ``cost_optimizer`` (a Starter feature) is NOT allowed."""
     monkeypatch.setenv("CLAWMETRY_ENFORCE", "1")
     monkeypatch.setenv("HOME", str(tmp_path))
     import clawmetry.entitlements as e
@@ -166,10 +166,10 @@ def test_cost_optimizer_endpoint_returns_402_when_enforced(enforce, path):
         body = r.get_json()
         assert body["error"] == "upgrade_required"
         assert body["feature"] == "cost_optimizer"
-        # Pro-only feature — required_tier must be TIER_CLOUD_PRO so the
-        # paywall CTA routes users to the right plan (not Starter, not
+        # Starter feature — required_tier must be TIER_CLOUD_STARTER so the
+        # paywall CTA routes users to the right plan (not Pro, not
         # Enterprise).
-        assert body["required_tier"] == enforce.TIER_CLOUD_PRO
+        assert body["required_tier"] == enforce.TIER_CLOUD_STARTER
         # ``tier`` reflects the caller's current tier so the UI can render
         # the delta ("you have X, upgrade to Y"). On an OSS install with
         # no license, this is TIER_OSS.

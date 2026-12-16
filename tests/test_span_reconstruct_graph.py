@@ -345,3 +345,131 @@ def test_openclaw_spawn_gets_child_agent_id_and_real_edge(store):
     assert {"openclaw:main", "openclaw:coder", "openclaw:subagent"} <= ids
     assert {"from": "openclaw:main", "to": "openclaw:coder"} in graph["edges"]
     assert {"from": "openclaw:main", "to": "openclaw:subagent"} in graph["edges"]
+
+
+def test_namespaced_parent_id_does_not_double_prefix_and_preserves_dedupe(store):
+    child = _child_session()
+    child.parent_id = f"{RT}:{PARENT_ID}"
+    parent_spans = build_family_spans(RT, _parent_session(), _parent_events())
+    child_spans = build_family_spans(RT, child, [])
+    spawn = build_subagent_spawn_span(RT, child)
+    assert spawn is not None
+
+    task_spawn = [sp for sp in parent_spans if sp["name"] == "agent.spawn"][0]
+    assert spawn["session_id"] == f"{RT}:{PARENT_ID}"
+    assert spawn["span_id"] == task_spawn["span_id"]
+    assert spawn["parent_span_id"] == session_span_id(RT, f"{RT}:{PARENT_ID}")
+    assert child_spans[0]["parent_span_id"] == spawn["span_id"]
+    assert child_spans[0]["attributes"]["subagent.parent_session_id"] == f"{RT}:{PARENT_ID}"
+
+    # Whitespace-only parent_id is treated as a root session, not a subagent.
+    blank_parent = _parent_session()
+    blank_parent.parent_id = "   "
+    assert build_subagent_spawn_span(RT, blank_parent) is None
+    assert build_family_spans(RT, blank_parent, [])[0]["agent_id"] == "main"
+
+    for sp in parent_spans + child_spans + [spawn]:
+        store.ingest_span(sp)
+    store.flush()
+    graph = store.query_agent_graph(runtime=RT)
+    assert {"from": f"{RT}:main", "to": f"{RT}:researcher"} in graph["edges"]
+
+
+def test_truncation_counter_ignores_skipped_non_emittable_events():
+    events = [
+        Event(agent=RT, session_id=PARENT_ID, id=f"t{i}", type="tool_call",
+              ts=T0 + i, tool_name="Read")
+        for i in range(5)
+    ]
+    # Non-emittable events arriving after max_spans=5 is reached must not count as truncated.
+    events.extend([
+        Event(agent=RT, session_id=PARENT_ID, id="r1", type="tool_result", ts=T0 + 10),
+        Event(agent=RT, session_id=PARENT_ID, id="c1", type="compaction", ts=T0 + 11),
+        Event(agent=RT, session_id=PARENT_ID, id="u1", type="message", ts=T0 + 12, content="ok"),
+    ])
+    spans = build_family_spans(RT, _parent_session(), events, max_spans=5)
+    root = spans[0]
+    assert "spans.truncated" not in root["attributes"]
+
+    # Adding 2 real emittable events past the cap records spans.truncated == 2.
+    events.extend([
+        Event(agent=RT, session_id=PARENT_ID, id="th1", type="thinking", ts=T0 + 13),
+        Event(agent=RT, session_id=PARENT_ID, id="er1", type="error", ts=T0 + 14, content="boom"),
+    ])
+    spans2 = build_family_spans(RT, _parent_session(), events, max_spans=5)
+    assert spans2[0]["attributes"]["spans.truncated"] == 2
+
+
+def test_llm_call_extracts_nested_usage_and_rejects_bool_and_nonfinite_numbers():
+    sess = Session(
+        agent=RT, id=PARENT_ID, model="claude-opus-4",
+        started_at=T0, ended_at=float("inf"),
+        total_tokens=True, input_tokens=True, output_tokens=float("inf"),
+        cost_usd=float("inf"),
+    )
+    events = [
+        # Nested extra.usage must populate tokens_input/tokens_output/token_count/cost_usd.
+        Event(agent=RT, session_id=PARENT_ID, id="u_nested", type="message",
+              ts=T0 + 1, role="assistant",
+              extra={"usage": {"input_tokens": 120, "output_tokens": 45, "cost_usd": 0.03}}),
+        # Empty / zero usage dict must not emit an empty llm.call span.
+        Event(agent=RT, session_id=PARENT_ID, id="u_zero", type="message",
+              ts=T0 + 2, role="assistant",
+              extra={"usage": {"input_tokens": 0, "output_tokens": 0}}),
+        # Non-finite tokens must not raise OverflowError.
+        Event(agent=RT, session_id=PARENT_ID, id="u_bad", type="message",
+              ts=float("inf"), role="assistant", tokens=float("inf"),
+              extra={"inputTokens": True, "costUsd": True}),
+    ]
+    spans = build_family_spans(RT, sess, events)
+    root = spans[0]
+    assert root["end_ts"] is None
+    assert root["cost_usd"] is None
+    assert root["tokens_input"] is None
+    assert root["tokens_output"] is None
+    assert root["token_count"] is None
+
+    llms = [sp for sp in spans if sp["name"].startswith("llm.call")]
+    assert len(llms) == 1
+    assert llms[0]["tokens_input"] == 120
+    assert llms[0]["tokens_output"] == 45
+    assert llms[0]["token_count"] == 165
+    assert llms[0]["cost_usd"] == pytest.approx(0.03)
+
+
+def test_parallel_and_mixed_task_tool_calls_emit_each_spawn_with_real_tool_use_id():
+    events = [
+        Event(
+            agent=RT, session_id=PARENT_ID, id="e_multi", type="tool_call",
+            ts=T0 + 3, role="assistant", tool_name="Task",
+            tool_calls=[
+                {"id": "tu_read", "name": "Read", "input": {"file_path": "/tmp/a"}},
+                {"id": "tu_spawn_1", "name": "Task", "input": {"subagent_type": "researcher"}},
+                {"id": "tu_spawn_2", "name": "Task", "input": {"subagent_type": "  reviewer  "}},
+            ],
+        ),
+    ]
+    spans = build_family_spans(RT, _parent_session(), events)
+    spawns = [sp for sp in spans if sp["name"] == "agent.spawn"]
+    assert len(spawns) == 2
+    by_label = {sp["agent_id"]: sp for sp in spawns}
+    assert set(by_label) == {"researcher", "reviewer"}
+    assert by_label["researcher"]["attributes"]["tool_use_id"] == "tu_spawn_1"
+    assert by_label["reviewer"]["attributes"]["tool_use_id"] == "tu_spawn_2"
+
+
+def test_malformed_events_and_whitespace_labels_do_not_crash():
+    child = _child_session()
+    child.extra = {"agentType": "   ", "agentFile": "  helper-bot  "}
+    assert build_family_spans(RT, child, [])[0]["agent_id"] == "helper-bot"
+
+    bad_events = [
+        None,
+        {"type": "tool_call", "tool_name": "Task", "tool_calls": 123, "ts": T0 + 1},
+        {"type": "tool_call", "tool_name": "Bash", "ts": T0 + 2},
+    ]
+    spans = build_family_spans(RT, _parent_session(), bad_events)
+    names = [sp["name"] for sp in spans]
+    assert "session" in names
+    assert "agent.spawn" in names
+    assert "tool.Bash" in names

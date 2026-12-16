@@ -541,3 +541,98 @@ def test_routing_advisor_never_500s_on_store_failure(monkeypatch):
     assert body["node"]["suggestions"] == []
     assert body["node"]["potential_monthly_usd"] == 0.0
     assert body["byRuntime"] == {}
+
+
+def test_days_handles_infinity_nan_and_bool_without_raising():
+    for bad in (float("inf"), float("-inf"), float("nan"), True, False, 0, -7):
+        out = build_efficiency_slice([], days=bad)  # type: ignore[arg-type]
+        assert out["window_days"] == 30
+        assert out["insufficient_data"] is True
+
+
+def test_bool_fields_are_rejected_and_not_coerced_to_one():
+    rows = [{
+        "runtime": "claude_code",
+        "model": "claude-sonnet-4",
+        "tokens_in": True,
+        "tokens_out": True,
+        "cache_read": True,
+        "cache_write": True,
+        "cost_usd": True,
+        "calls": True,
+        "days_with_data": True,
+    }]
+    out = build_efficiency_slice(rows, days=30)
+    m = out["metrics"]
+    assert m["tokens_in"] == 0
+    assert m["tokens_out"] == 0
+    assert m["cache_read"] == 0
+    assert m["cache_write"] == 0
+    assert m["calls"] == 0
+    assert m["window_cost_usd"] == 0.0
+    assert m["days_with_data"] == 0
+    assert out["projected_monthly_cost_usd"] == 0.0
+
+
+def test_whitespace_runtime_and_padded_model_are_normalized():
+    model = "claude-opus-4-5"
+    rows = [
+        _row(runtime="   ", model=f" {model} ", tokens_in=200_000,
+             tokens_out=2_500, cost_usd=3.5, calls=10),
+        _row(runtime="openclaw", model=model, tokens_in=200_000,
+             tokens_out=2_500, cost_usd=3.5, calls=10),
+    ]
+    out = build_efficiency_slice(rows, days=30)
+    assert set(out["byRuntime"]) == {"openclaw"}
+    acts = [a for a in out["actions"] if a["id"] == "model_downgrade"]
+    assert len(acts) == 1
+    assert acts[0]["model"] == model
+    assert acts[0]["data"]["calls"] == 20
+
+
+def test_days_with_data_is_clamped_to_window_days():
+    rows = [_row(tokens_in=50_000, tokens_out=1_000, cost_usd=7.0,
+                 calls=15, days_with_data=999)]
+    out = build_efficiency_slice(rows, days=7)
+    assert out["metrics"]["days_with_data"] == 7
+    assert out["projected_monthly_cost_usd"] == pytest.approx(7.0 * 30.0 / 7.0, rel=1e-6)
+
+
+def test_zero_rounded_actions_unpriced_downgrade_and_warm_model_order(monkeypatch):
+    # Tiny window cost scaled by the 0.9 cap rounds to $0.000000 at 6dp
+    # and must not emit a $0 action.
+    tiny = [_row(model="claude-sonnet-4", cache_write=100_000, cache_read=0,
+                 cost_usd=1e-7, calls=10, days_with_data=30)]
+    out_tiny = build_efficiency_slice(tiny, days=30)
+    assert out_tiny["actions"] == []
+
+    # Unpriced downgrade target returning (0.0, 0.0) must not claim 100% savings.
+    import clawmetry.efficiency as eff_mod
+    real_rates = eff_mod._rates_for
+    model = "claude-opus-4-5"
+    target = downgrade_model_name(model, default_auto_downgrade_map())
+    assert target
+    monkeypatch.setattr(
+        eff_mod, "_rates_for",
+        lambda m: (0.0, 0.0) if m == target else real_rates(m),
+    )
+    out_unpriced = build_efficiency_slice(
+        [_row(model=model, tokens_in=400_000, tokens_out=2_000,
+              cost_usd=5.0, calls=25)],
+        days=30,
+    )
+    assert not [a for a in out_unpriced["actions"] if a["id"] == "model_downgrade"]
+    monkeypatch.setattr(eff_mod, "_rates_for", real_rates)
+
+    # cache_warm models list is sorted largest waste first.
+    rows_warm = [
+        _row(model="claude-sonnet-4", cache_write=50_000, cache_read=0,
+             cost_usd=5.0, calls=10),
+        _row(model="claude-opus-4-5", cache_write=200_000, cache_read=0,
+             cost_usd=15.0, calls=10),
+    ]
+    out_warm = build_efficiency_slice(rows_warm, days=30)
+    warm = next(a for a in out_warm["actions"] if a["id"] == "cache_warm")
+    wastes = [m["wasted_window_usd"] for m in warm["data"]["models"]]
+    assert wastes == sorted(wastes, reverse=True)
+    assert warm["data"]["models"][0]["model"] == "claude-opus-4-5"

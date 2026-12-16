@@ -298,13 +298,13 @@ def test_capture_decodes_after_releasing_writer_lock(store,monkeypatch):
 def test_many_small_compressed_fields_have_a_running_expansion_budget():
     import json
     import tracemalloc
-    from clawmetry.application_archive_capture import decode,FIELDS
+    from clawmetry.application_archive_capture import decode,FIELDS,BLOBS
     from clawmetry.ccr import compress
     raw=json.dumps('\U0001f600'*8180,ensure_ascii=False).encode()
     packed=compress(raw,force=True)
     headers={key:None for key in FIELDS}
     headers.update(trace_id='trace',agent_type='app',name='recorded',start_ts=100.,end_ts=101.)
-    rows=[tuple({**headers,'span_id':str(i)}[key] for key in FIELDS)+(packed,)*5+(False,)*5 for i in range(128)]
+    rows=[tuple({**headers,'span_id':str(i)}[key] for key in FIELDS)+(packed,)*len(BLOBS)+(False,)*len(BLOBS) for i in range(128)]
     captured=[{'change':{'agent_type':'app','trace_id':'trace','position':1},'summary':None,'rows':rows,'truncated':False}]
     tracemalloc.start()
     try:

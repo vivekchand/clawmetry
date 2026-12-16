@@ -598,3 +598,204 @@ def test_agentops_routes_validate_strings_window_case_and_list_shape(monkeypatch
     sc = c.get("/api/agentops/scorecard?window=%2015M%20").get_json()
     assert sc["window_minutes"] == 15
     assert seen["query_session_quality_window"] == {"window_minutes": 15}
+
+
+def _sla_app(monkeypatch, tmp_path, fail_on=None):
+    import sqlite3
+    import threading
+    from types import SimpleNamespace
+    import routes.sla as sla
+
+    db_path = tmp_path / "fleet.db"
+    opened = []
+
+    class _TrackingConn:
+        def __init__(self, conn):
+            self._conn = conn
+            self.closed = False
+
+        def execute(self, sql, params=()):
+            if fail_on and fail_on in sql:
+                raise sqlite3.OperationalError("simulated db failure")
+            return self._conn.execute(sql, params)
+
+        def commit(self):
+            return self._conn.commit()
+
+        def close(self):
+            self.closed = True
+            return self._conn.close()
+
+    def fake_db():
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        wrapped = _TrackingConn(conn)
+        opened.append(wrapped)
+        return wrapped
+
+    monkeypatch.setitem(
+        sys.modules,
+        "dashboard",
+        SimpleNamespace(_fleet_db=fake_db, _fleet_db_lock=threading.Lock()),
+    )
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    app.register_blueprint(sla.bp_sla)
+    return app.test_client(), opened
+
+
+def test_sla_policies_post_validates_payload_and_closes_db(monkeypatch, tmp_path):
+    c, opened = _sla_app(monkeypatch, tmp_path)
+
+    bad_payloads = [
+        [1, 2],
+        {"metric": "p95_completion_sec", "threshold": True},
+        {"metric": "p95_completion_sec", "threshold": "nan"},
+        {"metric": "p95_completion_sec", "threshold": "inf"},
+        {"metric": "p95_completion_sec", "threshold": 0},
+        {"metric": "p95_completion_sec", "threshold": -5},
+        {"metric": "p95_completion_sec", "threshold": 30, "window_sec": "bad"},
+        {"metric": "p95_completion_sec", "threshold": 30, "window_sec": True},
+        {"metric": "p95_completion_sec", "threshold": 30, "window_sec": 0},
+        {"metric": "p95_completion_sec", "threshold": 30, "window_sec": -60},
+        {"metric": "p95_completion_sec", "threshold": 30, "window_sec": 1.5},
+        {"metric": "p95_completion_sec", "threshold": 30, "enabled": "maybe"},
+        {"metric": "p95_completion_sec", "threshold": 30, "enabled": 2},
+        {"metric": "p95_completion_sec", "threshold": 30, "name": 123},
+        {"metric": "p95_completion_sec", "threshold": 30, "agent_id": ["codex"]},
+    ]
+    for payload in bad_payloads:
+        resp = c.post("/api/sla/policies", json=payload)
+        assert resp.status_code == 400, payload
+        err = resp.get_json()["error"]
+        assert "\u2014" not in err and "--" not in err
+
+    created = c.post(
+        "/api/sla/policies",
+        json={
+            "metric": "p95_completion_sec",
+            "threshold": 30,
+            "window_sec": "120",
+            "name": "   ",
+            "agent_id": "  codex  ",
+            "enabled": "false",
+        },
+    )
+    assert created.status_code == 201
+    pid1 = created.get_json()["id"]
+
+    created2 = c.post(
+        "/api/sla/policies",
+        json={
+            "metric": "error_rate_pct",
+            "threshold": 5.0,
+            "window_sec": 30,
+            "agent_id": "   ",
+        },
+    )
+    assert created2.status_code == 201
+    pid2 = created2.get_json()["id"]
+
+    policies = c.get("/api/sla/policies").get_json()["policies"]
+    by_id = {p["id"]: p for p in policies}
+    assert by_id[pid1]["name"] == "p95_completion_sec"
+    assert by_id[pid1]["window_sec"] == 120
+    assert by_id[pid1]["agent_id"] == "codex"
+    assert by_id[pid1]["enabled"] == 0
+    assert by_id[pid2]["window_sec"] == 60
+    assert by_id[pid2]["agent_id"] is None
+    assert by_id[pid2]["enabled"] == 1
+
+    assert c.delete(f"/api/sla/policies/{pid1}").status_code == 200
+    assert c.delete("/api/sla/policies/missing").status_code == 404
+    assert opened and all(conn.closed for conn in opened)
+
+    import sqlite3
+    fail_client, fail_opened = _sla_app(monkeypatch, tmp_path, fail_on="INSERT INTO sla_policies")
+    with pytest.raises(sqlite3.OperationalError):
+        fail_client.post("/api/sla/policies", json={"metric": "p95_completion_sec", "threshold": 30})
+    assert len(fail_opened) == 1 and fail_opened[0].closed is True
+
+
+def test_sla_metric_from_slice_rejects_malformed_and_negative_values():
+    from routes.sla import metric_from_slice
+
+    for bad in (True, False, "n/a", float("nan"), float("inf"), -1.0):
+        assert metric_from_slice("p95_completion_sec", {"session_duration_p95_sec": bad}) is None
+        assert metric_from_slice("error_rate_pct", {"tool_error_rate": bad}) is None
+    assert metric_from_slice("p95_completion_sec", {"session_duration_p95_sec": 0.0}) == 0.0
+    assert metric_from_slice("error_rate_pct", {"tool_error_rate": 0.0}) == 0.0
+
+    for bad_slice in (
+        {"classified_total": True, "window_spend_usd": 10.0},
+        {"classified_total": -2, "window_spend_usd": 10.0},
+        {"classified_total": "bad", "window_spend_usd": 10.0},
+        {"classified_total": 4, "window_spend_usd": float("nan")},
+        {"classified_total": 4, "window_spend_usd": float("inf")},
+        {"classified_total": 4, "window_spend_usd": -2.0},
+        {"classified_total": 4, "window_spend_usd": True},
+    ):
+        assert metric_from_slice("cost_per_session_usd", bad_slice) is None, bad_slice
+    assert metric_from_slice("cost_per_session_usd", {"classified_total": 4}) == 0.0
+
+
+def test_sla_statuses_memoizes_quality_slice_and_guards_corrupt_rows(monkeypatch):
+    import routes.sla as sla
+
+    monkeypatch.setattr(sla, "_enabled_policies", lambda: [
+        {"id": "p1", "name": "Fast", "metric": "p95_completion_sec", "threshold": 30.0,
+         "window_sec": 3600, "agent_id": "Codex"},
+        {"id": "p2", "name": "Err", "metric": "error_rate_pct", "threshold": 10.0,
+         "window_sec": 3600, "agent_id": " codex "},
+        {"id": "p3", "name": "Cost", "metric": "cost_per_session_usd", "threshold": 2.0,
+         "window_sec": 900, "agent_id": None},
+        {"id": "p4", "name": "NanThresh", "metric": "p95_completion_sec", "threshold": float("nan"),
+         "window_sec": 900, "agent_id": "   "},
+        {"id": "p5", "name": "NullThresh", "metric": "p95_completion_sec", "threshold": None,
+         "window_sec": 900, "agent_id": ""},
+    ])
+    calls = []
+
+    def fake_slice(window_sec, runtime):
+        calls.append((window_sec, runtime))
+        return {
+            "session_duration_p95_sec": 45.0,
+            "tool_error_rate": 0.05,
+            "window_spend_usd": 6.0,
+            "classified_total": 4,
+        }
+
+    monkeypatch.setattr(sla, "_quality_slice", fake_slice)
+    statuses = sla.sla_statuses()
+    assert len(calls) == 2
+    assert [s["colour"] for s in statuses] == ["red", "green", "green", "unknown", "unknown"]
+    assert statuses[3]["threshold"] is None
+    assert statuses[4]["threshold"] is None
+
+
+def test_sla_breach_message_and_quality_slice_handle_blank_agent_and_bad_window(monkeypatch):
+    import routes.local_query as lq
+    import routes.sla as sla
+
+    seen = {}
+
+    def fake_daemon(method, **kw):
+        seen["method"] = method
+        seen["kw"] = kw
+        return {"session_duration_p95_sec": 12.0}
+
+    monkeypatch.setattr(lq, "local_store_via_daemon", fake_daemon)
+    assert sla._quality_slice("bad", "   ") == {"session_duration_p95_sec": 12.0}
+    assert seen == {"method": "query_session_quality_window", "kw": {"window_minutes": 60}}
+
+    msg = sla.breach_message({
+        "name": "Slow",
+        "metric": "p95_completion_sec",
+        "actual": 90.0,
+        "threshold": 60.0,
+        "window_sec": "bad",
+        "agent_id": "   ",
+    })
+    assert " on " not in msg
+    assert "over the last 60 min" in msg
+    assert "\u2014" not in msg and "--" not in msg

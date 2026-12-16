@@ -29,6 +29,9 @@ from pathlib import Path
 from typing import Any
 import re
 
+from clawmetry import interceptor_stats as _stats
+from clawmetry import interceptor_usage as _usage
+
 # ── Config ─────────────────────────────────────────────────────────────────────
 
 # LLM provider URL patterns to intercept
@@ -163,16 +166,89 @@ def _estimate_cost(
             input_tokens * best_prices["input"] + output_tokens * best_prices["output"]
         ) / 1_000_000
         return round(cost, 8)
-    # Fall back to the canonical multi-provider table so a real out-loop call is
-    # never silently $0 just because this small table predates the model
-    # (gpt-4.1/5, o3/o4, gemini-2.5, grok, …). providers_pricing infers the
-    # provider from the model and returns a conservative non-zero estimate.
+    # Fall back to the canonical multi-provider table for a model this small
+    # table predates (gpt-4.1/5, o3/o4, gemini-2.5, grok, …). A model that
+    # table cannot place either is left unpriced, not given its generic rate.
     try:
         from clawmetry.providers_pricing import estimate_event_cost_usd as _pp_cost
+        if _is_generic_rate(model):
+            return None
         c = _pp_cost(model, input_tokens, output_tokens)
         return round(c, 8) if c and c > 0 else None
     except Exception:
         return None
+
+
+def _is_generic_rate(model: str) -> bool:
+    """True when the canonical table can place neither this model nor, from
+    its name, a provider for it, and would apply its generic rate. That figure
+    is unrelated to what the call cost, so the call is left unpriced.
+
+    Asked of the model name alone on purpose: the answer must not depend on
+    whether the reply happened to report cache counters."""
+    try:
+        from clawmetry.providers_pricing import provider_for_model, rate_basis
+        prov = (provider_for_model(model) or "").strip().lower()
+        return rate_basis(prov, model)[2] == "unknown_default"
+    except Exception:
+        return True  # cannot tell what backs the rate: do not present one
+
+
+def _estimate_cost_with_cache(
+    model: str, provider: str, input_tokens: int, output_tokens: int,
+    cache_read_tokens: int, cache_write_tokens: int,
+) -> float | None:
+    """Cost of a call that reported cache counters. The canonical table knows
+    each provider's cache terms; the small table above does not."""
+    try:
+        from clawmetry.providers_pricing import estimate_event_cost_usd as _pp_cost
+        priced_as = provider if provider in ("anthropic", "openai", "azure-openai") else ""
+        if provider == "openrouter":
+            # OpenRouter reports the OpenAI shape for every model: cached
+            # tokens are inside the prompt count. The table prices an
+            # Anthropic model with cache counts on top of input, so take
+            # them out of input first or they are charged twice.
+            from clawmetry.providers_pricing import provider_for_model
+            if (provider_for_model(model) or "").strip().lower() == "anthropic":
+                input_tokens = max(
+                    int(input_tokens) - int(cache_read_tokens) - int(cache_write_tokens), 0)
+        if _is_generic_rate(model):
+            return None
+        c = _pp_cost(model, input_tokens, output_tokens,
+                     cache_read_tokens, cache_write_tokens, provider=priced_as)
+        return round(c, 8) if c and c > 0 else None
+    except Exception:
+        return None
+
+
+def _record_llm_call(
+    provider: str, url: str, model: str | None, latency_ms: float,
+    status_code: int, library: str, usage: dict[str, Any],
+    streamed: bool = False, stream_complete: bool = True,
+) -> None:
+    _write_event(_build_event(
+        provider=provider, url=url, model=model,
+        input_tokens=usage["input_tokens"],
+        output_tokens=usage["output_tokens"],
+        reasoning_tokens=usage["reasoning_tokens"],
+        cache_read_tokens=usage["cache_read_tokens"],
+        cache_write_tokens=usage["cache_write_tokens"],
+        usage_reported=bool(usage["reported"]),
+        latency_ms=latency_ms, status_code=status_code, library=library,
+        streamed=streamed, stream_complete=stream_complete,
+    ))
+
+
+def _stream_recorder(provider, url, model, latency_ms, status_code, library):
+    """A recorder that writes the call once its stream ends."""
+    from clawmetry.interceptor_stream import Recorder
+
+    def _done(usage, stream_model, complete):
+        _record_llm_call(provider, url, stream_model or model, latency_ms,
+                         status_code, library, usage,
+                         streamed=True, stream_complete=complete)
+
+    return Recorder(provider, _done)
 
 
 # ── URL detection ──────────────────────────────────────────────────────────────
@@ -188,7 +264,12 @@ def _is_llm_url(url: str) -> bool:
     # Azure OpenAI lives on a customer-named resource host (#5936), so it
     # cannot be a fixed pattern; the parser also requires the /openai/ path.
     from clawmetry.providers_pricing import parse_azure_openai_url
-    return parse_azure_openai_url(url) is not None
+    if parse_azure_openai_url(url) is not None:
+        return True
+    # An OpenAI-compatible endpoint on a host declared in the compatibility
+    # contract or named by the user (clawmetry/interceptor_endpoints.py).
+    from clawmetry import interceptor_endpoints
+    return interceptor_endpoints.match(url) is not None
 
 
 def _is_tts_url(url: str) -> bool:
@@ -246,6 +327,12 @@ def _detect_provider(url: str) -> str:
     from clawmetry.providers_pricing import parse_azure_openai_url
     if parse_azure_openai_url(url) is not None:
         return "azure-openai"
+    # Before the substring rules below: a host the contract names is that
+    # endpoint, even when its name or query happens to contain "openai.com".
+    from clawmetry import interceptor_endpoints
+    compatible = interceptor_endpoints.match(url)
+    if compatible is not None:
+        return compatible["provider"]
     if "anthropic.com" in url_lower:
         return "anthropic"
     if "openai.com" in url_lower:
@@ -338,39 +425,9 @@ def _extract_model_from_body(body_bytes: bytes, url: str) -> str | None:
     return None
 
 
-def _extract_tokens_from_response(body_bytes: bytes, provider: str) -> dict[str, int]:
-    """Extract input/output token counts from response body."""
-    result = {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
-    if not body_bytes:
-        return result
-    try:
-        body = json.loads(body_bytes.decode("utf-8", errors="replace"))
-
-        if provider == "anthropic":
-            usage = body.get("usage", {})
-            result["input_tokens"] = usage.get("input_tokens", 0)
-            result["output_tokens"] = usage.get("output_tokens", 0)
-            result["reasoning_tokens"] = int(
-                usage.get("thinking_tokens")
-                or usage.get("reasoning_tokens")
-                or usage.get("thinking_input_tokens")
-                or 0
-            )
-
-        elif provider in ("openai", "openrouter", "azure-openai"):
-            usage = body.get("usage", {})
-            result["input_tokens"] = usage.get("prompt_tokens", 0)
-            result["output_tokens"] = usage.get("completion_tokens", 0)
-
-        elif provider == "google":
-            # Gemini API response
-            meta = body.get("usageMetadata", {})
-            result["input_tokens"] = meta.get("promptTokenCount", 0)
-            result["output_tokens"] = meta.get("candidatesTokenCount", 0)
-
-    except Exception:
-        pass
-    return result
+def _extract_tokens_from_response(body_bytes: bytes, provider: str) -> dict[str, Any]:
+    """Token usage from a whole reply (see clawmetry/interceptor_usage.py)."""
+    return _usage.extract_usage_from_bytes(body_bytes, provider)
 
 
 def _extract_model_from_response(body_bytes: bytes, provider: str) -> str | None:
@@ -393,6 +450,13 @@ def _extract_model_from_response(body_bytes: bytes, provider: str) -> str | None
 def _write_event(event: dict[str, Any]) -> None:
     """Thread-safely append an event to the JSONL output file."""
     try:
+        # Streams nobody finished are parked by the garbage collector and
+        # written here, on an ordinary call path, never from a finalizer.
+        from clawmetry import interceptor_stream as _taps
+        _taps.drain_abandoned()
+    except Exception:
+        pass
+    try:
         out_file = _get_output_file()
         out_file.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(event, separators=(",", ":")) + "\n"
@@ -400,7 +464,9 @@ def _write_event(event: dict[str, Any]) -> None:
             with open(out_file, "a", encoding="utf-8") as f:
                 f.write(line)
     except Exception:
-        pass  # Never crash the host application
+        _stats.record_dropped()
+        return  # Never crash the host application
+    _stats.record(event)
 
 
 #: A module every LiteLLM proxy process has loaded, and a LiteLLM SDK call made
@@ -431,6 +497,11 @@ def _build_event(
     status_code: int,
     library: str,
     reasoning_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    usage_reported: bool = True,
+    streamed: bool = False,
+    stream_complete: bool = True,
 ) -> dict[str, Any]:
     """Build the event dict to write to JSONL."""
     azure = None
@@ -439,10 +510,24 @@ def _build_event(
         azure = parse_azure_openai_url(url)
     # An Azure deployment name says nothing about the model behind it, so with
     # no model reported there is no rate to estimate from (#5936).
-    cost = (
-        None if (azure is not None and not model)
-        else _estimate_cost(model or "", input_tokens, output_tokens)
-    )
+    from clawmetry import interceptor_endpoints
+    compatible = None if azure is not None else interceptor_endpoints.match(url)
+    if compatible is not None and provider != compatible["provider"]:
+        compatible = None  # the caller classified this call some other way
+    if azure is not None and not model:
+        cost = None
+    elif compatible is not None:
+        # Someone else's endpoint serving a model by name: the vendor's list
+        # price for that name is not this endpoint's price. Unknown, not zero.
+        cost = None
+    elif not usage_reported:
+        cost = None  # no usage from the provider: unknown, never zero
+    elif (cache_read_tokens or cache_write_tokens) and model:
+        cost = _estimate_cost_with_cache(
+            model, provider, input_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens)
+    else:
+        cost = _estimate_cost(model or "", input_tokens, output_tokens)
     event: dict[str, Any] = {
         "type": "llm_call",
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -461,6 +546,8 @@ def _build_event(
         event["endpoint_host"] = azure["resource"]
         if azure.get("deployment"):
             event["deployment"] = azure["deployment"]
+    if compatible is not None:
+        event["endpoint_host"] = compatible["host"]
     via_gateway = _inside_litellm_proxy()
     if via_gateway:
         # This process IS a LiteLLM proxy, so this call is the upstream leg of
@@ -476,6 +563,16 @@ def _build_event(
         event["cost_usd"] = cost
     if reasoning_tokens:
         event["reasoning_tokens"] = reasoning_tokens
+    if cache_read_tokens:
+        event["cache_read_tokens"] = cache_read_tokens
+    if cache_write_tokens:
+        event["cache_write_tokens"] = cache_write_tokens
+    if not usage_reported:
+        event["usage_reported"] = False
+    if streamed:
+        event["streamed"] = True
+        if not stream_complete:
+            event["stream_complete"] = False
     src = _get_source()
     if src:
         event["source"] = src
@@ -574,22 +671,23 @@ def _patch_httpx() -> bool:
             except Exception:
                 pass
 
+            if kwargs.get("stream", False):
+                # The caller owns this stream. Watch the bytes it pulls and
+                # record the call when it has finished with them.
+                recorder = _stream_recorder(
+                    provider, url, model, latency_ms, response.status_code, "httpx")
+                try:
+                    from clawmetry import interceptor_stream as _taps
+                    _taps.tap_httpx(response, recorder)
+                except Exception:
+                    recorder.finish(False)
+                return response
+
             tokens = _extract_tokens_from_response(resp_body, provider)
             resp_model = _extract_model_from_response(resp_body, provider)
-            final_model = resp_model or model
-
-            event = _build_event(
-                provider=provider,
-                url=url,
-                model=final_model,
-                input_tokens=tokens["input_tokens"],
-                output_tokens=tokens["output_tokens"],
-                reasoning_tokens=tokens["reasoning_tokens"],
-                latency_ms=latency_ms,
-                status_code=response.status_code,
-                library="httpx",
-            )
-            _write_event(event)
+            _record_llm_call(
+                provider, url, resp_model or model, latency_ms,
+                response.status_code, "httpx", tokens)
             return response
 
         httpx.Client.send = _intercepted_send  # type: ignore[method-assign]
@@ -652,22 +750,23 @@ def _patch_httpx() -> bool:
                 except Exception:
                     pass
 
+                if kwargs.get("stream", False):
+                    # The caller owns this stream. Watch the bytes it pulls and
+                    # record the call when it has finished with them.
+                    recorder = _stream_recorder(
+                        provider, url, model, latency_ms, response.status_code, "httpx.async")
+                    try:
+                        from clawmetry import interceptor_stream as _taps
+                        _taps.tap_httpx_async(response, recorder)
+                    except Exception:
+                        recorder.finish(False)
+                    return response
+
                 tokens = _extract_tokens_from_response(resp_body, provider)
                 resp_model = _extract_model_from_response(resp_body, provider)
-                final_model = resp_model or model
-
-                event = _build_event(
-                    provider=provider,
-                    url=url,
-                    model=final_model,
-                    input_tokens=tokens["input_tokens"],
-                    output_tokens=tokens["output_tokens"],
-                    reasoning_tokens=tokens["reasoning_tokens"],
-                    latency_ms=latency_ms,
-                    status_code=response.status_code,
-                    library="httpx.async",
-                )
-                _write_event(event)
+                _record_llm_call(
+                    provider, url, resp_model or model, latency_ms,
+                    response.status_code, "httpx.async", tokens)
                 return response
 
             httpx.AsyncClient.send = _intercepted_async_send  # type: ignore[method-assign]
@@ -761,22 +860,23 @@ def _patch_requests() -> bool:
             except Exception:
                 pass
 
+            if kwargs.get("stream", False):
+                # The caller owns this stream. Watch the bytes it pulls and
+                # record the call when it has finished with them.
+                recorder = _stream_recorder(
+                    provider, url, model, latency_ms, response.status_code, "requests")
+                try:
+                    from clawmetry import interceptor_stream as _taps
+                    _taps.tap_requests(response, recorder)
+                except Exception:
+                    recorder.finish(False)
+                return response
+
             tokens = _extract_tokens_from_response(resp_body, provider)
             resp_model = _extract_model_from_response(resp_body, provider)
-            final_model = resp_model or model
-
-            event = _build_event(
-                provider=provider,
-                url=url,
-                model=final_model,
-                input_tokens=tokens["input_tokens"],
-                output_tokens=tokens["output_tokens"],
-                reasoning_tokens=tokens["reasoning_tokens"],
-                latency_ms=latency_ms,
-                status_code=response.status_code,
-                library="requests",
-            )
-            _write_event(event)
+            _record_llm_call(
+                provider, url, resp_model or model, latency_ms,
+                response.status_code, "requests", tokens)
             return response
 
         requests.Session.send = _intercepted_session_send  # type: ignore[method-assign]
@@ -807,6 +907,16 @@ def activate() -> dict[str, bool]:
 def get_output_file() -> Path:
     """Return the path to the intercepted calls JSONL file."""
     return _get_output_file()
+
+
+def get_session_stats() -> dict[str, Any]:
+    """Calls, tokens and cost this process has captured and written."""
+    return _stats.snapshot()
+
+
+def reset_session_stats() -> None:
+    """Start the counters again from zero."""
+    _stats.reset()
 
 
 # ── Auto-activate on import ────────────────────────────────────────────────────

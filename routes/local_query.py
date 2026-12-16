@@ -288,6 +288,17 @@ def _coerce_args(shape: str, raw: dict) -> dict:
             "until":      raw.get("until"),
             "limit":      _safe_int(raw.get("limit"), default=200, lo=1, hi=2000),
         }
+    if shape == "quality_review":
+        from clawmetry.quality_bridge import READS, QualityRequestError
+        if not isinstance(raw,dict):
+            raise QualityRequestError("read_scope")
+        if not isinstance(raw.get("operation","capabilities"),str) or raw.get("operation","capabilities") not in READS:
+            raise QualityRequestError("reads_only")
+        for key in ("owner_id","node_id","generation","app_id"):
+            if not isinstance(raw.get(key),str) or not 1<=len(raw[key])<=256:
+                raise QualityRequestError("read_scope")
+        return {key:raw.get(key) for key in ("owner_id","node_id","generation","app_id","id","cursor","version","format")} | {
+            "operation":raw.get("operation","capabilities"),"limit":_safe_int(raw.get("limit"),default=50,lo=1,hi=100)}
     if shape == "application_history":
         # The store validates semantic bounds. Keep coercion transport-neutral.
         for required in ("agent_type", "since_ms", "until_ms"):
@@ -466,7 +477,7 @@ def _dispatch(shape: str, args: dict) -> dict:
     store = _store()
     if shape == "health":
         body = store.health()
-    elif shape in ("application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events", "replay_events"):
+    elif shape in ("quality_review", "application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events", "replay_events"):
         # These return a dict directly (nodes/edges/count for agent_graph,
         # rows/has_more/next_before_ts for transcript_page), not a list, so
         # pass them through like health rather than wrapping in {"rows": ...}.
@@ -612,6 +623,29 @@ def http_sessions():
         return jsonify(_dispatch("sessions", args))
     except Exception as e:
         return jsonify({"error": str(e)[:300]}), 500
+
+
+def _http_rollup(shape: str):
+    """GET for one of the daily rollup shapes of the query contract."""
+    try:
+        args = _coerce_args(shape, request.args.to_dict())
+        return jsonify(_dispatch(shape, args))
+    except Exception as e:
+        return jsonify({"error": str(e)[:300]}), 500
+
+
+@bp_local_query.route("/api/local/runtimes", methods=["GET"])
+def http_runtimes():
+    """Per-runtime daily activity and cost (the contract's ``runtimes`` shape).
+    The docs have always shown this URL; only ``POST /api/local/query``
+    served the shape, so the documented call returned the 404 page."""
+    return _http_rollup("runtimes")
+
+
+@bp_local_query.route("/api/local/models", methods=["GET"])
+def http_models():
+    """Per-model daily tokens and cost (the contract's ``models`` shape)."""
+    return _http_rollup("models")
 
 
 @bp_local_query.route("/api/local/aggregates", methods=["GET"])
@@ -773,6 +807,19 @@ def http_query():
     """
     body = request.get_json(silent=True) or {}
     shape = body.get("shape")
+    if shape == "quality_review":
+        from clawmetry.quality_auth import browser_context, AuthorityError, public_authority_message
+        from clawmetry.quality_bridge import daemon_request, request_error_message
+        try:
+            args=_coerce_args(shape,body.get("args") or {})
+            context=browser_context(request)
+            scope={key:args.pop(key) for key in ("owner_id","node_id","generation")}
+            operation=args.pop("operation")
+            return jsonify(daemon_request(operation,args,context,read=True,scope=scope))
+        except AuthorityError as exc:
+            return jsonify({"message":public_authority_message(exc)}),403
+        except ValueError as exc:
+            return jsonify({"message":request_error_message(exc)}),403
     if shape not in _SHAPES:
         return jsonify({"error": f"unknown shape: {shape!r}",
                         "allowed_shapes": sorted(_SHAPES.keys())}), 400
@@ -825,6 +872,14 @@ _DAEMON_METHODS = frozenset({
     "query_cohort_sessions",
     "query_similar_sessions",
     "query_events",
+    # Custom runtime ingest (clawmetry/custom_runs.py): the writes and the
+    # read-back behind /api/v1/runs/*, each answered from what is stored.
+    "custom_run_start",
+    "custom_run_append",
+    "custom_run_end",
+    "custom_run_get",
+    # Periodic OTLP exporter: ingest-ordered page, oldest first (P-021).
+    "query_events_ingest_page",
     "query_improve_candidates",
     # Same rows as query_events with the two bulk ``data`` keys dropped
     # (content / tool_calls). The Cost-tab roll-ups scan 20k-50k events and
@@ -1035,6 +1090,7 @@ _DAEMON_METHODS = frozenset({
     # Powers /api/local/traces + the cloud relay query.traces shape.
     "query_traces",
     "query_application_history",
+    "query_quality_review",
     # Foreign OTLP / OpenLLMetry apps (#2822 stamps agent_type from
     # service.name): a single GROUP BY agent_type rollup so the runtime
     # switcher + Agent Inventory surface a bring-your-own-agent app that only
@@ -1425,8 +1481,12 @@ def http_local_method(method: str):
     # keep in step with the private package's own ``OPERATIONS``, and a read
     # added there but not here was served without the daemon's private token.
     # A prefix fails closed: a new trace operation is gated the day it exists.
-    if method in {"query_node_activity", "query_node_activity_live", "set_node_activity_preferences", "review_node_activity_event",
-                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events"} or (
+    if method in {"query_quality_review", "query_node_activity", "query_node_activity_live", "set_node_activity_preferences", "review_node_activity_event",
+                  "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events",
+                  # Custom run writes: the ingest routes own authentication
+                  # and the entitlement gate, so this RPC must not be a way
+                  # around them from the dashboard port.
+                  "custom_run_start", "custom_run_append", "custom_run_end", "custom_run_get"} or (
             method == "robotics_query" and (operation.startswith("trace_")
                 or operation in {"guard_ack", "set_observation_only", "control_plane"})):
         # This Blueprint also exists on the dashboard. Its internal RPC route

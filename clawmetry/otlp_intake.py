@@ -33,6 +33,7 @@ that a reader would take to mean "a queue exists and is empty".
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from typing import Any
@@ -105,6 +106,18 @@ def mark_unstored(result: dict[str, Any], failure: str) -> None:
         result["failure"] = failure
 
 
+def _nonneg_int(value: Any) -> int:
+    """Coerce numeric OTLP counter values to non-negative ints, rejecting bools and non-finite floats."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def apply_batch_outcome(result: dict[str, Any], outcome: Any) -> None:
     """Fold what ``LocalStore.put_otlp_batch`` returned into ``result``.
 
@@ -117,21 +130,19 @@ def apply_batch_outcome(result: dict[str, Any], outcome: Any) -> None:
         mark_unstored(result, FAILURE_STORE_UNAVAILABLE)
         return
 
-    def _n(key: str) -> int:
-        try:
-            return max(0, int(outcome.get(key) or 0))
-        except (TypeError, ValueError):
-            return 0
-
-    result["stored"] += _n("records")
-    result["rejected"] += _n("records_rejected")
+    result["stored"] += _nonneg_int(outcome.get("records"))
+    result["rejected"] += _nonneg_int(outcome.get("records_rejected"))
     result["already_stored"] += (
-        _n("records_already_stored") + _n("records_duplicate_in_batch")
+        _nonneg_int(outcome.get("records_already_stored"))
+        + _nonneg_int(outcome.get("records_duplicate_in_batch"))
     )
     result["skipped_other_source"] += sum(
-        _n(k) for k in outcome if str(k).startswith("events_skipped_")
+        _nonneg_int(outcome.get(k))
+        for k in outcome
+        if str(k).startswith("events_skipped_")
     )
-    if (_n("records_failed") or _n("events_failed")
+    if (_nonneg_int(outcome.get("records_failed"))
+            or _nonneg_int(outcome.get("events_failed"))
             or bool(outcome.get("events_flush_failed"))):
         mark_unstored(result, FAILURE_STORE_WRITE_FAILED)
 
@@ -207,7 +218,7 @@ def build_response(
             "Content-Type": "application/json",
             "Retry-After": str(OTLP_RETRY_AFTER_SECONDS),
         }
-    rejected = int(result.get("rejected") or 0)
+    rejected = _nonneg_int(result.get("rejected"))
     message = _refused_message(signal, rejected) if rejected else ""
     if not _is_json(content_type):
         return (
@@ -260,24 +271,18 @@ def record_result(
         for k in ITEM_COUNTERS:
             if k == "retry_requested":
                 continue
-            try:
-                items[k] += max(0, int(result.get(k) or 0))
-            except (TypeError, ValueError):
-                pass
+            items[k] += _nonneg_int(result.get(k))
         if budget_paused:
             reqs["during_budget_pause"] += 1
         if result.get("durable"):
-            if int(result.get("rejected") or 0):
+            if _nonneg_int(result.get("rejected")):
                 reqs["partially_acknowledged"] += 1
             else:
                 reqs["acknowledged"] += 1
             st["last_success_at"] = now
         else:
             reqs["retry_requested"] += 1
-            try:
-                items["retry_requested"] += max(0, int(result.get("received") or 0))
-            except (TypeError, ValueError):
-                pass
+            items["retry_requested"] += _nonneg_int(result.get("received"))
             st["last_failure_at"] = now
             st["last_failure"] = str(result.get("failure") or FAILURE_NO_OUTCOME)
 

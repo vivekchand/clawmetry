@@ -36,6 +36,7 @@ Pure mechanical move — zero behaviour change.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections import defaultdict
@@ -639,6 +640,28 @@ def _try_local_store_usage(runtime: Optional[str] = None):
         runtime=runtime)
 
 
+def _finite_float_or_zero(value):
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return num if math.isfinite(num) else 0.0
+
+
+def _nonneg_int_or_zero(value):
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, n)
+
+
 def _ls_top_sessions_by_cost(limit=20, runtime=None):
     """Issue #68 — top-N sessions by total cost. Sources rows from the
     DuckDB ``events`` table aggregated per session, joined back to a
@@ -652,6 +675,7 @@ def _ls_top_sessions_by_cost(limit=20, runtime=None):
         sessions = _ls_call("query_sessions", limit=500)
     except Exception:
         sessions = None
+    sessions = [s for s in sessions if isinstance(s, dict)]
     if not sessions:
         return []
     if runtime:
@@ -662,11 +686,12 @@ def _ls_top_sessions_by_cost(limit=20, runtime=None):
             return []
     # Sort by cost desc and take top-N before the model lookup so we
     # avoid scanning events for hundreds of cheap sessions.
+    max_rows = max(1, _nonneg_int_or_zero(limit) or 20)
     ranked = sorted(
         sessions,
-        key=lambda s: float(s.get("cost_usd") or 0.0),
+        key=lambda s: _finite_float_or_zero(s.get("cost_usd")),
         reverse=True,
-    )[: max(1, int(limit))]
+    )[:max_rows]
     out = []
     for s in ranked:
         sid = s.get("session_id") or ""
@@ -697,8 +722,8 @@ def _ls_top_sessions_by_cost(limit=20, runtime=None):
         # routes/components.py::_brain_call_costs uses for the identical
         # shape of problem on the Flow brain panel. A session with no
         # tokens at all and $0 cost is legitimately idle and stays $0.00.
-        raw_cost = float(s.get("cost_usd") or 0.0)
-        tokens = int(s.get("token_count") or 0)
+        raw_cost = _finite_float_or_zero(s.get("cost_usd"))
+        tokens = _nonneg_int_or_zero(s.get("token_count"))
         is_unpriced = raw_cost == 0 and tokens > 0
         out.append({
             "session_id":      sid,
@@ -706,7 +731,7 @@ def _ls_top_sessions_by_cost(limit=20, runtime=None):
             "model":           model,
             "total_tokens":    tokens,
             "total_cost_usd":  None if is_unpriced else round(raw_cost, 6),
-            "message_count":   int(msg_count or 0),
+            "message_count":   _nonneg_int_or_zero(msg_count),
             "started_at":      s.get("started_at") or "",
         })
     return out

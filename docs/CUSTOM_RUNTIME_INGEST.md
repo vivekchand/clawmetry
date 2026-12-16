@@ -120,10 +120,10 @@ curl -s http://localhost:8900/api/v1/runs/run_a1b2c3d4/end \
 
 | Field | Required | Notes |
 |---|---|---|
-| `id` | no | Dedupe key; server fills `evt_<hex>` if missing. Re-ingesting the same id is a no-op. |
+| `id` | no | Dedupe key, unique within the run (two runs may reuse the same ids). Filled with `evt_<hex>` when missing. Sending the same id to the same run again stores nothing and lists it under `duplicates`. |
 | `ts` | no | Epoch seconds (float). Server uses `time.time()` if missing. |
 | `event_type` | no | Free-form. Conventional values: `prompt.submitted`, `model.completed`, `tool.invoked`, `session.started`. |
-| `session_id` | no | Defaults to the `run_id`. |
+| `session_id` | no | Ignored. Every event of a run is stored in that run's session, whatever this field says. |
 | `tool_name` | no | If the event represents a tool call. |
 | `model` | no | LLM model id. |
 | `role` | no | `user`, `assistant`, `system`, `tool`. |
@@ -131,6 +131,25 @@ curl -s http://localhost:8900/api/v1/runs/run_a1b2c3d4/end \
 
 Batch shape: `{"events": [event, event, ...]}`. Cap is 1000 events per
 request. Split larger batches and retry.
+
+The answer accounts for every event sent:
+
+```json
+{"ok": true, "run_id": "run_a1b2c3d4", "runtime": "my_agent",
+ "accepted": 2, "ids": ["evt_1", "evt_2"], "duplicates": [], "rejected": []}
+```
+
+`accepted` counts what this request stored. A retry of the same batch
+answers `accepted: 0` with every id under `duplicates`, which is a success.
+`rejected` lists events that could not be stored, each with a reason.
+
+A run keeps the runtime it was started with. `runtime` is 1 to 64
+characters from letters, digits, `_`, `.` and `-`, starting with a letter
+or digit. Events sent to a run that was never started create it, using
+`?runtime=` (default `custom`). Events sent to a run that has ended are
+still stored and do not reopen it.
+
+Requires clawmetry 0.12.963 or newer with clawmetry-pro 0.7.101 or newer.
 
 ## Where the data goes
 
@@ -175,8 +194,12 @@ def end(run_id):
 
 | Code | Body | Cause |
 |---|---|---|
-| 400 | `{"error":"bad_request","detail":"..."}` | Malformed event, batch >1000, ts not a number. |
-| 401 | `{"error":"unauthorized","hint":"..."}` | Token header missing or wrong, non-localhost without token. |
+| 400 | `{"error":"bad_request","detail":"..."}` | The body is not a JSON object, or `events` is not an array. |
+| 400 | `{"error":"bad_run_id"}`, `bad_runtime`, `bad_started_at`, `bad_ended_at`, `batch_too_large` | A field cannot be used as given. Not retryable as sent. |
+| 401 | `{"error":"unauthorized", ...}` | No valid credential from a non-local caller: token missing or wrong, key unknown or revoked. |
 | 402 | `{"error":"upgrade_required","feature":"custom_runtime_ingest",...}` | Enforce mode, tier doesn't unlock it. |
-| 503 | `{"error":"daemon_unavailable"}` | LocalStore writer not reachable. |
-| 500 | `{"error":"ingest_failed","detail":"..."}` | Anything else; bug or DuckDB error. Logged with traceback. |
+| 403 | `{"error":"forbidden", ...}` | A read key was presented, or an ingest key was used to read a run back. An ingest key can only push. |
+| 404 | `{"error":"run_not_found","run_id":"..."}` | `GET` or `end` for a run that does not exist. |
+| 409 | `{"error":"run_exists_other_runtime"}`, `run_id_in_use` | The run id belongs to a run started under another runtime, or to a session that is not a custom run. |
+| 422 | `{"error":"all_events_rejected","rejected":[...]}` | Nothing in the batch could be stored; each entry says why. |
+| 503 | `{"error":"store_unavailable","retryable":true}` | The store could not be reached or did not confirm the write. Safe to retry: ids make a resend a no-op. |

@@ -497,6 +497,14 @@ def test_spans_written_one_at_a_time_after_a_data_error_are_still_scrubbed(
 
     def _spy(self, to_write):
         calls.append(len(to_write))
+        # Numeric validation now preserves an overflowing source counter as
+        # unknown before DuckDB. Force a real driver data error instead, so
+        # this guard continues to exercise the one-row retry branch.
+        for row in to_write:
+            assert EMAIL not in str(row) and ANTHROPIC_KEY not in str(row)
+        if any(row[0] == "6b" * 8 for row in to_write):
+            import duckdb
+            raise duckdb.ConversionException("Injected unstorable row")
         return real_write(self, to_write)
 
     monkeypatch.setattr(_ls.LocalStore, "_write_span_rows_locked", _spy)
@@ -506,12 +514,10 @@ def test_spans_written_one_at_a_time_after_a_data_error_are_still_scrubbed(
     good = _chat_span(0x6A, "conv-retry", extra=[
         _kv("gen_ai.input.messages", s=prompt),
     ])
-    # OTLP carries int64; the spans token column is INTEGER.
+    # This row is refused by the deterministic driver fault above.
     unholdable = _chat_span(0x6B, "conv-retry", off_s=1, extra=[
-        _kv("gen_ai.usage.total_tokens", i=3_000_000_000),
         _kv("gen_ai.input.messages", s=prompt),
     ])
-    unholdable.attributes.extend([_kv("gen_ai.usage.input_tokens", i=3_000_000_000)])
     result = _d._process_otlp_traces(_traces([good, unholdable]))
 
     # The batch attempt failed and the one-span retry actually ran.

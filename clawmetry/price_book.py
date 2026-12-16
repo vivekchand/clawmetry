@@ -98,6 +98,18 @@ _BEDROCK_VENDOR_RE = re.compile(
 
 # ── Time ────────────────────────────────────────────────────────────────────
 
+_ISO_OFFSET_RE = re.compile(r"([+-])(\d{2})(\d{2})$")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)")
+
+
+def _normalize_iso_datetime(text: str) -> str:
+    """Normalize RFC 3339 / ISO-8601 suffixes for Python 3.9+ ``fromisoformat``."""
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    else:
+        text = _ISO_OFFSET_RE.sub(r"\1\2:\3", text)
+    return _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
+
 
 def _parse_book_time(value):
     """A book date: ``YYYY-MM-DD`` (00:00 UTC) or an ISO datetime WITH a
@@ -112,7 +124,7 @@ def _parse_book_time(value):
             return None, f"{text!r} is not a real date"
         return datetime(d.year, d.month, d.day, tzinfo=timezone.utc), None
     try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(_normalize_iso_datetime(text))
     except ValueError:
         return None, f"{text!r} is not a date or ISO datetime"
     if dt.tzinfo is None:
@@ -137,7 +149,7 @@ def parse_observed_at(value):
             if re.match(r"^\d{4}-\d{2}-\d{2}$", text):
                 d = date.fromisoformat(text)
                 return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(_normalize_iso_datetime(text))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.astimezone(timezone.utc)

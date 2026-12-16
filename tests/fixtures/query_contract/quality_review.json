@@ -1,0 +1,9 @@
+{
+  "_elapsed_ms": "<volatile>",
+  "_shape": "quality_review",
+  "_via": "<volatile>",
+  "data": {
+    "message": "Verified quality content read authority is required."
+  },
+  "status": 403
+}

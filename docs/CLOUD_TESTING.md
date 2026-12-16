@@ -65,7 +65,13 @@ server {
 }
 ```
 
-Or with Caddy (auto-HTTPS):
+Keep the two `proxy_set_header` lines. They are how the dashboard knows the
+request came through a proxy: it then requires the gateway token in addition
+to the proxy's own login, instead of trusting the caller as local. A bare
+`proxy_pass` with neither line makes every visitor look local.
+
+Or with Caddy (auto-HTTPS; it forwards the public host and `X-Forwarded-For`
+by default):
 
 ```
 dashboard.yourdomain.com {

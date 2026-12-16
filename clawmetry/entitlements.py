@@ -500,11 +500,17 @@ STARTER_FEATURES = frozenset(
         # Starter card promises, so notification rides on this key rather
         # than a separate one. The Pro upsell is ``approval_mirror`` below:
         # answering hands-free, not being told. (This set is locked to the
-        # /pricing card's exact 7 keys by tests/test_entitlements_catalogue
+        # /pricing card's exact keys by tests/test_entitlements_catalogue
         # — adding a key here is a public pricing change, not a code one.)
         "approval_queue",
         "budget_limits",
         "per_runtime_health_timeline",
+        # The Starter card on /pricing has listed both of these since
+        # 2026-05-29 ("Anomaly detection (spend + error spikes)", "Cost
+        # optimizer + model routing"), while enforcement kept them in Pro:
+        # an enforced Starter account got a 402 on a feature its plan sold.
+        "anomaly_detection",
+        "cost_optimizer",
     }
 )
 
@@ -528,8 +534,6 @@ PRO_ONLY_FEATURES = frozenset(
         "custom_runtime_ingest",
         "custom_alerts",
         "alert_webhooks",
-        "anomaly_detection",
-        "cost_optimizer",
         # Negotiated rates, Azure OpenAI deployment aliases and effective-dated
         # rate selection (#5936). The contract, validation and selection are in
         # clawmetry/price_book.py; contract valuation is the paid engine

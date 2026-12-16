@@ -49,6 +49,8 @@ from clawmetry import ccr as _ccr  # reversible event-payload compression (#2843
 from clawmetry import event_shape as _event_shape  # v15 typed event columns
 from clawmetry import nonsecret_hash as _nsh
 from clawmetry.trail_store import TrailStoreMixin  # intent / back-fill / git join
+from clawmetry.custom_runs import CustomRunsMixin  # daemon-confirmed custom run contract (P-012..P-015)
+from clawmetry.otel_export_store import OtelExportStoreMixin  # ingest-ordered export paging (P-021)
 from clawmetry.local_store_agent_meta import AgentMetaMixin  # agent meta label surface (short module for Drift Bot)
 from clawmetry.local_store_projects import ProjectsMixin  # project attribution + budgets (REQ-OBS-PRJ-001)
 from clawmetry.activity_store import ActivityStoreMixin, ACTIVITY_DDL
@@ -1649,6 +1651,10 @@ _DDL = [
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS conversation_source VARCHAR",
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS custom_operation BLOB",
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS custom_operation_bytes INTEGER",
+    # Optional scalar/source evidence. Legacy rows remain explicitly unknown;
+    # upgrading does not decompress or rewrite historical attribute blobs.
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS semantic_kind VARCHAR",
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS source_metadata BLOB",
     """CREATE TABLE IF NOT EXISTS application_costs_apps (
         app_id VARCHAR PRIMARY KEY, service_name VARCHAR, namespace VARCHAR,
         activated_ms BIGINT NOT NULL, revision BIGINT NOT NULL
@@ -1898,6 +1904,15 @@ _DDL = [
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS input_tokens INTEGER",
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS output_tokens INTEGER",
     "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS model VARCHAR",
+    # Which endpoint a model call went to, when SDK capture reports one (an
+    # Azure resource, a declared OpenAI-compatible host). `host` holds the
+    # provider name for model calls, so without this the endpoint is lost.
+    "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS endpoint_host VARCHAR",
+    # What the row is: `llm_call`, `gateway_llm_call` (made inside a LiteLLM
+    # proxy, whose own record holds the price) or `external_api_call`. A model
+    # call with no model name and no usage is otherwise indistinguishable from
+    # a plain outbound request. Empty on rows older than the column.
+    "ALTER TABLE external_api_calls ADD COLUMN IF NOT EXISTS kind VARCHAR",
     # Issue #4813 — canonical replay-event stream. Feeds the runtime-aware
     # replay UI (Task/Agent/Workflow fanouts, subagent DAGs, cascades,
     # per-turn mode changes, approval decisions). Written by adapter
@@ -4445,7 +4460,7 @@ def _runtime_of_session_id(session_id: str, fallback: str = "openclaw") -> str:
     return fallback or "openclaw"
 
 
-class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
+class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, ApplicationArchiveStoreMixin, SecurityIngestStoreMixin, NodeActivityStoreMixin, AgentMetaMixin, ProjectsMixin, TrailStoreMixin, IncidentStoreMixin, InvestigationStoreMixin, InvestigationCatalogMixin, ActivityStoreMixin):
     """Thread-safe local event store with a background batched flusher.
 
     `read_only=True` opens the DuckDB in RO mode — read paths work the same,
@@ -4468,6 +4483,21 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
     def query_physical_ai_events(self, *, run_id, after=0, limit=200) -> dict:
         from clawmetry.asimov.store import physical_ai_events
         return physical_ai_events(self, run_id=run_id, after=after, limit=limit)
+
+    def query_quality_review(self, *, owner_id, node_id, generation, app_id,
+                             operation="capabilities", id=None, cursor=None, limit=50, version=None, format=None,
+                             read_authority=None):
+        """Content-scoped read only. Commands have no generic RPC entry."""
+        from clawmetry.quality_bridge import dispatch
+        from clawmetry.quality_auth import verify_read_scope,AuthorityError
+        try:
+            expected=verify_read_scope(read_authority,self)
+            if expected!=dict(owner_id=owner_id,node_id=node_id,generation=generation):
+                raise AuthorityError("This quality request belongs to another ownership generation.")
+        except AuthorityError as exc:
+            return {"status":403,"data":{"message":str(exc)}}
+        return dispatch(self, operation, dict(app_id=app_id,id=id,cursor=cursor,limit=limit,version=version,format=format),
+            read=True,scope=read_authority)
 
     def robotics_runs(self, *, limit=50, before_ns=None, before_run_id=None) -> dict:
         return self.robotics_query("runs", {"limit": limit, "before_ns": before_ns,
@@ -11330,6 +11360,10 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         rows: dict[str, tuple[list[Any], dict[str, Any], str]] = {}
         for span in spans:
             try:
+                if isinstance(span, dict) and span.get("source_metadata") is not None:
+                    from clawmetry.openinference import bounded_source_metadata
+                    span = dict(span)
+                    span["source_metadata"] = bounded_source_metadata(span["source_metadata"])
                 from clawmetry import application_accounting as _accounting
                 companion = span.get(_accounting.KEY) if isinstance(span, dict) else None
                 if companion is not None:
@@ -11352,6 +11386,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
             # Keep the legacy hash for rows with no new conversation evidence.
             # Native replay must not rewrite millions of unchanged spans.
             hash_fields = params[:31] if params[29] is not None else params[:29]
+            if params[34] is not None or params[35] is not None:
+                hash_fields = hash_fields + [params[34], params[35]]
             if companion is not None:
                 hash_fields = hash_fields + [_accounting.capture_digest(companion)]
             rows[str(params[0])] = (params, span, _content_hash(hash_fields))
@@ -11475,7 +11511,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                     tokens_input, tokens_output,
                     input, output, attributes, events, links,
                     ts, conversation_id, conversation_source,
-                    custom_operation, custom_operation_bytes, created_at, content_hash
+                    custom_operation, custom_operation_bytes, created_at,
+                    semantic_kind, source_metadata, content_hash
                 ) VALUES (?, ?, ?, ?, ?,
                           ?, ?, ?, ?, ?,
                           ?, ?, ?,
@@ -11483,7 +11520,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                           ?, ?, ?, ?,
                           ?, ?,
                           ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?, ?, ?)
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, to_write)
             app_rows = {}
             for row in to_write:
@@ -12189,7 +12226,7 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         canonical query).
 
         BLOB columns (``input``, ``output``, ``attributes``, ``events``,
-        ``links``) are decoded back to JSON dict/list where the stored
+        ``links``, ``source_metadata``) are decoded back to JSON dict/list where the stored
         bytes parse, plain str when they don't, ``None`` when empty.
         """
         clauses: list[str] = []
@@ -12227,7 +12264,10 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                    model, tool_name, cost_usd, token_count,
                    tokens_input, tokens_output,
                    input, output, attributes, events, links,
-                   ts
+                   ts, semantic_kind,
+                   CASE WHEN OCTET_LENGTH(source_metadata) <= 65536
+                        THEN source_metadata ELSE NULL END,
+                   OCTET_LENGTH(source_metadata) > 65536
             FROM spans
             {where}
             ORDER BY start_ts DESC, span_id DESC
@@ -12242,18 +12282,24 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
             "model", "tool_name", "cost_usd", "token_count",
             "tokens_input", "tokens_output",
             "input", "output", "attributes", "events", "links",
-            "ts",
+            "ts", "semantic_kind", "source_metadata", "source_metadata_limited",
         ]
-        blob_cols = ("input", "output", "attributes", "events", "links")
+        blob_cols = ("input", "output", "attributes", "events", "links", "source_metadata")
         out: list[dict[str, Any]] = []
         for r in self._fetch(sql, params):
             d = dict(zip(cols, r))
+            if d.pop("source_metadata_limited", False):
+                d["source_metadata"] = "[Unavailable: exceeds history content limit]"
             for c in blob_cols:
                 raw = d.get(c)
                 if raw is None:
                     continue
                 try:
-                    raw = _ccr.maybe_decompress(raw)
+                    raw = (_ccr.maybe_decompress(raw, max_bytes=65536)
+                           if c == "source_metadata" else _ccr.maybe_decompress(raw))
+                    if raw is None:
+                        d[c] = "[Unavailable: exceeds history content limit]"
+                        continue
                     text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
                     try:
                         d[c] = json.loads(text)
@@ -13754,6 +13800,14 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         (OR IGNORE stays as a belt-and-braces guard only)."""
         if not rows16:
             return
+        # ``created_at`` is the commit-order stamp readers page on
+        # (clawmetry/otel_export_store.py). ``_event_to_row`` fills it before
+        # the write lock is taken, and a flush can then wait seconds for that
+        # lock while a direct insert commits with a later stamp, which would
+        # put this batch behind a cursor that has already passed it. Stamped
+        # again here, under the lock, so stamps follow commit order.
+        committed_at = int(time.time() * 1000)
+        rows16 = [r[:12] + (committed_at,) + r[13:] for r in rows16]
         ncols = self._EVENT_INSERT_NCOLS
         row_ph = "(" + ",".join("?" * ncols) + ")"
         chunk_rows = 200  # 4000 bind params per statement, well within limits
@@ -15440,11 +15494,19 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         since: str | None = None,
         until: str | None = None,
         limit: int = 100,
+        session_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """One row per distinct session_id seen, with start/end timestamps,
-        event count, and total cost."""
+        event count, and total cost. ``session_ids`` narrows to those
+        sessions (an empty list matches none)."""
         clauses: list[str] = ["session_id IS NOT NULL"]
         params: list[Any] = []
+        if session_ids is not None:
+            wanted = [str(s) for s in session_ids if s][:2000]
+            if not wanted:
+                return []
+            clauses.append("session_id IN (" + ",".join("?" * len(wanted)) + ")")
+            params.extend(wanted)
         if agent_id:
             clauses.append("agent_id = ?")
             params.append(agent_id)
@@ -21293,12 +21355,29 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         import hashlib as _hashlib
         raw_id = ev.get("ts", "") + ev.get("url", "") + ev.get("library", "")
         row_id = _hashlib.sha256(raw_id.encode()).hexdigest()[:32]
+        # SDK capture leaves cost_usd off an event whose price it does not
+        # know. That is stored as NULL: 0.0 here made every reader after the
+        # store add an unknown price into a dollar total as "free".
+        cost = ev.get("cost_usd")
+        if isinstance(cost, bool) or not isinstance(cost, (int, float, str)):
+            cost = None
+        else:
+            try:
+                cost = float(cost)  # a numeric string from another writer counts
+            except (ValueError, OverflowError):
+                cost = None
+            if cost is not None and (cost != cost or abs(cost) == float("inf")):
+                cost = None
+        kind = str(ev.get("type") or "")[:32]
+        if kind == "llm_call" and ev.get("via_gateway"):
+            kind = "gateway_llm_call"
         with self._write_lock:
             self._conn.execute("""
                 INSERT INTO external_api_calls
                     (id, node_id, ts, host, url, method, status_code, latency_ms,
-                     library, source, cost_usd, input_tokens, output_tokens, model)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     library, source, cost_usd, input_tokens, output_tokens, model,
+                     endpoint_host, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO NOTHING
             """, [
                 row_id,
@@ -21311,10 +21390,12 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
                 ev.get("latency_ms"),
                 ev.get("library") or "",
                 ev.get("source") or "",
-                float(ev.get("cost_usd") or 0.0),
+                cost,
                 int(ev.get("input_tokens") or 0),
                 int(ev.get("output_tokens") or 0),
                 ev.get("model") or "",
+                str(ev.get("endpoint_host") or "")[:255],
+                kind,
             ])
 
     def ingest_dive_run(
@@ -21729,12 +21810,14 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
         attribution — no ABI changes to the interceptor required)."""
         cols = ["id", "node_id", "ts", "host", "url", "method",
                 "status_code", "latency_ms", "library", "source",
-                "cost_usd", "input_tokens", "output_tokens", "model"]
+                "cost_usd", "input_tokens", "output_tokens", "model",
+                "endpoint_host", "kind"]
         if session_id:
             sql = """
                 SELECT e.id, e.node_id, e.ts, e.host, e.url, e.method,
                        e.status_code, e.latency_ms, e.library, e.source,
-                       e.cost_usd, e.input_tokens, e.output_tokens, e.model
+                       e.cost_usd, e.input_tokens, e.output_tokens, e.model,
+                       COALESCE(e.endpoint_host, ''), COALESCE(e.kind, '')
                 FROM external_api_calls e
                 JOIN sessions s ON (
                     e.ts >= s.started_at
@@ -21759,7 +21842,8 @@ class LocalStore(SessionContentMixin, ApplicationArchiveStoreMixin, SecurityInge
             sql = f"""
                 SELECT id, node_id, ts, host, url, method,
                        status_code, latency_ms, library, source,
-                       cost_usd, input_tokens, output_tokens, model
+                       cost_usd, input_tokens, output_tokens, model,
+                       COALESCE(endpoint_host, ''), COALESCE(kind, '')
                 FROM external_api_calls {where}
                 ORDER BY ts DESC LIMIT ?
             """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
@@ -22209,10 +22293,11 @@ def _session_content_parts(session: dict[str, Any]) -> list[Any]:
 
 
 def _span_row(span: dict[str, Any]) -> list[Any]:
-    """Validate + coerce one OTel-shaped span dict into the 30-column spans
+    """Validate + coerce one OTel-shaped span dict into the spans parameter
     row (the ``ingest_span`` docstring documents the accepted shape). Raises
     ValueError on missing span_id/trace_id/name/start_ts, same as the old
     inline ``ingest_span`` body this was extracted from."""
+    from clawmetry.openinference import bounded_source_metadata
     span_id = span.get("span_id")
     if not span_id:
         raise ValueError("span must include 'span_id'")
@@ -22300,7 +22385,16 @@ def _span_row(span: dict[str, Any]) -> list[Any]:
         *_span_conversation(span),
         *_span_operation(span),
         int(time.time() * 1000),
+        _span_semantic_kind(span.get("semantic_kind")),
+        _to_blob(bounded_source_metadata(span.get("source_metadata"))),
     ]
+
+
+def _span_semantic_kind(value):
+    """Only a bounded semantic enum can enter header-only read paths."""
+    allowed = {"agent", "chain", "llm", "tool", "retrieval", "embedding",
+               "reranker", "guardrail", "evaluator"}
+    return value if isinstance(value, str) and value in allowed else None
 
 
 def _span_conversation(span):

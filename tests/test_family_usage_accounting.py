@@ -311,6 +311,25 @@ def test_hosted_periods_use_calendar_and_runtime_billing(monkeypatch):
     assert result['codex']['billingCoverage'] == {'runtime': 'codex'}
 
 
+def test_runtime_periods_skips_malformed_and_non_finite_rows(monkeypatch):
+    import dashboard
+    from clawmetry.usage_snapshot import runtime_periods
+
+    monkeypatch.setattr(dashboard, '_get_billing_coverage', lambda *a, **kw: {'runtime': kw['runtime']})
+    result = runtime_periods([
+        None,
+        'bad-row',
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': True, 'cost_usd': True},
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': 'n/a', 'cost_usd': 'n/a'},
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': float('nan'), 'cost_usd': float('inf')},
+        {'day': '2026-10-01', 'runtime': 'codex', 'tokens': 25, 'cost_usd': 0.5},
+    ], '2026-10-01', '2026-09-28', '2026-10-01')
+    assert result['codex']['today'] == 25
+    assert result['codex']['todayCost'] == 0.5
+    assert result['codex']['week'] == 25
+    assert result['codex']['monthCost'] == 0.5
+
+
 def test_saved_anomaly_uses_current_totals_and_keeps_history(monkeypatch):
     from clawmetry import cost_anomaly as ca
     from datetime import date, timedelta
@@ -404,3 +423,116 @@ def test_anomaly_refresh_preserves_budget_monitor_threshold_rules(monkeypatch):
         d._budget_monitor_loop()
     assert any(a['rule_id'] == 'auto_pause_daily_alert_only' and '$200.00' in a['message']
                for a in alerts)
+
+
+def test_cost_anomaly_skips_malformed_bool_and_non_dict_rows(monkeypatch):
+    from clawmetry import cost_anomaly as ca
+    from datetime import date, timedelta
+    today = date.today()
+    rows = [
+        None,
+        'bad-row',
+        {'day': today.isoformat(), 'cost_usd': 'n/a'},
+        {'day': today.isoformat(), 'cost_usd': True},
+        {'day': today.isoformat(), 'cost_usd': 21},
+        {'day': (today - timedelta(days=6)).isoformat(), 'cost_usd': 28},
+    ]
+    monkeypatch.setattr(ca, '_cache', (None, 0, None))
+    monkeypatch.setattr(ca, '_read_days', lambda *a: rows)
+    cur = ca.current()
+    assert cur is not None
+    assert cur['daily'] == 21.0
+    assert cur['average'] == 4.0
+
+    alerts = [
+        None,
+        'bad-alert',
+        {'rule_id': 'anomaly_daily', 'message': 'old'},
+        {'rule_id': 'agent_down', 'message': 'ok'},
+    ]
+    refreshed = ca.refresh_active(alerts)
+    assert refreshed[0] is None
+    assert refreshed[1] == 'bad-alert'
+    assert 'today $21.00' in refreshed[2]['message']
+    assert refreshed[3] == {'rule_id': 'agent_down', 'message': 'ok'}
+
+
+def test_allocate_usage_guards_missing_none_negative_tokens_and_invalid_session_fields():
+    from clawmetry.family_usage import allocate_usage
+
+    rows = [
+        {"id": "r1"},
+        {"id": "r2", "token_count": None},
+        {"id": "r3", "token_count": -50},
+        {"id": "r4", "token_count": 100},
+        {"id": "r5", "token_count": True},
+    ]
+    allocate_usage(rows, SimpleNamespace(cost_usd=10.0, total_tokens=100))
+    assert [r["cost_usd"] for r in rows] == [0.0, 0.0, 0.0, 10.0, 0.0]
+
+    untouched = [event("u1", cost=3.0, tokens=10)]
+    allocate_usage(untouched, SimpleNamespace(cost_usd=True, total_tokens=10))
+    assert untouched[0]["cost_usd"] == 3.0
+    allocate_usage(untouched, SimpleNamespace(cost_usd="not-a-number", total_tokens=10))
+    assert untouched[0]["cost_usd"] == 3.0
+
+    zero_rows = [event("z1", cost=0.0, tokens=0)]
+    allocate_usage(zero_rows, SimpleNamespace(cost_usd=4.5, total_tokens=True))
+    assert zero_rows[0]["cost_usd"] == 4.5
+    assert zero_rows[0]["token_count"] == 0
+
+
+def test_allocate_usage_native_branch_guards_null_data_and_invalid_cost_values():
+    from clawmetry.family_usage import allocate_usage
+
+    msg_null = {"id": "m1", "token_count": 50, "data": None}
+    msg_bad_extra = {"id": "m2", "token_count": 30, "data": {"extra": "bad"}}
+    u_valid = usage("u1", cost=2.5, tokens=100)
+    u_none = usage("u2", cost=None, tokens=50, model="")
+    u_bool = usage("u3", cost=True, tokens=50)
+    u_neg = usage("u4", cost=-1.0, tokens=50)
+    u_nan = usage("u5", cost=float("nan"), tokens=50)
+    rows = [msg_null, msg_bad_extra, u_valid, u_none, u_bool, u_neg, u_nan]
+
+    allocate_usage(rows, SimpleNamespace(cost_usd=99.0))
+    assert msg_null["cost_usd"] == 0.0 and msg_null["token_count"] == 0
+    assert msg_bad_extra["cost_usd"] == 0.0 and msg_bad_extra["token_count"] == 0
+    assert u_valid["cost_usd"] == 2.5 and u_valid["model"] == "gpt-5"
+    assert u_none["cost_usd"] is None and u_none["model"] is None
+    assert u_bool["cost_usd"] is None
+    assert u_neg["cost_usd"] is None
+    assert u_nan["cost_usd"] is None
+
+
+def test_reconcile_accepts_generator_without_retiring_existing_usage(store):
+    first = usage("gen1", cost=3.0, tokens=300)
+    reconcile(store, [first])
+    assert totals(store) == (3.0, 300)
+
+    updated = usage("gen1", cost=5.0, tokens=500)
+    changed = store.reconcile_family_event_usage(
+        "codex:session", (row for row in [updated])
+    )
+    assert changed == 1
+    assert totals(store) == (5.0, 500)
+
+
+def test_reconcile_rejects_bool_metrics_and_clears_zero_token_retired_splits(store):
+    store.ingest_many([event("b1", cost=0, tokens=0)])
+    with pytest.raises(ValueError, match="cost"):
+        store.reconcile_family_event_usage("codex:session", [event("b1", cost=True, tokens=10)])
+    with pytest.raises(ValueError, match="tokens"):
+        store.reconcile_family_event_usage("codex:session", [event("b1", cost=1.0, tokens=True)])
+
+    legacy = usage("zero_tok", cost=2.5, tokens=0)
+    legacy["data"]["extra"]["inputTokens"] = 40
+    legacy["data"]["extra"]["outputTokens"] = 10
+    reconcile(store, [legacy])
+    assert sum(r["tokens_in"] for r in store.query_rollup_model_daily()) == 40
+    assert sum(r["tokens_out"] for r in store.query_rollup_model_daily()) == 10
+
+    reconcile(store, [usage("replacement", cost=1.0, tokens=100)])
+    rollups = store.query_rollup_model_daily()
+    assert sum(r["tokens_in"] for r in rollups) == 100
+    assert sum(r["tokens_out"] for r in rollups) == 0
+    assert totals(store) == (1.0, 100)
