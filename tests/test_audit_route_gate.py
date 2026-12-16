@@ -367,3 +367,33 @@ def test_legacy_paywall_import_removed():
         "routes/audit.py must not re-import clawmetry._paywall — the "
         "shared @gate('audit_logs') decorator already emits the 402 body."
     )
+
+
+def test_audit_log_grace_handles_malformed_since_and_blank_event_type(grace, monkeypatch):
+    captured: list[dict] = []
+
+    class _Recorder:
+        @staticmethod
+        def read_audit_log(*, limit, event_type=None, since=None):
+            captured.append({"limit": limit, "event_type": event_type, "since": since})
+            return [{"event_type": "config.changed"}]
+
+        @staticmethod
+        def event_types():
+            return [{"event_type": "config.changed", "count": 1}]
+
+    import sys
+    monkeypatch.setitem(sys.modules, "clawmetry.audit", _Recorder)
+
+    app = _make_app()
+    with app.test_client() as c:
+        for qs in ("since=not-a-float&event_type=%20%20", "since=nan&limit=bad"):
+            r = c.get(f"/api/audit-log?{qs}")
+            assert r.status_code == 200
+            body = r.get_json()
+            assert body["count"] == 1
+            assert body["event_types"] == [{"event_type": "config.changed", "count": 1}]
+    assert captured == [
+        {"limit": 200, "event_type": None, "since": None},
+        {"limit": 200, "event_type": None, "since": None},
+    ]
