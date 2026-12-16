@@ -3,7 +3,7 @@
   'use strict';
   var nonce = new URLSearchParams(location.hash.slice(1)).get('quality-bootstrap');
   if (nonce) history.replaceState(null, '', location.pathname + location.search + '#evals');
-  var state = {app: '', epoch: 0, dataset: null, target: null, configs: [], session: null, readonly: !!(window.CLOUD_MODE || window.CLOUD_TOKEN)};
+  var state = {app: '', epoch: 0, dataset: null, target: null, configs: [], producer: null, session: null, readonly: !!(window.CLOUD_MODE || window.CLOUD_TOKEN)};
   var host, status, body, preview, scope, busy = false, running = null;
   var pending = new Set(), boundContext;
   function context() {
@@ -67,7 +67,7 @@
   function reset() {
     pending.forEach(function(cancel){cancel();}); pending.clear(); running=null; busy=false;
     host.removeAttribute('aria-busy');host.querySelectorAll('button,input,textarea,select').forEach(function(control){control.disabled=false;});
-    state.epoch++; state.dataset = null; state.target = null; state.configs = [];
+    state.epoch++; state.dataset = null; state.target = null; state.configs = []; state.producer = null;
     body.replaceChildren(); clearPreview();
   }
   function appRequired() { if (!state.app || state.app === 'all') throw Error('Select one application before reviewing its work.'); }
@@ -135,6 +135,22 @@
     validate(parsed); return parsed;
   }
   function names(value) { return value.split(',').map(function (v) { return v.trim(); }).filter(Boolean); }
+  var producerLabels = {human:'Human',code:'Code',llm:'AI model (LLM)',agent:'Agent',decision:'Decision'};
+  function producerContract(value) {
+    if(!value || value.schema!=='owner-declared/1' || value.create_default!=='human' || value.update_omission!=='preserve' || value.attribution!=='owner-declared') return null;
+    var kinds=value.source_kinds;
+    if(!Array.isArray(kinds) || !kinds.length || kinds.length>5 || !kinds.includes('human') || new Set(kinds).size!==kinds.length || kinds.some(function(kind){return typeof kind!=='string' || !Object.prototype.hasOwnProperty.call(producerLabels,kind);})) return null;
+    return kinds.slice();
+  }
+  function producerInfo(row,parent) {
+    row=row || {};var payload=row.payload;
+    if(!payload || typeof payload!=='object' || Array.isArray(payload)){el('p','Producer details are unavailable.',parent);el('p','Recorded actor: '+(typeof row.actor==='string' && row.actor ? row.actor : 'Unavailable'),parent);return;}
+    var kind=payload.source_kind,basis=payload.source_kind_attribution;
+    el('p','Recorded producer: '+(typeof kind==='string' && Object.prototype.hasOwnProperty.call(producerLabels,kind) ? producerLabels[kind] : 'Unknown label'),parent);
+    el('p',basis==='owner-declared' ? 'Declared by a local reviewer. Producer identity and execution are not verified.' : basis===undefined || basis==='legacy-default' ? 'Legacy or unverified label. No explicit producer declaration was recorded.' : 'Unknown label basis. Producer identity and execution are not verified.',parent);
+    el('p','Recorded actor: '+(typeof row.actor==='string' && row.actor ? row.actor : 'Unavailable'),parent);
+    el('p','Recorded provenance: '+(typeof payload.provenance==='string' && payload.provenance ? payload.provenance : 'Unavailable'),parent);
+  }
   function section(title, parent) { var s = el('section', undefined, parent || body); el('h3', title, s); return s; }
   function review(title, result, commit, after) {
     clearPreview(); el('h3', title, preview);
@@ -154,6 +170,7 @@
     appRequired(); body.replaceChildren(); clearPreview();
     var results = await Promise.all([get('datasets'), get('annotation-configs'), get('feedback')]);
     managed();
+    state.producer = producerContract(results[2].feedback_producer);
     state.configs = results[1].items || [];
     if (state.readonly) message('Saved local reviews. Author changes on your local machine.');
     message(state.readonly ? 'Saved local reviews for '+state.app+'. Author changes on your local machine.' : 'Reviewing ' + state.app + '. Saved records retain their actor, version, and expiry.');
@@ -247,6 +264,7 @@
   async function historyPage(path,parent,cursor) {
     var result=await get(path+(cursor?'?cursor='+encodeURIComponent(cursor):''));
     if(!cursor){var prior=parent.querySelector('.qw-history');if(prior)prior.remove();var container=el('div',undefined,parent);container.className='qw-history';parent=container;}
+    if(path.startsWith('feedback/')) (result.items || []).forEach(function(row){producerInfo(row,parent);});
     data(result.items,parent);
     if(result.next_cursor) {var next=button('More revisions',async function(){await historyPage(path,parent,result.next_cursor);next.remove();},parent);}
   }
@@ -254,7 +272,7 @@
     var area=section('Saved feedback');
     function rows(items) {
     if(!result.items.length) el('p','Open a recorded trace and choose Review this work to add source-linked feedback.',area);
-    items.forEach(function(row){var d=el('details',undefined,area);el('summary',row.id+' · Revision '+row.revision+(row.source_revised?' · Source changed':''),d);data(row,d);button('Read verdict history',async function(){await historyPage('feedback/'+row.id,d);},d);
+    items.forEach(function(row){var d=el('details',undefined,area);el('summary',row.id+' · Revision '+row.revision+(row.source_revised?' · Source changed':''),d);producerInfo(row,d);data(row,d);button('Read verdict history',async function(){await historyPage('feedback/'+row.id,d);},d);
       if(row.payload && !state.readonly) {
         feedbackForm(row.payload.target,row,d);
         erasureForm('feedback',row.id,row.etag,'datasets/'+encodeURIComponent(row.id),d);
@@ -267,10 +285,15 @@
   }
   function feedbackForm(target,row,parent) {
     if(!state.configs.length){el('p','Create an annotation configuration before recording a verdict.',parent);return;}
-    var p=row ? row.payload : {}, options=state.configs.filter(function(c){return c.payload;}).map(function(c){return {value:c.id,label:c.payload.name+' · Revision '+c.revision};});
+    var p=row ? row.payload : {};
+    if(row && !state.producer && p.source_kind!=='human') {el('p','Upgrade the collector before revising this producer label.',parent);return;}
+    var options=state.configs.filter(function(c){return c.payload;}).map(function(c){return {value:c.id,label:c.payload.name+' · Revision '+c.revision};});
     if(!options.length) { el('p','No retained configuration is available. Create a configuration first.',parent); return; }
-    form(row?'Revise verdict':'Record verdict',[{name:'config_id',label:'Configuration',options:options,value:p.config_id || options[0].value},{name:'score',label:'Numeric score (optional)',type:'number',value:p.score == null?'':p.score},{name:'label',label:'Configured label (optional)',value:p.label || ''},{name:'explanation',label:'Explanation',multiline:true,value:p.explanation || '',max:8192}].concat(row?[{name:'reason',label:'Reason for revision',required:true,max:8192},{name:'confirmation',label:'If the source changed, type REVIEWED to confirm its new revision'}]:[]),'Save verdict',async function(v,r){
+    el('p',state.producer ? 'Choose who or what produced the judgment. This label does not verify identity or execution.' : 'This collector uses the legacy Human label. Automated feedback needs a newer collector.',parent);
+    var producerOptions=[{value:'',label:row?'Keep recorded producer':'Choose producer'}].concat((state.producer || ['human']).map(function(kind){return {value:kind,label:producerLabels[kind]};}));
+    form(row?'Revise verdict':'Record verdict',[{name:'source_kind',label:row?'Producer label (optional)':'Producer',options:producerOptions,value:'',required:!row},{name:'config_id',label:'Configuration',options:options,value:p.config_id || options[0].value},{name:'score',label:'Numeric score (optional)',type:'number',value:p.score == null?'':p.score},{name:'label',label:'Configured label (optional)',value:p.label || ''},{name:'explanation',label:'Explanation',multiline:true,value:p.explanation || '',max:8192}].concat(row?[{name:'reason',label:'Reason for revision',required:true,max:8192},{name:'confirmation',label:'If the source changed, type REVIEWED to confirm its new revision'}]:[]),'Save verdict',async function(v,r){
       var c=state.configs.find(function(c){return c.id===v.config_id;}),value={target:target,config_id:c.id,config_revision:c.revision,explanation:v.explanation};
+      if(state.producer && v.source_kind)value.source_kind=v.source_kind;
       if(v.score!=='')value.score=Number(v.score);if(v.label!=='')value.label=v.label;
       if(row){value.reason=v.reason;value.confirm_source_revision=v.confirmation==='REVIEWED';}
       await api('feedback'+(row?'/'+row.id:''),row?'PATCH':'POST',value,row && row.etag,r);await load();

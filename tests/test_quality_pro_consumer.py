@@ -11,6 +11,11 @@ AC-PHX-FD-101.5: Atomic import errors, canonical versioned exports and cursors.
 AC-PHX-FD-101.6: Real daemon transactions, stale edits, durable retry and restart.
 AC-PHX-FD-101.7: Current privacy, exact source expiry and managed erasure leases.
 AC-PHX-FD-101.8: Bounded fields/pages and explicit unavailable representations.
+AC-PHX-FOR-101.1: Installed plugin API accepts declared kinds or rejects unsupported fields.
+AC-PHX-FOR-101.2: Default/basis and omitted revisions preserve genuine legacy behavior.
+AC-PHX-FOR-101.3: Existing ETag/reason/history/retraction contracts remain active.
+AC-PHX-FOR-101.4: Real verified local actor is independent of the producer label.
+AC-PHX-FOR-101.8: The same consumer runs against installed old/new package pairs.
 """
 import json
 import threading
@@ -162,3 +167,49 @@ def test_installed_pro_preview_privacy_and_all_version_erasure(consumer,monkeypa
     assert c("GET","datasets/"+d["id"]+"/export",version=2).status_code==410
     now=time.time();monkeypatch.setattr(time,"time",lambda:now+96)
     assert result(c("GET","erasures/"+accepted["id"]))["state"]=="completed"
+
+
+@pytest.mark.parametrize("kind",["human","code","llm","agent","decision"])
+def test_installed_producer_metadata_or_safe_legacy_api(consumer,kind):
+    """UNIT judgments: this test is not actual Human or evaluator evidence."""
+    c=consumer;target=bind(c)
+    config=result(c("POST","annotation-configs",{"name":"UNIT producer score","score_min":0,"score_max":1}),201)
+    body={"target":target,"config_id":config["id"],"config_revision":1,"score":0,"source_kind":kind}
+    descriptor=result(c("GET","feedback")).get("feedback_producer")
+    if descriptor is None:
+        # Verified108 does not accept a producer field; the new UI must omit it.
+        assert c("POST","feedback",body).status_code==400
+        body.pop("source_kind")
+    else:
+        assert descriptor=={"schema":"owner-declared/1","source_kinds":["human","code","llm","agent","decision"],"create_default":"human","update_omission":"preserve","attribution":"owner-declared"}
+    created=result(c("POST","feedback",body),201)
+    first=result(c("GET","feedback/"+created["id"]))["items"][0]
+    session=c("GET","session").get_json()
+    assert first["actor"]==session["actor"] and first["payload"]["provenance"]==session["provenance"]
+    assert first["payload"]["source_kind"]==(kind if descriptor else "human") and first["payload"]["score"]==0
+    if descriptor:assert first["payload"]["source_kind_attribution"]=="owner-declared"
+    else:assert "source_kind_attribution" not in first["payload"]
+    # This is the actual body emitted by an older UI: no producer field.
+    changed=result(c("PATCH","feedback/"+created["id"],{"score":1,"reason":"UNIT score-only correction"},etag=created["etag"]))
+    history=result(c("GET","feedback/"+created["id"]))["items"]
+    assert history[0]["payload"]==first["payload"]
+    assert history[1]["payload"]["source_kind"]==first["payload"]["source_kind"]
+    assert history[1]["payload"].get("source_kind_attribution")==first["payload"].get("source_kind_attribution")
+    assert c("PATCH","feedback/"+created["id"],{"score":0,"reason":"UNIT stale edit"},etag=created["etag"]).status_code==412
+    retracted=result(c("DELETE","feedback/"+created["id"],{"reason":"UNIT obsolete verdict"},etag=changed["etag"]))
+    final=result(c("GET","feedback/"+created["id"]))["items"][-1]
+    assert retracted["revision"]==3 and final["state"]=="retracted"
+    assert final["payload"]["source_kind"]==first["payload"]["source_kind"]
+
+
+def test_installed_feedback_default_and_marker_cannot_be_forged(consumer):
+    c=consumer;target=bind(c)
+    config=result(c("POST","annotation-configs",{"name":"UNIT legacy score","score_min":0,"score_max":1}),201)
+    body={"target":target,"config_id":config["id"],"config_revision":1,"score":0}
+    descriptor=result(c("GET","feedback")).get("feedback_producer")
+    for key in ("source_kind_attribution","actor","provenance","role"):
+        assert c("POST","feedback",dict(body,**{key:"UNIT forged"})).status_code==400
+    created=result(c("POST","feedback",body),201)
+    row=result(c("GET","feedback/"+created["id"]))["items"][0]
+    assert row["payload"]["source_kind"]=="human"
+    assert row["payload"].get("source_kind_attribution")==("legacy-default" if descriptor else None)

@@ -2,6 +2,9 @@
 
 AC-PHX-FD-101.10: Served UI assets show safe scoped forms and explicit confirmation.
 Operator persistence and hosted encrypted-read evidence are separate gates.
+AC-PHX-FOR-101.5: Producer choices reuse bounded metadata from existing list reads.
+AC-PHX-FOR-101.6: Required choices, omitted revisions and mixed-backend forms are safe.
+AC-PHX-FOR-101.7: Scoped, inert label/basis/actor/history and unavailable-state display.
 """
 import json
 import os
@@ -455,3 +458,187 @@ def test_source_header_fixture_escapes_supplied_version_and_url_variables(qualit
         assert page.locator('.nav h1 img').get_attribute('src')==unsafe_url
         assert page.evaluate('window.fixtureUnsafe') is None
     finally:context.close()
+
+# Origin fixtures are UNIT declarations, not real Human or evaluator evidence.
+PRODUCER_DESCRIPTOR={'schema':'owner-declared/1','source_kinds':['human','code','llm','agent','decision'],
+                     'create_default':'human','update_omission':'preserve','attribution':'owner-declared'}
+
+
+@pytest.fixture
+def producer_workspace(quality_browser):
+    from contextlib import contextmanager
+    from copy import deepcopy
+    from urllib.parse import urlparse
+    @contextmanager
+    def opened(*,descriptor=PRODUCER_DESCRIPTOR,rows=None,width=1280,fail_save=False,hosted=False):
+        html=(ROOT/'clawmetry/templates/tabs/evals.html').read_text()
+        html=re.sub(r'{#.*?#}','',html,flags=re.S);html=html[:html.index('<link rel="stylesheet"')]
+        css=(ROOT/'clawmetry/static/css/quality-workspace.css').read_text()
+        js=(ROOT/'clawmetry/static/js/quality-workspace.js').read_text()
+        context=quality_browser.new_context(viewport={'width':width,'height':1000});page=context.new_page();page.set_default_timeout(3000)
+        state={'rows':deepcopy(rows or []),'history':deepcopy(rows or []),'calls':[],'errors':[],'failed':False}
+        config={'id':'config-unit','revision':1,'payload':{'name':'UNIT score','score_min':0,'score_max':1,'labels':[]}}
+        def result(tail):
+            value={'items':[config] if tail=='annotation-configs' else state['rows'] if tail=='feedback' else state['history'] if tail.startswith('feedback/') else [],'next_cursor':None}
+            if tail.startswith('feedback') and descriptor is not None:value['feedback_producer']=descriptor
+            return value
+        def route(r):
+            req=r.request;path=urlparse(req.url).path;tail=path.removeprefix('/api/quality/')
+            if path=='/':
+                prelude='window._cmRuntimeFilter=function(){return "support-bot";};window._traceData={trace_id:"UNIT-trace"};window._traceActiveSpanId="UNIT-span";'
+                if hosted:
+                    payload={x:result(x) for x in ('datasets','annotation-configs','feedback','feedback/feedback-unit-1')}
+                    prelude+='window.CLOUD_MODE=true;window.CMQualityRead=async function(path){return '+json.dumps(payload).replace('<','\\u003c')+'[path];};'
+                r.fulfill(content_type='text/html',body='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>'+css+'</style>'+html+'<script>'+prelude+js+'</script>');return
+            packet={'method':req.method,'path':tail,'body':req.post_data_json if req.post_data else None,'headers':req.headers};state['calls'].append(packet)
+            if tail=='session':value={'actor':'UNIT local OS account'}
+            elif req.method=='GET':value=result(tail)
+            elif tail=='feedback' or tail.startswith('feedback/'):
+                if fail_save and not state['failed']:
+                    state['failed']=True;r.fulfill(status=502,content_type='application/json',body=json.dumps({'message':'The UNIT response was interrupted. Retry this draft.'}));return
+                body=packet['body'];old=state['rows'][0] if tail!='feedback' else None
+                payload=dict(old['payload']) if old else {};payload.update(body)
+                if 'source_kind' in body:payload['source_kind_attribution']='owner-declared'
+                elif not old:payload.update(source_kind='human',source_kind_attribution='legacy-default')
+                value={'id':old['id'] if old else 'feedback-unit-1','revision':old['revision']+1 if old else 1,'state':'active','etag':'"UNIT-2"','actor':'UNIT local OS account','payload':payload}
+                state['rows']=[value];state['history'].append(deepcopy(value))
+            else:raise AssertionError(tail)
+            r.fulfill(content_type='application/json',body=json.dumps({'protocol':'quality-review/1',**value}))
+        page.on('pageerror',lambda error:state['errors'].append(str(error)));page.route('**/*',route)
+        try:
+            page.goto('http://127.0.0.1:8917/'+('#evals' if hosted else '#quality-bootstrap=UNIT-producer'))
+            if not hosted:expect(page.locator('#qw-status')).to_contain_text('Local review session ready')
+            page.evaluate("window.CMQuality.fromTrace('span')")
+            expect(page.get_by_role('heading',name='Saved feedback',exact=True)).to_be_visible()
+            yield page,state
+            assert not state['errors']
+        finally:context.close()
+    return opened
+
+
+def producer_row(kind='agent',basis='owner-declared'):
+    payload={'target':{'kind':'span','trace_id':'UNIT-trace','span_id':'UNIT-span'},'config_id':'config-unit','config_revision':1,'score':0,'source_kind':kind,'provenance':'local OS account'}
+    if basis is not None:payload['source_kind_attribution']=basis
+    return {'id':'feedback-unit-1','revision':1,'state':'active','etag':'"UNIT-1"','actor':'UNIT OS account','payload':payload}
+
+
+@pytest.mark.parametrize('kind',['human','code','llm','agent','decision'])
+def test_producer_create_requires_explicit_choice_without_new_requests(producer_workspace,kind):
+    # AC-PHX-FOR-101.1/.5/.6: existing list metadata supplies a real form choice.
+    with producer_workspace(width=390) as (page,state):
+        form=page.get_by_role('heading',name='Record verdict',exact=True).locator('..')
+        selector=form.locator('select[name=source_kind]');expect(selector).to_be_visible()
+        assert selector.input_value()==''
+        assert set(selector.locator('option').evaluate_all('(xs)=>xs.map(x=>x.value)'))=={'','human','code','llm','agent','decision'}
+        form.locator('input[name=score]').fill('0');form.get_by_role('button',name='Save verdict',exact=True).click()
+        assert not [x for x in state['calls'] if x['method']=='POST' and x['path']=='feedback']
+        selector.select_option(kind)
+        before=[x for x in state['calls'] if x['method']=='GET' and x['path']!='session']
+        assert len(before)==3
+        form.get_by_role('button',name='Save verdict',exact=True).click()
+        expect(page.locator('summary').filter(has_text='feedback-unit-1')).to_be_visible()
+        saves=[x for x in state['calls'] if x['method']=='POST' and x['path']=='feedback']
+        assert len(saves)==1 and saves[0]['body']['source_kind']==kind
+        assert not any(x['path']=='capabilities' for x in state['calls'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+@pytest.mark.parametrize('descriptor',[None,{},dict(PRODUCER_DESCRIPTOR,schema='future/9'),dict(PRODUCER_DESCRIPTOR,source_kinds=['human','agent','agent']),dict(PRODUCER_DESCRIPTOR,source_kinds=['human','external'])])
+def test_legacy_or_invalid_producer_capability_never_sends_new_field(producer_workspace,descriptor):
+    # AC-PHX-FOR-101.6: old108 accepts Human legacy body, not unsupported fields.
+    with producer_workspace(descriptor=descriptor) as (page,state):
+        form=page.get_by_role('heading',name='Record verdict',exact=True).locator('..')
+        selector=form.locator('select[name=source_kind]');expect(selector).to_be_visible()
+        assert set(selector.locator('option').evaluate_all('(xs)=>xs.map(x=>x.value)'))=={'','human'}
+        selector.select_option('human');form.locator('input[name=score]').fill('0')
+        form.get_by_role('button',name='Save verdict',exact=True).click()
+        expect(page.locator('summary').filter(has_text='feedback-unit-1')).to_be_visible()
+        body=next(x['body'] for x in state['calls'] if x['method']=='POST' and x['path']=='feedback')
+        assert 'source_kind' not in body and 'source_kind_attribution' not in body
+
+
+@pytest.mark.parametrize('kind,basis',[('human',None),('human','legacy-default'),('agent','owner-declared'),('llm','owner-declared')])
+def test_revision_keep_recorded_omits_kind_and_explicit_reaffirmation_sends_it(producer_workspace,kind,basis):
+    # AC-PHX-FOR-101.2/.3/.6: editing a score is not a new producer declaration.
+    with producer_workspace(rows=[producer_row(kind,basis)]) as (page,state):
+        page.locator('summary').filter(has_text='feedback-unit-1').click()
+        form=page.get_by_role('heading',name='Revise verdict',exact=True).locator('..')
+        selector=form.locator('select[name=source_kind]');expect(selector).to_have_value('')
+        expect(selector.locator('option:checked')).to_have_text('Keep recorded producer')
+        form.locator('input[name=score]').fill('1');form.locator('input[name=reason]').fill('UNIT score-only edit')
+        form.get_by_role('button',name='Save verdict',exact=True).click()
+        expect(page.locator('summary').filter(has_text='feedback-unit-1')).to_contain_text('Revision 2')
+        assert 'source_kind' not in next(x['body'] for x in state['calls'] if x['method']=='PATCH')
+        page.locator('summary').filter(has_text='feedback-unit-1').click()
+        form=page.get_by_role('heading',name='Revise verdict',exact=True).locator('..')
+        form.locator('select[name=source_kind]').select_option(kind);form.locator('input[name=reason]').fill('UNIT explicit reaffirmation')
+        form.get_by_role('button',name='Save verdict',exact=True).click()
+        expect(page.locator('summary').filter(has_text='feedback-unit-1')).to_contain_text('Revision 3')
+        assert [x for x in state['calls'] if x['method']=='PATCH'][-1]['body']['source_kind']==kind
+
+
+@pytest.mark.parametrize('kind',['agent','llm','code','decision','<img src=x onerror=alert(1)>',None])
+def test_legacy_backend_cannot_silently_relabel_nonhuman_revision(producer_workspace,kind):
+    # AC-PHX-FOR-101.6/.7: missing capabilities must not enable an unsafe edit.
+    with producer_workspace(descriptor=None,rows=[producer_row(kind,None)]) as (page,state):
+        page.locator('summary').filter(has_text='feedback-unit-1').click()
+        assert page.get_by_role('heading',name='Revise verdict',exact=True).count()==0
+        expect(page.get_by_text('Upgrade the collector before revising this producer label.',exact=True)).to_be_visible()
+        assert page.locator('#qw-body img').count()==0
+        assert not [x for x in state['calls'] if x['method']=='PATCH']
+
+
+@pytest.mark.parametrize('changed',[False,True])
+def test_producer_uncertain_retry_keeps_or_replaces_request_key(producer_workspace,changed):
+    # AC-PHX-FOR-101.6: producer changes are part of the durable draft identity.
+    with producer_workspace(fail_save=True) as (page,state):
+        form=page.get_by_role('heading',name='Record verdict',exact=True).locator('..')
+        form.locator('select[name=source_kind]').select_option('agent');form.locator('input[name=score]').fill('0')
+        form.get_by_role('button',name='Save verdict',exact=True).click()
+        expect(page.locator('#qw-status')).to_contain_text('Retry this draft')
+        if changed:form.locator('select[name=source_kind]').select_option('code')
+        form.get_by_role('button',name='Save verdict',exact=True).click()
+        expect(page.locator('summary').filter(has_text='feedback-unit-1')).to_be_visible()
+        saves=[x for x in state['calls'] if x['method']=='POST' and x['path']=='feedback']
+        assert len(saves)==2 and (saves[0]['headers']['idempotency-key']!=saves[1]['headers']['idempotency-key']) is changed
+        assert saves[1]['body']['source_kind']==('code' if changed else 'agent')
+
+
+@pytest.mark.parametrize('width',[390,768,1280])
+def test_producer_control_is_keyboard_accessible_and_has_44px_target(producer_workspace,width):
+    # AC-PHX-FOR-101.6/.7: new controls fit narrow and desktop viewports.
+    with producer_workspace(width=width) as (page,state):
+        form=page.get_by_role('heading',name='Record verdict',exact=True).locator('..')
+        control=form.locator('select[name=source_kind]');control.focus()
+        expect(control).to_be_focused();assert control.bounding_box()['height']>=44
+        # Native select type-ahead works on Darwin and Linux without form submit.
+        page.keyboard.press('h')
+        assert control.input_value() in PRODUCER_DESCRIPTOR['source_kinds']
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+@pytest.mark.parametrize('kind,basis',[({'toString':{}},'owner-declared'),(['human'],'owner-declared'),('human',None),('decision','owner-declared')])
+def test_producer_history_separates_label_basis_and_actor_without_html(producer_workspace,kind,basis):
+    # AC-PHX-FOR-101.7/.8: malformed labels are unknown and never execute.
+    row=producer_row(kind,basis);row['actor']='<img src=x onerror=alert(1)> UNIT actor';row['payload']['provenance']='UNIT local OS account'
+    with producer_workspace(rows=[row],hosted=True,width=390) as (page,state):
+        page.locator('summary').filter(has_text='feedback-unit-1').click()
+        label=page.get_by_text('Recorded producer: '+({'human':'Human','decision':'Decision'}.get(kind) if isinstance(kind,str) else 'Unknown label'),exact=True)
+        expect(label).to_be_visible()
+        expect(page.get_by_text('Recorded actor: '+row['actor'],exact=True)).to_be_visible()
+        page.get_by_role('button',name='Read verdict history',exact=True).click()
+        expect(page.locator('.qw-history')).to_be_visible()
+        expect(page.locator('.qw-history').get_by_text('Recorded producer:',exact=False)).to_be_visible()
+        expect(page.locator('.qw-history').get_by_text('Recorded provenance: UNIT local OS account',exact=True)).to_be_visible()
+        assert page.locator('#qw-body img').count()==0 and page.locator('select[name=source_kind]').count()==0
+        assert not [x for x in state['calls'] if x['method']!='GET']
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+def test_unavailable_producer_is_not_reported_as_missing_declaration(producer_workspace):
+    # AC-PHX-FOR-101.7: privacy/erasure unavailability is not a legacy assertion.
+    row={'id':'feedback-unit-1','revision':1,'state':'unavailable'}
+    with producer_workspace(rows=[row],hosted=True) as (page,state):
+        page.locator('summary').filter(has_text='feedback-unit-1').click()
+        expect(page.get_by_text('Producer details are unavailable.',exact=True)).to_be_visible()
+        assert page.get_by_text('Legacy or unverified label. No explicit producer declaration was recorded.',exact=True).count()==0
