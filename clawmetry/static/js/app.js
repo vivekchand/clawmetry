@@ -5608,7 +5608,7 @@ async function loadQualityTab() {
     var pe = document.getElementById('q-patterns');
     var re = document.getElementById('q-runs');
     var msg = t('quality.store_unavailable', null,
-                'This view needs your local session history. No history is available here.');
+                'Session grade history is unavailable in this view. Open the review workspace below for application feedback and datasets.');
     if (pe) pe.innerHTML = '<li class="q-empty" style="grid-column:1/-1;">' + escHtml(msg) + '</li>';
     if (re) re.innerHTML = '<li class="q-empty">' + escHtml(msg) + '</li>';
     var st = document.getElementById('q-status-line');
