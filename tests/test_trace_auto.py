@@ -192,3 +192,138 @@ def test_a_foreign_prepush_hook_is_never_clobbered(tmp_path, monkeypatch):
     with open(os.path.join(hooks, "pre-push")) as fh:
         assert "someone elses hook" in fh.read()
     assert trace_auto._flag(repo, trace_auto.CFG_AUTO) is False
+
+
+def test_render_comment_guards_nonfinite_bool_string_costs_and_malformed_models():
+    bad_bundle = {
+        "attribution": "exact",
+        "summary": {
+            "prompts": True,
+            "turns": float("inf"),
+            "tools": "bad",
+            "cost_usd": float("nan"),
+            "models": {
+                "z-model": 2,
+                "a-model": 2,
+                "bad-bool": True,
+                "bad-nan": float("nan"),
+            },
+        },
+    }
+    body = trace_auto.render_comment(bad_bundle, "  https://trace.example/ok  ")
+    assert "[View the trace](https://trace.example/ok)" in body
+    assert "| 0 | 0 | 0 | $0.00 | `exact` |" in body
+    assert "a-model (50%) · z-model (50%)" in body
+    assert "$nan" not in body.lower() and "$inf" not in body.lower()
+
+    str_cost = trace_auto.render_comment(
+        {"attribution": "exact", "summary": {"cost_usd": "1.5"}},
+        "https://trace.example/ok",
+    )
+    assert "$1.50" in str_cost
+
+    bool_cost = trace_auto.render_comment(
+        {"attribution": "exact", "summary": {"cost_usd": True}},
+        "https://trace.example/ok",
+    )
+    assert "$0.00" in bool_cost
+
+    empty_body = trace_auto.render_comment(None, None)
+    assert "[View the trace](None)" not in empty_body
+    assert trace_auto.COMMENT_MARKER in empty_body
+
+
+def test_post_comment_rejects_invalid_pr_and_empty_body_before_invoking_gh(tmp_path, monkeypatch):
+    monkeypatch.setattr(trace_auto, "_gh_available", lambda: True)
+    calls = []
+
+    def _record(cmd, **kw):
+        calls.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _record)
+    for bad_pr in ("", "   ", "-R", chr(45) * 2 + "repo", None, True):
+        res = trace_auto.post_comment(str(tmp_path), bad_pr, "body")
+        assert res["ok"] is False, bad_pr
+    assert trace_auto.post_comment(str(tmp_path), "42", "   ")["ok"] is False
+    assert calls == [], f"gh was invoked with invalid args: {calls}"
+
+
+def test_post_comment_updates_when_marker_has_missing_url_and_handles_corrupt_listing(tmp_path, monkeypatch):
+    monkeypatch.setattr(trace_auto, "_gh_available", lambda: True)
+    edit_flag = chr(45) * 2 + "edit-last"
+
+    calls = []
+
+    def _fake_no_url(cmd, **kw):
+        calls.append(cmd)
+        if "view" in cmd:
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"comments": [{"body": "old " + trace_auto.COMMENT_MARKER, "url": None}]}),
+                stderr="",
+            )
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_no_url)
+    res = trace_auto.post_comment(str(tmp_path), "42", "updated body")
+    assert res["ok"] is True and res["updated"] is True
+    assert any(edit_flag in c for c in calls)
+
+    for bad_stdout in ("not-json", "null", json.dumps({"comments": ["bad-item"]})):
+        calls2 = []
+
+        def _fake_corrupt(cmd, **kw):
+            calls2.append(cmd)
+            if "view" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=bad_stdout, stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="posted", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", _fake_corrupt)
+        res2 = trace_auto.post_comment(str(tmp_path), "42", "fresh body")
+        assert res2["ok"] is True and res2["updated"] is False
+        assert not any(edit_flag in c for c in calls2)
+
+
+def test_run_skips_comment_when_publish_omits_url_and_tolerates_non_mapping_rows(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    monkeypatch.setattr(trace_auto.trace_capture, "infer_range", lambda r: "a..b")
+    monkeypatch.setattr(
+        trace_auto.trace_capture,
+        "read_commits",
+        lambda r, rng: ["bad-commit", {"sha": "x", "session_id": "s1", "ts": 100, "short_sha": "x", "subject": "s", "author": "A"}],
+    )
+    monkeypatch.setattr(trace_auto.trace_capture, "infer_pr", lambda r: "42")
+    monkeypatch.setattr(trace_auto.trace_capture, "resolve_sessions", lambda c, s: (["s1"], "exact"))
+    monkeypatch.setattr(trace_auto.trace_capture, "publish", lambda b: {"ok": True, "url": None})
+
+    posted = []
+    monkeypatch.setattr(trace_auto, "post_comment", lambda *a, **kw: posted.append((a, kw)) or {"ok": True})
+
+    class _FakeStore:
+        def query_sessions(self, limit=1000):
+            return [None, "bad", {"session_id": "s1", "cost_usd": 0.5}]
+
+        def query_events(self, session_id=None, limit=5000):
+            return [None, {"ts": 90, "event_type": "message", "token_count": 5, "cost_usd": 0.5,
+                           "data": {"role": "user", "content": "hi"}}]
+
+    res = trace_auto.run(repo, force_publish=True, store=_FakeStore())
+    assert res["ok"] is True
+    assert res["published"] is True
+    assert posted == []
+    assert res["comment"]["ok"] is False
+
+
+def test_flag_rejects_flag_like_key_and_set_policy_tolerates_missing_repo(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+
+    def _boom(*a, **kw):
+        raise AssertionError("git should not be called for flag-like config key")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(trace_auto, "_git", _boom)
+        assert trace_auto._flag(repo, "-l", default=True) is True
+        assert trace_auto._flag(repo, "", default=True) is True
+
+    trace_auto.set_policy(str(tmp_path / "does-not-exist"), publish=True)
