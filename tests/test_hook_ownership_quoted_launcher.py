@@ -155,3 +155,70 @@ def test_stateless_uninstall_leaves_a_live_hook_alone(tmp_path, monkeypatch):
 
     cmds = [h["command"] for e in _pretool(settings) for h in e["hooks"]]
     assert any("hook claude-code" in c for c in cmds)
+
+
+def test_normalize_command_strips_mixed_case_exe_at_token_end_only():
+    upper_win = '"C:\\Program Files\\ClawMetry\\clawmetry.EXE" hook claude-code'
+    mixed_win = '"C:\\Program Files\\ClawMetry\\clawmetry.Exe" hook claude-code'
+    assert hook_ownership.hook_is_ours({"command": upper_win}, (MARKER,))
+    assert hook_ownership.hook_is_ours({"command": mixed_win}, (MARKER,))
+    assert "/opt/my.exec/clawmetry" in hook_ownership.normalize_command(
+        "/opt/my.exec/clawmetry hook claude-code"
+    )
+
+
+def test_command_binary_strips_windows_quotes_under_nt_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook_ownership.os, "name", "nt")
+    cmd = '"C:\\Program Files\\ClawMetry\\clawmetry.exe" hook claude-code'
+    assert hook_ownership.command_binary(cmd) == "C:\\Program Files\\ClawMetry\\clawmetry.exe"
+
+    d = tmp_path / "Program Files" / "ClawMetry"
+    d.mkdir(parents=True)
+    exe = d / "clawmetry.exe"
+    exe.write_text("binary")
+    quoted_exe = f'"{exe}" hook claude-code'
+    assert hook_ownership.command_binary(quoted_exe) == str(exe)
+    assert hook_ownership.command_binary_exists(quoted_exe) is True
+    exe.unlink()
+    assert hook_ownership.command_binary_exists(quoted_exe) is False
+
+
+def test_command_binary_exists_rejects_directories(tmp_path):
+    d = tmp_path / "Application Support"
+    d.mkdir(parents=True)
+    assert hook_ownership.command_binary_exists(f"'{d}' hook claude-code") is False
+
+
+def test_malformed_non_list_hooks_never_crash_split_prune_or_foreign_count():
+    entries = [
+        {"matcher": "*", "hooks": 42},
+        {"matcher": "*", "hooks": "raw-string"},
+        {"matcher": "*", "hooks": [{"command": PLAIN}]},
+    ]
+    assert hook_ownership.split_entry({"hooks": 42}, (MARKER,)) == ([], [])
+    assert hook_ownership.split_entry({"hooks": "raw-string"}, (MARKER,)) == ([], [])
+    assert hook_ownership.foreign_hook_count(entries, (MARKER,)) == 0
+    kept, removed = hook_ownership.prune_our_hooks(entries, (MARKER,))
+    assert removed == 1
+    assert kept == [{"matcher": "*", "hooks": 42}, {"matcher": "*", "hooks": "raw-string"}]
+
+
+def test_hook_timeout_ceiling_rejects_negative_optout_and_clamp_guards_nonfinite_bool():
+    assert hook_ownership.hook_timeout_ceiling_s(
+        {"CLAWMETRY_HOOK_TIMEOUT_MAX_S": "-5"}
+    ) == hook_ownership.DEFAULT_HOOK_TIMEOUT_CEILING_S
+    assert hook_ownership.hook_timeout_ceiling_s(
+        {"CLAWMETRY_HOOK_TIMEOUT_MAX_S": 120}
+    ) == 120
+    assert hook_ownership.hook_timeout_ceiling_s(
+        {"CLAWMETRY_HOOK_TIMEOUT_MAX_S": True}
+    ) == hook_ownership.DEFAULT_HOOK_TIMEOUT_CEILING_S
+    assert hook_ownership.clamp_hook_timeout(
+        float("inf"), {"CLAWMETRY_HOOK_TIMEOUT_MAX_S": "300"}
+    ) == 300
+    assert hook_ownership.clamp_hook_timeout(
+        True, {"CLAWMETRY_HOOK_TIMEOUT_MAX_S": "300"}
+    ) == 0
+    assert hook_ownership.clamp_hook_timeout(
+        -10, {"CLAWMETRY_HOOK_TIMEOUT_MAX_S": "300"}
+    ) == 0
