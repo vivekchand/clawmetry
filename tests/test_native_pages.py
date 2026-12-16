@@ -171,3 +171,124 @@ def test_unsupported_cursor_equality_is_not_called_and_warning_has_no_input(
     assert "invalid saved cursor" in warnings[0]
     assert "synthetic-private-cursor-payload" not in warnings[0]
     assert str(path) not in warnings[0]
+
+
+def test_empty_then_appended_file_upgrades_head_prefix_and_detects_inplace_rewrite(tmp_path):
+    from clawmetry.native_pages import read_jsonl_page
+
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(b"")
+    first = read_jsonl_page(path, limit=10)
+    assert first["caught_up"] is True
+    assert first["cursor"]["head_length"] == 0
+
+    head_rec = json.dumps({"id": "orig-head", "pad": "A" * 64}).encode() + b"\n"
+    tail_rec = json.dumps({"id": "shared-tail", "pad": "Z" * 64}).encode() + b"\n"
+    with path.open("ab") as stream:
+        stream.write(head_rec + tail_rec)
+
+    second = read_jsonl_page(path, cursor=first["cursor"], limit=10)
+    assert second["reset"] is False
+    assert [r["id"] for r in second["records"]] == ["orig-head", "shared-tail"]
+    assert second["cursor"]["head_length"] == 64
+
+    # Rewrite bytes 0..len(head_rec) in place (same inode, same trailing anchor).
+    new_head = json.dumps({"id": "diff-head", "pad": "B" * 64}).encode() + b"\n"
+    assert len(new_head) == len(head_rec)
+    with path.open("r+b") as stream:
+        stream.seek(0)
+        stream.write(new_head)
+
+    third = read_jsonl_page(path, cursor=second["cursor"], limit=10)
+    assert third["reset"] is True
+    assert [r["id"] for r in third["records"]] == ["diff-head", "shared-tail"]
+
+
+def test_source_replacement_resets_stale_source_errors_while_keeping_cursor_errors(tmp_path):
+    from clawmetry.native_pages import read_jsonl_page
+
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(b'bad\n{"id":1}\n')
+    first = read_jsonl_page(path, limit=10)
+    assert first["cursor"]["source_errors"] == 1
+    assert first["coverage"] == "partial"
+    assert first["error"] == "malformed_records"
+
+    replacement = tmp_path / "clean.jsonl"
+    replacement.write_bytes(b'{"id":2}\n')
+    replacement.replace(path)
+
+    second = read_jsonl_page(path, cursor=first["cursor"], limit=10)
+    assert second["reset"] is True
+    assert second["records"] == [{"id": 2}]
+    assert second["cursor"]["source_errors"] == 0
+    assert second["coverage"] == "complete"
+    assert "error" not in second
+
+    # Invalid-cursor coverage gaps still persist across subsequent replacements.
+    bad_cursor_page = read_jsonl_page(path, cursor={"schema": 999}, limit=10)
+    assert bad_cursor_page["cursor"]["cursor_errors"] == 1
+    replacement2 = tmp_path / "clean2.jsonl"
+    replacement2.write_bytes(b'{"id":3}\n')
+    replacement2.replace(path)
+    after_replace = read_jsonl_page(path, cursor=bad_cursor_page["cursor"], limit=10)
+    assert after_replace["reset"] is True
+    assert after_replace["cursor"]["cursor_errors"] == 1
+    assert after_replace["coverage"] == "partial"
+
+
+def test_read_jsonl_preview_preserves_first_record_after_head_and_boundary_tail(tmp_path):
+    from clawmetry.native_pages import read_jsonl_preview
+
+    small = tmp_path / "small.jsonl"
+    small.write_bytes(b'{"id":0}\n{"id":1}\n{"id":2}\n')
+    assert [r["id"] for r in read_jsonl_preview(small, limit=2)] == [0, 1, 2]
+
+    five = tmp_path / "five.jsonl"
+    five.write_bytes(b"".join(f'{{"id":{i}}}\n'.encode() for i in range(5)))
+    assert [r["id"] for r in read_jsonl_preview(five, limit=2)] == [0, 1, 2, 3]
+
+    # Build a >64 KiB file where size - 65536 lands on an exact newline boundary.
+    big = tmp_path / "big.jsonl"
+    tail_first = b'{"id":"tail-first"}\n'
+    tail_last = b'{"id":"tail-last"}\n'
+    tail_pad_len = 65536 - len(tail_first) - len(tail_last)
+    filler_line = b'{"id":"pad","p":"' + b"x" * (tail_pad_len - len(b'{"id":"pad","p":""}\n')) + b'"}\n'
+    assert len(tail_first) + len(filler_line) + len(tail_last) == 65536
+    prefix = b'{"id":"head0"}\n{"id":"head1"}\n' + (b'{"id":"mid","p":"' + b"m" * 200 + b'"}\n') * 5
+    big.write_bytes(prefix + tail_first + filler_line + tail_last)
+    seen_ids = [r["id"] for r in read_jsonl_preview(big, limit=3)]
+    assert "head0" in seen_ids
+    assert "tail-first" in seen_ids
+    assert "tail-last" in seen_ids
+
+
+def test_read_jsonl_preview_handles_oversized_tail_line_and_invalid_limits(tmp_path):
+    from clawmetry.native_pages import read_jsonl_preview
+
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(b'{"id":0}\n{"id":1}\n{"id":2}\n')
+    assert [r["id"] for r in read_jsonl_preview(path, limit="2")] == [0, 1, 2]
+    for bad_limit in (None, "bad", True, False):
+        assert read_jsonl_preview(path, limit=bad_limit) == []
+
+    giant_tail = tmp_path / "giant_tail.jsonl"
+    giant_tail.write_bytes(
+        b'{"id":"head"}\n' + b'{"id":"giant","body":"' + b"x" * 100000 + b'"}\n'
+    )
+    assert [r["id"] for r in read_jsonl_preview(giant_tail, limit=1)] == ["head"]
+
+
+def test_read_jsonl_page_rejects_boolean_bounds(tmp_path):
+    from clawmetry.native_pages import read_jsonl_page
+
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(b'{"id":0}\n')
+    for kwargs in (
+        {"limit": True},
+        {"max_bytes": False},
+        {"max_record_bytes": True},
+    ):
+        page = read_jsonl_page(path, **kwargs)
+        assert page["error"] == "source_unavailable", kwargs
+        assert page["records"] == [], kwargs
