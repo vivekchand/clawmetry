@@ -26,6 +26,7 @@ Module-level helpers (``_gw_invoke``, ``_get_crons``, ``_get_sessions_dir``,
 """
 
 import json
+import math
 import os
 from collections import defaultdict
 from datetime import datetime
@@ -161,9 +162,23 @@ def _ls_call(method_name, **kwargs):
         return None
 
 
+def _safe_int(val, default=0):
+    """Parse finite non-boolean numeric value as int, else return default."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _parse_iso_to_ms(ts):
     """Best-effort ISO-8601 → epoch-ms. Returns 0 on any failure."""
-    if not ts:
+    if not ts or isinstance(ts, bool):
+        return 0
+    if isinstance(ts, float) and not math.isfinite(ts):
         return 0
     if isinstance(ts, (int, float)):
         return int(ts)
@@ -224,7 +239,7 @@ def _row_to_cron_job(row):
         "name": row.get("name") or row.get("cron_id", ""),
         "schedule": schedule or {},
         "enabled": bool(row.get("enabled", True)),
-        "createdAtMs": int(extras.get("createdAtMs") or 0),
+        "createdAtMs": _safe_int(extras.get("createdAtMs"), 0),
         "state": {
             "lastRunAtMs": _parse_iso_to_ms(row.get("last_run_at")),
             "lastStatus": row.get("last_status") or "pending",
@@ -270,6 +285,8 @@ def _try_local_store_crons():
         return None
     jobs = []
     for r in rows:
+        if not isinstance(r, dict):
+            continue
         try:
             j = _row_to_cron_job(r)
         except Exception:
