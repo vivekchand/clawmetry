@@ -88,3 +88,44 @@ def test_constants_in_expected_range():
     """Sanity-check the exported thresholds."""
     assert 0.5 <= _HB_LOOP_SIM <= 1.0
     assert _HB_LOOP_MIN >= 2
+
+
+def test_parse_iso_ts_accepts_lowercase_z_and_guards_bad_inputs():
+    from routes.heartbeat import _parse_iso_ts
+
+    ts = _parse_iso_ts("2026-12-16T01:02:03z")
+    assert ts > 0.0
+    assert _parse_iso_ts("  2026-12-16T01:02:03Z ") == ts
+    assert _parse_iso_ts(None) == 0.0
+    assert _parse_iso_ts(True) == 0.0
+    assert _parse_iso_ts(float("nan")) == 0.0
+
+
+def test_malformed_jsonl_lines_do_not_abort_heartbeat_parsing(tmp_path):
+    """Non-dict JSON lines, non-dict message fields, and non-string text blocks are skipped cleanly."""
+    from routes.heartbeat import _compute_heartbeat_data
+
+    now_iso = datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "z")
+    for i in range(3):
+        fpath = tmp_path / f"heartbeat-mal-{i:02d}.jsonl"
+        lines = [
+            "null",
+            "[1, 2, 3]",
+            json.dumps({"type": "message", "timestamp": now_iso, "message": "not-a-dict"}),
+            json.dumps({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": 12345}]},
+            }),
+            json.dumps({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Repeated loop prompt check"}]},
+            }),
+        ]
+        fpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    summary = _compute_heartbeat_data(str(tmp_path))
+    assert summary["action_count"] == 3
+    loops = _detect_heartbeat_loops(str(tmp_path))
+    assert len(loops) == 1 and loops[0]["repeat_count"] == 3
