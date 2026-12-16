@@ -71,3 +71,11 @@ Fresh actual model trace d4abe0cb51b1f7291331cb07a825e1e1 retained its query/res
 ## Remote CI generated contract checks
 
 PR #7080 exposed two generated-artifact omissions: the module map did not include the new normalization module, and the spans golden lacked the two optional source/kind fields on three legacy rows. Both artifacts were regenerated with the existing generators. No expected values or assertions were removed. Independent metadata review approved exact two-path diff SHA-256 78fb1fd35d45890012c2f4e4b9682b936453c79410d4992b3ba0c8929ff5782b. Reviewer and root verified the two golden tests and module-map drift guard.
+
+## CI audit coverage and advisory remediation
+
+The dependency discovery guard caught the new support-bot requirements file outside the audit's range-file declarations. Added it to the existing transitive-resolve audit path; all 14 discovery guards pass. CodeQL flagged case-sensitive script extraction in the UI test harness; uppercase script tags now have a passing explicit regression. No rendering sanitizer was introduced or weakened.
+
+The security gate also detected newly published GHSA-rfgr-cjwv-66j6 in pre-existing CI-only OpenClaw dependencies: semver 7.8.5. The same-major 7.8.6 patch was published November 2, outside the seven-day cooldown. A narrow override/lock update leaves the OpenClaw and Node pins unchanged. Existing artifact: two npm advisories and one OSV advisory; local post-fix npm audit: zero findings. Installed the exact lock in this isolated worktree, booted its real gateway on loopback18879 with a disposable state/config path, and verified HTTP200 from /ready. Native local Node26 smoke complements the existing remote Node22 boot gate. The disposable gateway was stopped by its verified PID.
+
+Independent four-path CI/security delta approval: SHA-256 5329a7f427912663f1e704e4aa9db1ebabdac897491b25aa13df56b69aecd421. No audit baseline, assertion or gate was weakened.

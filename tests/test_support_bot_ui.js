@@ -24,7 +24,10 @@ function response(data, status=200) { return {ok:status<400,status,json:async()=
 async function fetch(url, opts) { calls.push({url,opts}); if (url==='/api/config') return response(config); if (url==='/api/conversations') return response({conversation_id:'owned-1'}); if (url==='/api/chat') return new Promise(resolve=>{pending=()=>resolve(response(reply));}); throw Error(url); }
 const store = new Map();
 const sandbox = {document:{getElementById:id=>dom[id],createElement:tag=>new Element(tag),querySelectorAll:()=>suggestions},sessionStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)},fetch,URL,AbortController,setTimeout,clearTimeout,console};
-const script = fs.readFileSync(path.join(__dirname, '../examples/otel/support-bot/templates/index.html'),'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+const template = fs.readFileSync(path.join(__dirname, '../examples/otel/support-bot/templates/index.html'),'utf8');
+const scriptPattern = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/i;
+assert.equal('<SCRIPT>case-insensitive extraction</SCRIPT>'.match(scriptPattern)[1], 'case-insensitive extraction');
+const script = template.match(scriptPattern)[1];
 vm.runInNewContext(script,sandbox);
 const settle = () => new Promise(resolve=>setImmediate(resolve));
 function flatten(n) { return [n,...n.children.flatMap(flatten)]; }
