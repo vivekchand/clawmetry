@@ -1117,6 +1117,14 @@ jobs:
           tests/test_quality_pro_consumer.py
           -q --tb=short
 
+      - name: Windows quality creation owner diagnostic
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_authority.py
+          -q -s --tb=short -k native_windows_owner_creation_diagnostic
+
       - name: Pairing audit write retries (owned store)
         timeout-minutes: 2
         run: >-

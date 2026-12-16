@@ -21,6 +21,42 @@ def server():
     yield None
 
 
+def _set_disposable_windows_security(path,created_stat,*,owner=None):
+    """Test-only ACL setup for a positively identified, newly created fixture.
+
+    Never used by production bootstrap and never enables a privilege. The
+    caller must capture created_stat immediately after its own fixture create.
+    """
+    api=qa._WindowsPrivateFiles();c,w=api.c,api.w
+    current=path.lstat()
+    assert (current.st_dev,current.st_ino)==(created_stat.st_dev,created_stat.st_ino)
+    assert not getattr(current,"st_file_attributes",0)&0x400
+    handle=api.kernel.CreateFileW(str(path),0xe0080,3,None,3,0x02200000,None)
+    assert handle!=c.c_void_p(-1).value,"Cannot open the disposable fixture's security handle."
+    descriptor=c.c_void_p()
+    try:
+        info=api.information(handle)
+        assert (info.index_high<<32)|info.index_low==created_stat.st_ino
+        assert (path.lstat().st_dev,path.lstat().st_ino)==(created_stat.st_dev,created_stat.st_ino)
+        api.adv.GetSecurityDescriptorOwner.argtypes=[c.c_void_p,c.POINTER(c.c_void_p),c.POINTER(w.BOOL)]
+        api.adv.GetSecurityDescriptorOwner.restype=w.BOOL
+        api.adv.GetSecurityDescriptorDacl.argtypes=[c.c_void_p,c.POINTER(w.BOOL),c.POINTER(c.c_void_p),c.POINTER(w.BOOL)]
+        api.adv.GetSecurityDescriptorDacl.restype=w.BOOL
+        api.adv.SetSecurityInfo.argtypes=[w.HANDLE,c.c_int,w.DWORD,c.c_void_p,c.c_void_p,c.c_void_p,c.c_void_p]
+        api.adv.SetSecurityInfo.restype=w.DWORD
+        sddl="O:"+(owner or api.user)+"D:P(A;;FA;;;"+api.user+")"
+        assert api.adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl,1,c.byref(descriptor),None)
+        sid,acl=c.c_void_p(),c.c_void_p()
+        defaulted,present=w.BOOL(),w.BOOL()
+        assert api.adv.GetSecurityDescriptorOwner(descriptor,c.byref(sid),c.byref(defaulted))
+        assert api.adv.GetSecurityDescriptorDacl(descriptor,c.byref(present),c.byref(acl),c.byref(defaulted)) and present.value
+        assert api.adv.SetSecurityInfo(handle,1,0x80000005,sid,None,acl,None)==0
+        assert api.identity(handle)[:3]==(info.volume,info.index_high,info.index_low)
+    finally:
+        if descriptor:api.kernel.LocalFree(descriptor)
+        api.close(handle)
+
+
 @pytest.fixture
 def authority(tmp_path,monkeypatch):
     from clawmetry import local_store as ls
@@ -30,7 +66,10 @@ def authority(tmp_path,monkeypatch):
     monkeypatch.setattr(ls,"_writer_owner",True)
     monkeypatch.setattr(ls,"_daemon_registered",lambda:False)
     monkeypatch.setattr(qa,"_authority",None)
+    assert not path.exists()
     store=ls.LocalStore()
+    if os.name=="nt":
+        _set_disposable_windows_security(path,path.lstat())
     scope=qa.initialize(path)
     nonce=json.loads((qa.authority_directory(path)/"bootstrap.json").read_text())["nonce"]
     yield store,scope,nonce
@@ -88,7 +127,7 @@ def test_private_permissions_and_symlinks_fail_closed(authority,tmp_path):
 
 
 @pytest.mark.skipif(os.name!="nt",reason="Requires native Windows owner/DACL APIs")
-def test_native_windows_acl_rejects_another_reader(authority,tmp_path):
+def test_native_windows_acl_rejects_another_reader(tmp_path):
     import subprocess
     path=tmp_path/"private-auth.json"
     qa._write_private(path,{"test":"not a secret"})
@@ -96,6 +135,230 @@ def test_native_windows_acl_rejects_another_reader(authority,tmp_path):
     subprocess.run(["icacls",str(path),"/grant","*S-1-1-0:(R)"],check=True,capture_output=True)
     with pytest.raises(qa.AuthorityError):
         qa.verify_private(path)
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows creation and token APIs")
+def test_native_windows_owner_creation_diagnostic(tmp_path,record_property,monkeypatch):
+    import msvcrt
+    api=qa._WindowsPrivateFiles()
+    directory=tmp_path/"owned-directory"
+    qa._windows_create_directory(directory)
+    original=qa._WindowsPrivateFiles.create_file
+    observed=[]
+    original_convert=msvcrt.open_osfhandle
+    descriptors=[]
+    def convert(handle,flags):
+        assert flags&os.O_NOINHERIT
+        fd=original_convert(handle,flags)
+        try:
+            assert not os.get_inheritable(fd) and not os.get_handle_inheritable(handle)
+            descriptors.append(True)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    monkeypatch.setattr(msvcrt,"open_osfhandle",convert)
+    def create(self,path,attributes):
+        handle=original(self,path,attributes)
+        try:
+            self.kernel.GetHandleInformation.argtypes=[self.w.HANDLE,self.c.POINTER(self.w.DWORD)]
+            self.kernel.GetHandleInformation.restype=self.w.BOOL
+            flags=self.w.DWORD()
+            assert self.kernel.GetHandleInformation(handle,self.c.byref(flags)) and not flags.value&1
+            assert not attributes.inherit
+            info=self.information(handle)
+            assert info.size_high==0 and info.size_low==0
+            self.verify(handle,directory=False,fresh=True)
+            observed.append(True)
+            return handle
+        except BaseException:
+            self.discard(handle);self.close(handle)
+            raise
+    monkeypatch.setattr(qa._WindowsPrivateFiles,"create_file",create)
+    path=directory/"metadata.json"
+    qa._write_private(path,{"fixture":"private from creation"})
+    directory_handle=api.open(directory)
+    file_handle=api.open(path)
+    ordinary=tmp_path/"ordinary-default-owner.txt"
+    ordinary.write_text("disposable diagnostic")
+    ordinary_handle=api.open(ordinary)
+    try:
+        diagnostic={"token_owner_matches_user":api.default_owner==api.user,
+            "elevated":api.elevated,
+            "ordinary_owner_matches_token_owner":api.security(ordinary_handle)["owner"]==api.default_owner,
+            "private_directory_owner_matches_user":api.security(directory_handle)["owner"]==api.user,
+            "private_file_owner_matches_user":api.security(file_handle)["owner"]==api.user}
+        api.verify(directory_handle,directory=True,fresh=True)
+        api.verify(file_handle,directory=False,fresh=True)
+        record_property("quality_windows_owner_diagnostic",json.dumps(diagnostic,sort_keys=True))
+        print("quality_windows_owner_diagnostic="+json.dumps(diagnostic,sort_keys=True))
+        assert diagnostic["private_directory_owner_matches_user"] and diagnostic["private_file_owner_matches_user"]
+    finally:
+        for handle in (ordinary_handle,file_handle,directory_handle):api.close(handle)
+    assert qa._read_private(path)=={"fixture":"private from creation"}
+    qa._write_private(path,{"fixture":"replaced through retained handle"})
+    assert qa._read_private(path)=={"fixture":"replaced through retained handle"}
+    assert len(observed)==2 and len(descriptors)==4
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows security descriptors")
+@pytest.mark.parametrize("directory",[False,True])
+@pytest.mark.parametrize("unsafe",["other_reader","admin_owner"])
+def test_native_windows_unsafe_existing_paths_are_not_repaired(tmp_path,monkeypatch,directory,unsafe):
+    import subprocess
+    from clawmetry import local_store
+    api=qa._WindowsPrivateFiles()
+    if unsafe=="admin_owner" and not api.elevated:
+        pytest.skip("Requires an elevated native runner for an Administrators-owned negative fixture.")
+    path=tmp_path/"unsafe-existing"
+    if directory:qa._windows_create_directory(path)
+    else:qa._write_private(path,{"unchanged":"fixture"})
+    if unsafe=="admin_owner":_set_disposable_windows_security(path,path.lstat(),owner="S-1-5-32-544")
+    else:subprocess.run(["icacls",str(path),"/grant","*S-1-1-0:(R)"],check=True,capture_output=True)
+    handle=api.open(path)
+    try:before=(api.identity(handle),api.security(handle))
+    finally:api.close(handle)
+    monkeypatch.setattr(local_store,"_writer_owner",True)
+    with pytest.raises(qa.AuthorityError):
+        if directory:qa.initialize(tmp_path/"not-opened.duckdb",directory=path)
+        else:qa._write_private(path,{"must_not_replace":"fixture"})
+    with pytest.raises(qa.AuthorityError):qa._windows_security(path,restrict=True)
+    handle=api.open(path)
+    try:assert (api.identity(handle),api.security(handle))==before
+    finally:api.close(handle)
+    if directory:assert list(path.iterdir())==[]
+    else:assert json.loads(path.read_text())=={"unchanged":"fixture"}
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows owner assignment on disposable fixtures")
+def test_native_windows_admin_owned_database_remains_refused(authority):
+    api=qa._WindowsPrivateFiles()
+    if not api.elevated:pytest.skip("Requires an elevated native runner for an Administrators-owned negative fixture.")
+    ctx=context(authority)
+    path=qa.Path(os.environ["CLAWMETRY_LOCAL_STORE_PATH"])
+    _set_disposable_windows_security(path,path.lstat(),owner="S-1-5-32-544")
+    handle=api.open(path)
+    try:before=(api.identity(handle),api.security(handle))
+    finally:api.close(handle)
+    assert before[1]["owner"]!=api.user
+    with pytest.raises(qa.AuthorityError):qa.verify_actor_context(ctx,authority[0])
+    handle=api.open(path)
+    try:assert (api.identity(handle),api.security(handle))==before
+    finally:api.close(handle)
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows junction/reparse behavior")
+def test_native_windows_reparse_paths_never_receive_private_data(tmp_path,monkeypatch):
+    import subprocess
+    from clawmetry import local_store
+    target=tmp_path/"real-directory"
+    qa._windows_create_directory(target)
+    link=tmp_path/"redirect-directory"
+    subprocess.run(["cmd","/c","mklink","/J",str(link),str(target)],check=True,capture_output=True)
+    assert link.lstat().st_file_attributes&0x400
+    monkeypatch.setattr(local_store,"_writer_owner",True)
+    with pytest.raises(qa.AuthorityError):qa.initialize(tmp_path/"not-opened.duckdb",directory=link)
+    with pytest.raises(qa.AuthorityError):qa._write_private(link/"must-not-exist.json",{"fixture":"secret"})
+    assert list(target.iterdir())==[]
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows CREATE_NEW collision semantics")
+def test_native_windows_creation_collision_leaves_existing_objects_unchanged(tmp_path,monkeypatch):
+    directory=tmp_path/"created"
+    qa._windows_create_directory(directory)
+    with pytest.raises(qa.AuthorityError):qa._windows_create_directory(directory)
+    path=directory/"metadata.json"
+    collision=directory/"metadata.json.collision"
+    qa._write_private(collision,{"fixture":"do not replace"})
+    before=collision.read_bytes()
+    monkeypatch.setattr(qa.secrets,"token_hex",lambda _size:"collision")
+    with pytest.raises(qa.AuthorityError):qa._write_private(path,{"fixture":"new data"})
+    assert collision.read_bytes()==before and not path.exists()
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows retained-handle cleanup")
+@pytest.mark.parametrize("stage",["verify","post_write","replace"])
+def test_native_windows_partial_creation_cleans_only_its_owned_handle(tmp_path,monkeypatch,stage):
+    path=tmp_path/"metadata.json"
+    qa._write_private(path,{"fixture":"original"})
+    monkeypatch.setattr(qa.secrets,"token_hex",lambda _size:"partial")
+    if stage=="replace":
+        def fail(*args,**kwargs):raise qa.AuthorityError("windows_apply")
+        monkeypatch.setattr(qa._WindowsPrivateFiles,"replace",fail)
+    else:
+        original=qa._WindowsPrivateFiles.verify
+        calls=[]
+        def verify(self,*args,**kwargs):
+            if kwargs.get("fresh"):
+                calls.append(True)
+                if len(calls)==(1 if stage=="verify" else 2):raise qa.AuthorityError("windows_apply")
+            return original(self,*args,**kwargs)
+        monkeypatch.setattr(qa._WindowsPrivateFiles,"verify",verify)
+    with pytest.raises(qa.AuthorityError):qa._write_private(path,{"fixture":"new private data"})
+    assert not path.with_name(path.name+".partial").exists()
+    assert json.loads(path.read_text())=={"fixture":"original"}
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows parent handle pinning")
+def test_native_windows_parent_handle_prevents_directory_substitution(tmp_path):
+    parent=tmp_path/"private-parent"
+    moved=tmp_path/"moved-parent"
+    qa._windows_create_directory(parent)
+    api=qa._WindowsPrivateFiles()
+    handle,identity=api.parent(parent/"metadata.json",write=True)
+    try:
+        with pytest.raises(OSError):parent.rename(moved)
+        api.check_path(parent,identity)
+    finally:api.close(handle)
+    parent.rename(moved)
+    assert moved.is_dir() and not parent.exists()
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows parent namespace ACL checks")
+def test_native_windows_other_writable_parent_refuses_creation(tmp_path):
+    import subprocess
+    parent=tmp_path/"unsafe-parent"
+    qa._windows_create_directory(parent)
+    subprocess.run(["icacls",str(parent),"/grant","*S-1-1-0:(M)"],check=True,capture_output=True)
+    api=qa._WindowsPrivateFiles();handle=api.open(parent)
+    try:before=(api.identity(handle),api.security(handle))
+    finally:api.close(handle)
+    with pytest.raises(qa.AuthorityError):qa._write_private(parent/"metadata.json",{"fixture":"must not enter"})
+    assert list(parent.iterdir())==[]
+    handle=api.open(parent)
+    try:assert (api.identity(handle),api.security(handle))==before
+    finally:api.close(handle)
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows destination identity checks")
+def test_native_windows_destination_substitution_does_not_overwrite_replacement(tmp_path,monkeypatch):
+    import subprocess
+    path=tmp_path/"metadata.json"
+    saved=tmp_path/"saved-original.json"
+    qa._write_private(path,{"fixture":"original"})
+    original=qa._WindowsPrivateFiles.create_file
+    changed=[]
+    def create(self,temp,attributes):
+        handle=original(self,temp,attributes)
+        try:
+            path.rename(saved)
+            path.write_text('{"fixture":"unrelated replacement"}')
+            subprocess.run(["icacls",str(path),"/grant","*S-1-1-0:(R)"],check=True,capture_output=True)
+            target=self.open(path)
+            try:changed.append((self.identity(target),self.security(target)))
+            finally:self.close(target)
+            return handle
+        except BaseException:
+            self.discard(handle);self.close(handle)
+            raise
+    monkeypatch.setattr(qa._WindowsPrivateFiles,"create_file",create)
+    with pytest.raises(qa.AuthorityError):qa._write_private(path,{"fixture":"new private data"})
+    assert json.loads(path.read_text())=={"fixture":"unrelated replacement"}
+    assert qa._read_private(saved)=={"fixture":"original"}
+    api=qa._WindowsPrivateFiles();handle=api.open(path)
+    try:assert (api.identity(handle),api.security(handle))==changed[0]
+    finally:api.close(handle)
+    assert sorted(p.name for p in tmp_path.iterdir())==["metadata.json","saved-original.json"]
 
 
 def test_read_scope_rejects_other_generation_and_commands(authority):

@@ -5,6 +5,7 @@ carry opaque proof. Files contain authentication metadata, never quality data.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -87,77 +88,304 @@ def public_authority_message(error):
     return _AUTH_PUBLIC_MESSAGES.get(code,_AUTH_PUBLIC_MESSAGES["unavailable"])
 
 
-def _windows_security(path=None, restrict=False):
-    """Use native owner/DACL APIs. Unknown ACE types fail closed."""
-    import ctypes as c
-    from ctypes import wintypes as w
-    adv, kernel = c.WinDLL("advapi32", use_last_error=True), c.WinDLL("kernel32", use_last_error=True)
-    ptr = c.c_void_p
-    kernel.GetCurrentProcess.restype = w.HANDLE
-    kernel.CloseHandle.argtypes = [w.HANDLE]
-    kernel.LocalFree.argtypes, kernel.LocalFree.restype = [ptr], ptr
-    adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
-    adv.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, ptr, w.DWORD, c.POINTER(w.DWORD)]
-    adv.ConvertSidToStringSidW.argtypes = [ptr, c.POINTER(w.LPWSTR)]
-    token, needed = w.HANDLE(), w.DWORD()
-    if not adv.OpenProcessToken(kernel.GetCurrentProcess(), 8, c.byref(token)):
-        raise AuthorityError("The Windows account could not be verified.")
-    def sid_text(sid):
-        text = w.LPWSTR()
-        if not adv.ConvertSidToStringSidW(sid, c.byref(text)):
-            raise AuthorityError("The Windows owner could not be verified.")
+class _WindowsPrivateFiles:
+    """Handle-bound Windows metadata. Creation never repairs an existing path."""
+    def __init__(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        self.c,self.w=c,w
+        self.adv=c.WinDLL("advapi32",use_last_error=True)
+        self.kernel=c.WinDLL("kernel32",use_last_error=True)
+        ptr=c.c_void_p
+        class Attributes(c.Structure):
+            _fields_=[("length",w.DWORD),("descriptor",ptr),("inherit",w.BOOL)]
+        class Information(c.Structure):
+            _fields_=[("attributes",w.DWORD),("created",w.FILETIME),("accessed",w.FILETIME),
+                      ("written",w.FILETIME),("volume",w.DWORD),("size_high",w.DWORD),
+                      ("size_low",w.DWORD),("links",w.DWORD),("index_high",w.DWORD),("index_low",w.DWORD)]
+        class Rename(c.Structure):
+            _fields_=[("replace",w.DWORD),("parent",w.HANDLE),("length",w.DWORD),("name",w.WCHAR*1)]
+        self.Attributes,self.Information,self.Rename=Attributes,Information,Rename
+        declarations=[
+            (self.kernel.GetCurrentProcess,[],w.HANDLE),
+            (self.kernel.CloseHandle,[w.HANDLE],w.BOOL),
+            (self.kernel.LocalFree,[ptr],ptr),
+            (self.kernel.CreateFileW,[w.LPCWSTR,w.DWORD,w.DWORD,ptr,w.DWORD,w.DWORD,w.HANDLE],w.HANDLE),
+            (self.kernel.CreateDirectoryW,[w.LPCWSTR,ptr],w.BOOL),
+            (self.kernel.GetFileType,[w.HANDLE],w.DWORD),
+            (self.kernel.GetFileInformationByHandle,[w.HANDLE,c.POINTER(Information)],w.BOOL),
+            (self.kernel.SetFileInformationByHandle,[w.HANDLE,c.c_int,ptr,w.DWORD],w.BOOL),
+            (self.adv.OpenProcessToken,[w.HANDLE,w.DWORD,c.POINTER(w.HANDLE)],w.BOOL),
+            (self.adv.GetTokenInformation,[w.HANDLE,c.c_int,ptr,w.DWORD,c.POINTER(w.DWORD)],w.BOOL),
+            (self.adv.ConvertSidToStringSidW,[ptr,c.POINTER(w.LPWSTR)],w.BOOL),
+            (self.adv.ConvertStringSecurityDescriptorToSecurityDescriptorW,[w.LPCWSTR,w.DWORD,c.POINTER(ptr),c.POINTER(w.DWORD)],w.BOOL),
+            (self.adv.GetSecurityInfo,[w.HANDLE,c.c_int,w.DWORD,c.POINTER(ptr),c.POINTER(ptr),c.POINTER(ptr),c.POINTER(ptr),c.POINTER(ptr)],w.DWORD),
+            (self.adv.GetSecurityDescriptorControl,[ptr,c.POINTER(w.WORD),c.POINTER(w.DWORD)],w.BOOL),
+            (self.adv.GetSecurityDescriptorLength,[ptr],w.DWORD),
+            (self.adv.GetAce,[ptr,w.DWORD,c.POINTER(ptr)],w.BOOL),
+        ]
+        for function,arguments,result in declarations:
+            function.argtypes,function.restype=arguments,result
+        self.user,self.default_owner,self.elevated=self.token_identity()
+
+    def sid_text(self,sid):
+        c,w=self.c,self.w
+        value=w.LPWSTR()
+        if not sid or not self.adv.ConvertSidToStringSidW(sid,c.byref(value)):
+            raise AuthorityError("windows_owner")
+        try:return value.value
+        finally:self.kernel.LocalFree(c.cast(value,c.c_void_p))
+
+    def token_identity(self):
+        c,w=self.c,self.w
+        token=w.HANDLE()
+        if not self.adv.OpenProcessToken(self.kernel.GetCurrentProcess(),8,c.byref(token)):
+            raise AuthorityError("windows_account")
+        def information(kind):
+            needed=w.DWORD()
+            self.adv.GetTokenInformation(token,kind,None,0,c.byref(needed))
+            if not 0<needed.value<=65536:raise AuthorityError("windows_account")
+            buffer=c.create_string_buffer(needed.value)
+            if not self.adv.GetTokenInformation(token,kind,buffer,needed,c.byref(needed)):
+                raise AuthorityError("windows_account")
+            return buffer
         try:
-            return text.value
-        finally:
-            kernel.LocalFree(c.cast(text, ptr))
-    try:
-        adv.GetTokenInformation(token, 1, None, 0, c.byref(needed))
-        buf = c.create_string_buffer(needed.value)
-        if not adv.GetTokenInformation(token, 1, buf, needed, c.byref(needed)):
-            raise AuthorityError("The Windows account could not be verified.")
-        me = sid_text(c.cast(buf, c.POINTER(ptr))[0])
-    finally:
-        kernel.CloseHandle(token)
-    if path is None:
-        return me
-    adv.GetNamedSecurityInfoW.argtypes = [w.LPWSTR, c.c_int, w.DWORD, c.POINTER(ptr), c.POINTER(ptr), c.POINTER(ptr), c.POINTER(ptr), c.POINTER(ptr)]
-    adv.GetNamedSecurityInfoW.restype = w.DWORD
-    adv.GetAce.argtypes = [ptr, w.DWORD, c.POINTER(ptr)]
-    if restrict:
-        descriptor, acl = ptr(), ptr()
-        present, defaulted = w.BOOL(), w.BOOL()
-        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [w.LPCWSTR, w.DWORD, c.POINTER(ptr), c.POINTER(w.DWORD)]
-        adv.GetSecurityDescriptorDacl.argtypes = [ptr, c.POINTER(w.BOOL), c.POINTER(ptr), c.POINTER(w.BOOL)]
-        adv.SetNamedSecurityInfoW.argtypes = [w.LPWSTR, c.c_int, w.DWORD, ptr, ptr, ptr, ptr]
-        adv.SetNamedSecurityInfoW.restype = w.DWORD
-        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;FA;;;" + me + ")", 1, c.byref(descriptor), None):
-            raise AuthorityError("The private Windows directory could not be protected.")
+            user=information(1);owner=information(4);elevation=information(20)
+            return (self.sid_text(c.cast(user,c.POINTER(c.c_void_p))[0]),
+                    self.sid_text(c.cast(owner,c.POINTER(c.c_void_p))[0]),
+                    bool(c.cast(elevation,c.POINTER(w.DWORD))[0]))
+        finally:self.kernel.CloseHandle(token)
+
+    @contextlib.contextmanager
+    def creation_attributes(self):
+        c=self.c
+        descriptor=c.c_void_p()
+        # Explicit owner avoids an elevated token's different default owner.
+        sddl="O:"+self.user+"D:P(A;;FA;;;"+self.user+")"
+        if not self.adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl,1,c.byref(descriptor),None):
+            raise AuthorityError("windows_directory")
         try:
-            if not adv.GetSecurityDescriptorDacl(descriptor, c.byref(present), c.byref(acl), c.byref(defaulted)) or not present:
-                raise AuthorityError("The private Windows permissions could not be verified.")
-            if adv.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None):
-                raise AuthorityError("The private Windows permissions could not be applied.")
-        finally:
-            kernel.LocalFree(descriptor)
-    owner, acl, descriptor = ptr(), ptr(), ptr()
-    if adv.GetNamedSecurityInfoW(str(path), 1, 5, c.byref(owner), None, c.byref(acl), None, c.byref(descriptor)):
-        raise AuthorityError("The Windows file permissions could not be verified.")
+            attributes=self.Attributes(c.sizeof(self.Attributes),descriptor,False)
+            yield attributes
+        finally:self.kernel.LocalFree(descriptor)
+
+    def open(self,path,*,delete=False,share_delete=False,missing=False,write=False,read=False):
+        access=0x20000|0x80|(0x10000 if delete else 0)|(0x40000000 if write else 0)|(0x80000000 if read else 0)
+        handle=self.kernel.CreateFileW(str(path),access,3|(4 if share_delete else 0),None,3,0x02200000,None)
+        if handle==self.c.c_void_p(-1).value:
+            if missing and self.c.get_last_error() in (2,3):return None
+            raise AuthorityError("windows_file_permissions")
+        return handle
+
+    def close(self,handle):
+        if handle is not None:self.kernel.CloseHandle(handle)
+
+    def information(self,handle):
+        info=self.Information()
+        if (self.kernel.GetFileType(handle)!=1 or
+                not self.kernel.GetFileInformationByHandle(handle,self.c.byref(info))):
+            raise AuthorityError("windows_file_permissions")
+        if info.attributes&0x400:raise AuthorityError("linked_file")
+        if not info.attributes&0x10 and info.links!=1:raise AuthorityError("ordinary_file")
+        return info
+
+    def identity(self,handle):
+        info=self.information(handle)
+        return (info.volume,info.index_high,info.index_low,bool(info.attributes&0x10))
+
+    def security(self,handle):
+        c,w=self.c,self.w
+        owner,acl,descriptor=c.c_void_p(),c.c_void_p(),c.c_void_p()
+        if self.adv.GetSecurityInfo(handle,1,5,c.byref(owner),None,c.byref(acl),None,c.byref(descriptor)):
+            raise AuthorityError("windows_file_permissions")
+        try:
+            if not acl:raise AuthorityError("windows_permissions")
+            control,revision=w.WORD(),w.DWORD()
+            if not self.adv.GetSecurityDescriptorControl(descriptor,c.byref(control),c.byref(revision)):
+                raise AuthorityError("windows_permissions")
+            entries=[]
+            for index in range(c.cast(acl,c.POINTER(w.WORD))[2]):
+                ace=c.c_void_p()
+                if not self.adv.GetAce(acl,index,c.byref(ace)):raise AuthorityError("windows_inspect")
+                header=c.cast(ace,c.POINTER(c.c_ubyte))
+                kind,flags=header[0],header[1]
+                if kind not in (0,1):raise AuthorityError("windows_other_account")
+                mask=c.cast(c.c_void_p(ace.value+4),c.POINTER(w.DWORD))[0]
+                entries.append((kind,flags,mask,self.sid_text(c.c_void_p(ace.value+8))))
+            length=self.adv.GetSecurityDescriptorLength(descriptor)
+            if not 0<length<=65536:raise AuthorityError("windows_permissions")
+            owner_text=self.sid_text(owner)
+            # Compare security semantics, not allocator padding in an SD copy.
+            digest=hashlib.sha256(json.dumps([owner_text,control.value,entries],
+                separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+            return {"owner":owner_text,"entries":entries,"protected":bool(control.value&0x1000),"digest":digest}
+        finally:self.kernel.LocalFree(descriptor)
+
+    def verify(self,handle,*,directory=None,fresh=False):
+        info=self.information(handle)
+        if directory is not None and bool(info.attributes&0x10)!=directory:
+            raise AuthorityError("ordinary_file")
+        security=self.security(handle)
+        if security["owner"]!=self.user:raise AuthorityError("windows_file_owner")
+        allowed={self.user} if fresh else {self.user,"S-1-5-18","S-1-5-32-544"}
+        if any(kind==0 and sid not in allowed for kind,_flags,_mask,sid in security["entries"]):
+            raise AuthorityError("windows_other_account")
+        if fresh and (not security["protected"] or security["entries"]!=[(0,0,0x1f01ff,self.user)]):
+            raise AuthorityError("windows_permissions")
+        return self.identity(handle),security["digest"]
+
+    def parent(self,path,*,write=False):
+        # Reject reparse ancestors before pinning the direct parent against rename.
+        for ancestor in Path(path).parents:
+            if getattr(ancestor.lstat(),"st_file_attributes",0)&0x400:
+                raise AuthorityError("linked_file")
+        handle=self.open(Path(path).parent,write=write)
+        try:
+            identity=self.identity(handle)
+            if not identity[3]:raise AuthorityError("ordinary_file")
+            self.parent_security(handle)
+            return handle,identity
+        except BaseException:
+            self.close(handle)
+            raise
+
+    def parent_security(self,handle):
+        # A pinned directory must not let another ordinary account substitute
+        # a destination between its check and the handle-relative rename.
+        # This is a namespace-parent check, never the private object's strict
+        # TokenUser owner predicate (system/admin-owned parents are common).
+        security=self.security(handle)
+        trusted={self.user,"S-1-5-18","S-1-5-32-544"}
+        if security["owner"] not in trusted:raise AuthorityError("windows_file_owner")
+        writes=0x500d0156  # Generic write/all, owner/DACL/delete and directory writes.
+        if any(kind==0 and not flags&8 and mask&writes and sid not in trusted
+               for kind,flags,mask,sid in security["entries"]):
+            raise AuthorityError("windows_other_account")
+
+    def check_path(self,path,identity):
+        handle=self.open(path,share_delete=True)
+        try:
+            if self.identity(handle)!=identity:raise AuthorityError("file_changed")
+            if identity[3]:self.parent_security(handle)
+        finally:self.close(handle)
+
+    def destination(self,path):
+        handle=self.open(path,share_delete=True,missing=True)
+        if handle is None:return None
+        try:return self.verify(handle,directory=False)
+        finally:self.close(handle)
+
+    def create_file(self,path,attributes):
+        handle=self.kernel.CreateFileW(str(path),0x40000000|0x20000|0x80|0x10000,7,
+            self.c.byref(attributes),1,0x00200080,None)
+        if handle==self.c.c_void_p(-1).value:raise AuthorityError("windows_file_permissions")
+        return handle
+
+    def discard(self,handle):
+        deletion=self.c.c_ubyte(1)  # FILE_DISPOSITION_INFO.DeleteFile is BOOLEAN, not BOOL.
+        if not self.kernel.SetFileInformationByHandle(handle,4,self.c.byref(deletion),self.c.sizeof(deletion)):
+            log.warning("Private Windows temporary cleanup remains pending.")
+
+    def replace(self,handle,parent,name,*,exists):
+        c=self.c
+        encoded=name.encode("utf-16-le")
+        buffer=c.create_string_buffer(self.Rename.name.offset+len(encoded)+2)
+        rename=c.cast(buffer,c.POINTER(self.Rename)).contents
+        rename.replace,rename.parent,rename.length=bool(exists),parent,len(encoded)
+        c.memmove(c.addressof(buffer)+self.Rename.name.offset,encoded,len(encoded))
+        if not self.kernel.SetFileInformationByHandle(handle,3,buffer,len(buffer)):
+            raise AuthorityError("windows_apply")
+
+
+def _windows_security(path=None,restrict=False):
+    api=_WindowsPrivateFiles()
+    if path is None:return api.user
+    if restrict:raise AuthorityError("windows_permissions")  # Existing paths are never repaired.
+    handle=api.open(path)
     try:
-        if sid_text(owner) != me or not acl:
-            raise AuthorityError("The Windows file is not restricted to its owner.")
-        count = c.cast(acl, c.POINTER(c.c_ushort))[2]
-        for index in range(count):
-            ace = ptr()
-            if not adv.GetAce(acl, index, c.byref(ace)):
-                raise AuthorityError("The Windows permissions could not be inspected.")
-            kind = c.cast(ace, c.POINTER(c.c_ubyte))[0]
-            if kind == 1:  # an access-denied ACE cannot expand access
-                continue
-            if kind != 0 or sid_text(ptr(ace.value + 8)) not in {me, "S-1-5-18", "S-1-5-32-544"}:
-                raise AuthorityError("Another Windows account can access this file.")
-        return me
+        api.verify(handle)
+        return api.user
+    finally:api.close(handle)
+
+
+def _windows_create_directory(path):
+    api=_WindowsPrivateFiles()
+    parent,parent_id=api.parent(path,write=True)
+    handle=None
+    try:
+        with api.creation_attributes() as attributes:
+            if not api.kernel.CreateDirectoryW(str(path),api.c.byref(attributes)):
+                raise AuthorityError("windows_directory")
+        handle=api.open(path,delete=True)
+        identity,_=api.verify(handle,directory=True,fresh=True)
+        api.check_path(Path(path).parent,parent_id)
+        api.check_path(path,identity)
     finally:
-        kernel.LocalFree(descriptor)
+        api.close(handle)
+        api.close(parent)
+
+
+def _windows_write_private(path,data):
+    import msvcrt
+    api=_WindowsPrivateFiles()
+    parent,parent_id=api.parent(path,write=True)
+    handle,fd=None,None
+    committed=False
+    temp=path.with_name(path.name+"."+secrets.token_hex(8))
+    try:
+        destination=api.destination(path)  # Refuse unsafe existing objects before writing.
+        with api.creation_attributes() as attributes:
+            handle=api.create_file(temp,attributes)
+        identity,_=api.verify(handle,directory=False,fresh=True)
+        api.check_path(temp,identity)
+        api.check_path(path.parent,parent_id)
+        fd=msvcrt.open_osfhandle(handle,os.O_WRONLY|os.O_BINARY|os.O_NOINHERIT)
+        if os.get_inheritable(fd) or os.get_handle_inheritable(handle):
+            raise AuthorityError("windows_permissions")
+        raw=json.dumps(data,allow_nan=False).encode("utf-8")
+        offset=0
+        while offset<len(raw):
+            written=os.write(fd,raw[offset:])
+            if not written:raise AuthorityError("windows_apply")
+            offset+=written
+        os.fsync(fd)
+        api.verify(handle,directory=False,fresh=True)
+        api.check_path(temp,identity)
+        api.check_path(path.parent,parent_id)
+        if api.destination(path)!=destination:raise AuthorityError("file_changed")
+        api.replace(handle,parent,path.name,exists=destination is not None)
+        api.check_path(path,identity)
+        api.verify(handle,directory=False,fresh=True)
+        committed=True
+    finally:
+        if handle is not None and not committed:api.discard(handle)
+        if fd is not None:os.close(fd)  # The CRT owns the retained native handle now.
+        else:api.close(handle)
+        api.close(parent)
+
+
+def _windows_read_private(path):
+    import msvcrt
+    api=_WindowsPrivateFiles()
+    parent,parent_id=api.parent(path)
+    handle,fd=None,None
+    try:
+        handle=api.open(path,read=True)
+        snapshot=api.verify(handle,directory=False)
+        api.check_path(path,snapshot[0])
+        fd=msvcrt.open_osfhandle(handle,os.O_RDONLY|os.O_BINARY|os.O_NOINHERIT)
+        if os.get_inheritable(fd) or os.get_handle_inheritable(handle):
+            raise AuthorityError("windows_permissions")
+        raw=os.read(fd,8193)
+        if len(raw)>8192 or api.verify(handle,directory=False)!=snapshot:
+            raise AuthorityError("file_changed")
+        api.check_path(path,snapshot[0])
+        api.check_path(path.parent,parent_id)
+        return json.loads(raw)
+    finally:
+        if fd is not None:os.close(fd)
+        else:api.close(handle)
+        api.close(parent)
 
 
 def verify_private(path, *, directory=False):
@@ -175,12 +403,12 @@ def verify_private(path, *, directory=False):
 
 
 def _write_private(path, data):
-    # Protect the empty file on Windows before writing any secret bytes.
+    path=Path(path)
+    if os.name=="nt":
+        return _windows_write_private(path,data)
     temp = path.with_name(path.name + "." + secrets.token_hex(8))
     fd = os.open(str(temp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
-        if os.name == "nt":
-            _windows_security(temp, restrict=True)
         verify_private(temp)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             fd = None
@@ -196,6 +424,9 @@ def _write_private(path, data):
 
 
 def _read_private(path):
+    path=Path(path)
+    if os.name=="nt":
+        return _windows_read_private(path)
     verify_private(path)
     fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
@@ -233,9 +464,10 @@ def initialize(db_path, directory=None):
         _authority = None
         directory = Path(directory) if directory is not None else authority_directory(db_path)
         if not directory.exists():
-            directory.mkdir(mode=0o700)
             if os.name == "nt":
-                _windows_security(directory, restrict=True)
+                _windows_create_directory(directory)
+            else:
+                directory.mkdir(mode=0o700)
         principal = verify_private(directory, directory=True)
         identity_path = directory / "identity.json"
         binding = db_binding(db_path)
