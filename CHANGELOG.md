@@ -1,5 +1,14 @@
 ## Unreleased
 
+### Governed trace feedback and versioned dataset contracts (#7083)
+
+- The core Quality workspace and API contracts support annotation configurations, feedback, explicit source binding, captured or authored examples, dataset revisions, splits, bounded import/export and confirmed erasure. Advanced persistence requires the matching optional Pro extension. Authoring is currently local; hosted authoring remains a separate required increment.
+- `clawmetry quality` creates a single-use setup link tied to the current OS owner, collector and database. Windows authority files receive explicit user ownership and a protected DACL at creation. Unsafe existing files and foreign-owned databases are refused.
+- Private collector requests use a fixed loopback connection without environment proxies or redirects. Public errors use finite human messages. Mutations retain idempotency receipts and revision checks.
+- The portable encrypted review-read contract separates purposes, checks current scope and expiry, and bounds content leases. Its companion cloud relay must ship with the matching published packages before hosted reads are considered delivered.
+- The workspace clears drafts and records on scope changes, verifies leases before rendering or exporting, and paginates retained history. Populated dashboard header controls fit narrow screens with usable touch targets.
+- Verified with independently repeated local contract/plugin suites, actual retained support-bot question/output/document capture, responsive browser checks and all required feature CI. Native Windows passed 138 cases with one POSIX-only skip, plus the separate ownership diagnostic. Package publication, the matched Pro release and cloud feature promotion still require their delivery checks; this is not full Phoenix feature parity.
+
 ### Standalone application traces preserve OpenInference details (#7080)
 
 - OpenInference instrumentation now supplies model names, token counts, structured messages, tool calls and semantic operation kinds to the existing OpenTelemetry receiver. Invalid usage stays unknown; explicit zero stays zero.
