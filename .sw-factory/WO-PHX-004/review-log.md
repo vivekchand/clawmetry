@@ -9,3 +9,15 @@ Review found and resolved an upload fingerprint mismatch, best-effort publicatio
 Independent final foundation approval: OSS scope c676d43b05846b4bc49576f7f18d77ddc8e4120d2367f6e6e464c61f349c69ad; cloud scope 9c0734fe978831d98efab7f09754d9cf345ebaf52a63db0d173a45b2a9c93e0c. Reviewer ran 101 OSS tests and 145 cloud tests including native PostgreSQL. Public protocol record and traceability metadata were separately reviewed at 53830358959f7fc1ca647e264efecc54ff88745e3ef74e10223506b5acc2a3fe.
 
 Verdict: APPROVED for foundation code and component records. The browser bridge, cross-component assembly, exact candidate CI, public release and served hosted proof remain pending. The complete parent feature matrix and hosted authoring remain active.
+
+## Browser consumption and cloud component review
+
+Independent review found two integration blockers: the browser expected64hex cache IDs while the real relay emits32, and cached validation could resume after invalidation with unchanged context and republish an unmanaged copy. The browser now accepts the actual server identity shape and rejects every continuation across a monotonic lifecycle generation. The browser fixture derives identifiers from the actual server cache_key function. The earliest managed-content deadline survives cache eviction, request setup has a cancellable75second deadline, and16distinct in-flight jobs bound browser work.
+
+Actual Chromium component suite42cases passes; an isolated test plugin removing only lifecycle advancement makes both expiry and explicit-invalidation regressions fail. The UI export-consumption guard was separately verified against its exact previously committed bytes: red before, green after. Evidence directories: ui-managed-consumption-correction and cloud-quality-cached-validation-frozen under the isolated quality lab. These are component proofs, not deployed cloud evidence.
+
+Independent APPROVED cloud seven-file integration scope SHA-256 ad4756a6634b0c5f769ee83ef95575a9a6f2a3ef7a5162314e870ce488004a61. OSS UI final file SHA-256 d1ecdc449290a1016ae68b4fd667fca881cfd352099aaf57af0ac24721d3886a. Reviewer independently ran42browser+2policy and145foundation cases including native PostgreSQL. Root ran258cloud/route-policy/CI cases plus96subtests, with no skips and only existing deprecation warnings. Route audit: zero errors and one pre-existing onboarding warning.
+
+The full exact46-file receiver list passes837tests with one operator-only skip and two existing compatibility-listener teardown warnings. Current protocol/UI group101passes. AC coverage533/601,68legacy uncovered unchanged; generated module map and CI-file coverage guards pass.
+
+Verdict: APPROVED for these code components. The Dockerfile remains at the old published package intentionally until a verified quality release exists. Published OSS/Pro artifacts, final matching cloud pin, integrated CI, actual hosted encrypted read and full parent parity remain required open gates.

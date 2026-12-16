@@ -115,3 +115,7 @@ Independent corrected UI review approved frozen main JS 945cbc7ba1448283a35babf1
 The portable encrypted-read foundation has separate independent approval recorded in WO-PHX-004. Public record/AC/module-map/CI annotation scope approval is 53830358959f7fc1ca647e264efecc54ff88745e3ef74e10223506b5acc2a3fe. The quality generic-dispatch golden remains a denial with HTTP403; independent golden metadata approval is ac3f209e99f9a504dc17641d85e5b029f9077137ae90d1200e277f172fd41e64.
 
 Verdict: APPROVED for these component candidates. Integrated exact-candidate CI, native Windows, hosted bridge, publishing and served verification remain open. No parent parity completion is implied.
+
+## Integrated local candidate and managed rendering
+
+Rebased onto the independently reviewed support-bot/OpenInference candidate and regenerated only the module map conflict. Root verification:535passed4platform/plugin skips; actual installed Pro wheel with the same public consumer suite58passed. A fresh exact46-file receiver run passed837 with one separately exercised operator skip and two existing compatibility-listener teardown warnings. The final UI verifies managed leases before DOM creation, after parallel read completion, before remote data return and before download. Exact approved UI SHA-256 d1ecdc449290a1016ae68b4fd667fca881cfd352099aaf57af0ac24721d3886a; expired-export guard fails on previously committed UI bytes and passes after correction. The latest101case protocol/UI group passes. Actual hosted release and parent full parity remain open.

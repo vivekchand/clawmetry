@@ -37,7 +37,9 @@
       })]);
     } finally { clearTimeout(timeout);pending.delete(cancel); }
   }
+  function managed() { if(state.readonly && typeof window.CMQualityValidateManaged==='function')window.CMQualityValidateManaged(); }
   function el(tag, text, parent) {
+    managed();
     var node = document.createElement(tag); if(['button','input','textarea','select'].includes(tag)) node.disabled = busy; if (text !== undefined) node.textContent = text;
     if (parent) parent.appendChild(node); return node;
   }
@@ -71,6 +73,7 @@
       if (typeof window.CMQualityRead !== 'function') throw Error('Encrypted quality reads are unavailable for this node. Open the local dashboard to review saved work.');
       var managed=await bounded(function(signal){return window.CMQualityRead(path, {app_id:app,signal:signal});},true);
       if(!valid(epoch,identity) || app!==state.app) throw Error('The review scope changed. Refresh saved records.');
+      if(typeof window.CMQualityValidateManaged==='function')window.CMQualityValidateManaged();
       return managed;
     }
     if (method !== 'GET') {
@@ -144,6 +147,7 @@
   async function load() {
     appRequired(); body.replaceChildren(); clearPreview();
     var results = await Promise.all([get('datasets'), get('annotation-configs'), get('feedback')]);
+    managed();
     state.configs = results[1].items || [];
     if (state.readonly) message('Saved local reviews. Author changes on your local machine.');
     message(state.readonly ? 'Saved local reviews for '+state.app+'. Author changes on your local machine.' : 'Reviewing ' + state.app + '. Saved records retain their actor, version, and expiry.');
@@ -205,7 +209,7 @@
     if(!state.readonly) erasureForm('dataset',id,row.etag,path,panel);
     if (state.target && !state.readonly) renderCapture(panel,row,path);
   }
-  function download(value,name,type) { var url=URL.createObjectURL(new Blob([value],{type:type})),a=el('a'); a.href=url;a.download=name;a.click();URL.revokeObjectURL(url); }
+  function download(value,name,type) { managed(); var url=URL.createObjectURL(new Blob([value],{type:type})),a=el('a'); a.href=url;a.download=name;a.click();URL.revokeObjectURL(url); }
   function exampleForm(title, value, save, parent) {
     form(title,[{name:'input',label:'Input as JSON',multiline:true,value:JSON.stringify(value.input === undefined ? '' : value.input,null,2),required:true}, {name:'reference_output',label:'Reference output as JSON (optional)',multiline:true,value:JSON.stringify(value.reference_output === undefined ? null : value.reference_output)}, {name:'observed_output',label:'Observed output as JSON (optional)',multiline:true,value:JSON.stringify(value.observed_output === undefined ? null : value.observed_output)}, {name:'metadata',label:'Metadata as JSON',multiline:true,value:JSON.stringify(value.metadata || {})}, {name:'splits',label:'Split names, separated by commas',value:(value.splits || []).join(',')}], 'Save example version',function(v,r){return save({input:json(v.input,null),reference_output:json(v.reference_output,null),observed_output:json(v.observed_output,null),metadata:json(v.metadata,{}),splits:names(v.splits)},r);},parent);
   }
