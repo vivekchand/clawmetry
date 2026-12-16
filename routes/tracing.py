@@ -480,8 +480,15 @@ def _span_ui_kind(row):
     Read the semantics instead: a tool name means a tool, a model or a GenAI
     operation means an LLM call.
     """
+    semantic = row.get("semantic_kind")
+    if semantic in {"agent", "chain", "llm", "tool", "retrieval", "embedding", "reranker", "guardrail", "evaluator"}:
+        return semantic
     name = (row.get("name") or "").lower()
     attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+    from clawmetry.openinference import semantic_kind
+    semantic = semantic_kind(attrs)
+    if semantic:
+        return semantic
     if row.get("tool_name") or name.startswith("tool.") or "execute_tool" in name:
         return "tool"
     op = str(attrs.get("gen_ai.operation.name") or "").lower()

@@ -210,3 +210,38 @@ def test_traversal_row_output_decoded_and_download_count_budgets_are_enforced():
     assert rows['output']['ok'] and rows['output']['truncated'] and rows['output']['total']<2400
     assert rows['decoded']['ok'] is False and 'too much recorded content' in rows['decoded']['error']
     assert rows['pages']['ok'] is False and rows['pages']['calls']==128
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("A plain retrieval query", "A plain retrieval query"),
+    ('[{"document":"retained"}]', [{"document":"retained"}]),
+    ('"a JSON string"', "a JSON string"),
+    ('42', 42), ('true', True), ('null', None),
+    ('[{"excerpt":"redacted \\[email]"}]', '[{"excerpt":"redacted \\[email]"}]'),
+    ('  exact whitespace\n', '  exact whitespace\n'),
+    ('NaN', 'NaN'),
+    ('Infinity', 'Infinity'),
+    ('-Infinity', '-Infinity'),
+    ('{"score":NaN}', '{"score":NaN}'),
+    ('1e400', '1e400'),
+    ('{"score":1e400}', '{"score":1e400}'),
+    ('', ''),
+])
+def test_encrypted_selected_content_retains_plain_text_and_json(store, value, expected):
+    # The acknowledged archive must retain the same selected content as local reads.
+    objects,head=publication(store,[span('content','text-request',110,input=value,output=value)])
+    result=browser(objects,head,[{'args':{'view':'span_detail','trace_id':'text-request','span_id':'content'}}])['results'][0]
+    assert result['ok']
+    detail=result['data']['span']
+    assert detail['input']==expected
+    assert detail['output']==expected
+    assert not result['data']['coverage']['content_limited']
+
+
+def test_archived_corrupt_utf8_is_unavailable_without_repairing_observed_text(store, monkeypatch):
+    monkeypatch.setenv('CLAWMETRY_REDACT', '0')
+    objects,head=publication(store,[span('content','text-request',110,input=b'bad \xff UTF8')])
+    result=browser(objects,head,[{'args':{'view':'span_detail','trace_id':'text-request','span_id':'content'}}])['results'][0]
+    assert result['ok']
+    assert result['data']['span']['input']=='[Unavailable: exceeds history content limit]'
+    assert result['data']['coverage']['content_limited']

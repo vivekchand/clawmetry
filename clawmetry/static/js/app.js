@@ -16449,11 +16449,12 @@ window._traceCollapsed = Object.create(null);
 
 var _TRACE_KIND_COLORS = {
   agent: '#ec4899', prompt: '#3b82f6', llm: '#8b5cf6', reasoning: '#e879f9',
-  tool: '#10b981', retrieval: '#06b6d4', attachment: '#6b7280', event: '#94a3b8'
+  tool: '#10b981', retrieval: '#06b6d4', embedding: '#06b6d4', reranker: '#0891b2',
+  guardrail: '#f59e0b', evaluator: '#84cc16', chain: '#a78bfa', attachment: '#6b7280', event: '#94a3b8'
 };
 var _TRACE_KIND_ICONS = {
   agent: '🤖', llm: '🧠', reasoning: '💭', tool: '🔧', prompt: '💬', retrieval: '📚',
-  attachment: '📎', event: '•'
+  embedding: '🔢', reranker: '↕', guardrail: '🛡', evaluator: '✓', chain: '⛓', attachment: '📎', event: '•'
 };
 // Legend order for the trace header. `reasoning` is the model's thinking
 // (its own span kind); the execute_tool spans it drove nest under it.
@@ -17178,7 +17179,7 @@ function _traceRenderGraph(graph) {
 // stable — they appear even when the OTel span row hasn't loaded yet, so the
 // UI doesn't flicker tab additions after the fetch. Each tab handles its own
 // empty state.
-var _TRACE_SPAN_TABS = ['chat', 'inputs', 'outputs', 'attributes', 'events'];
+var _TRACE_SPAN_TABS = ['chat', 'inputs', 'outputs', 'attributes', 'events', 'documents', 'links', 'source'];
 
 function traceShowSpan(spanId) {
   var d = window._traceData;
@@ -17287,6 +17288,9 @@ function _traceSpanRenderActive(s) {
   else if (t === 'outputs')   _traceSpanRenderBlob('output');
   else if (t === 'attributes')_traceSpanRenderBlob('attributes');
   else if (t === 'events')    _traceSpanRenderBlob('events');
+  else if (t === 'documents') _traceSpanRenderDocuments();
+  else if (t === 'links')     _traceSpanRenderBlob('links');
+  else if (t === 'source')    _traceSpanRenderBlob('source_metadata');
 }
 
 // MLflow-style Chat tab — renders the conversation turn at this span as a
@@ -17338,11 +17342,19 @@ function _traceExtractMessages(s, full) {
     if (typeof val === 'string') { add(fallbackRole, val); return; }
     if (typeof val !== 'object') return;
     var role = val.role || fallbackRole;
+    if (val.content_limited) { add('notice', 'Additional content exceeds the recorded content limit.'); return; }
+    // Recorded calls and media remain inert text. Never resolve a recorded URL.
+    if (Array.isArray(val.tool_calls)) val.tool_calls.slice(0, 64).forEach(function(call) {
+      add('tool_call', call);
+    });
+    if (val.function_call) add('tool_call', val.function_call);
+    if (val.tool_call_id) add('tool_result', {id: val.tool_call_id});
     // Anthropic-style content list: [{type:'text',text:'...'},{type:'tool_use',...}]
     if (Array.isArray(val.content)) {
       val.content.forEach(function(b) {
         if (b && typeof b === 'object' && typeof b.text === 'string') add(role, b.text);
         else if (typeof b === 'string') add(role, b);
+        else if (b && typeof b === 'object') add('recorded_content', b);
       });
       return;
     }
@@ -17401,6 +17413,33 @@ function _traceExtractMessages(s, full) {
     if (t) add('user', t);
   }
   return out;
+}
+
+function _traceSpanRenderDocuments() {
+  var content = document.getElementById('span-tab-content');
+  if (!content) return;
+  var full = window._traceSpanCache[window._traceActiveSpanId];
+  var attrs = full && full.attributes;
+  var groups = Object.create(null);
+  var limited = false;
+  if (attrs && typeof attrs === 'object') Object.keys(attrs).forEach(function(key) {
+    var match = /^retrieval\.documents\.(\d{1,4})\.document\.(.+)$/.exec(key);
+    if (!match) return;
+    var index = parseInt(match[1], 10);
+    if (!groups[index] && Object.keys(groups).length >= 256) { limited = true; return; }
+    if (!groups[index]) groups[index] = Object.create(null);
+    groups[index][match[2]] = attrs[key];
+  });
+  var docs = Object.keys(groups).sort(function(a,b) { return Number(a)-Number(b); }).map(function(key) { return groups[key]; });
+  if (!docs.length) {
+    content.innerHTML = '<p style="color:var(--text-muted)">No retrieval documents were recorded for this operation. Withheld or limited content may be unavailable.</p>';
+    return;
+  }
+  content.innerHTML = docs.map(function(doc, index) {
+    return '<section style="margin-bottom:12px"><b>Document ' + (index + 1) + '</b>'
+      + '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto">'
+      + escHtml(JSON.stringify(doc, null, 2)) + '</pre></section>';
+  }).join('') + (limited ? '<p>Additional documents exceed the display limit.</p>' : '');
 }
 
 function _traceSpanRenderBlob(blobKey) {

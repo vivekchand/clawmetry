@@ -1,0 +1,33 @@
+# Hash-pinned optional SDK/exporter dependencies for real support-bot tests.
+# Distribution pins/hashes reuse the reviewed ci-litellm-proxy set.
+# Keep core runtime dependencies in their existing base set.
+-r ci-tests.txt
+-r ci-otel-extra.txt
+
+googleapis-common-protos==1.76.0 \
+    --hash=sha256:59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac \
+    --hash=sha256:71db0e44a1d4c2dd024ebad44ca67129cc1e2892e4861df466764749d5ef8642
+opentelemetry-api==1.46.1 \
+    --hash=sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5 \
+    --hash=sha256:070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9
+opentelemetry-exporter-http-transport==0.67b1 \
+    --hash=sha256:6033e0c5e4bbd071027c35d0672e007212442d4000581161bb68ebc1c92c58a6 \
+    --hash=sha256:2e55ea4688b72b235959863f049d086028cf07adbcae7b7f92921bba19080645
+opentelemetry-exporter-otlp-common==0.67b1 \
+    --hash=sha256:44c546c30665de895347b37aab81dc7ae73d477bf740aae9ef28431b522d4015 \
+    --hash=sha256:86e3687eccce3a4c6adc4c499050c51c8f88c8b8bb4708373500ed7a8df947fb
+opentelemetry-exporter-otlp-proto-common==1.46.1 \
+    --hash=sha256:5af8affe98740d4c20e413bff798f91331ded047a8d1e6ddafc75251a450e0bc \
+    --hash=sha256:5f41c35139e0979c1eb5268cebdb4beed84fbd53f957c966a886f77b28669d95
+opentelemetry-exporter-otlp-proto-http==1.46.1 \
+    --hash=sha256:590dd406c4f17d83f6e54108ce8ba5cddd4d9294c4dfb0cfb919e8566919d35e \
+    --hash=sha256:3f568c0942f0ed12f9b51a416722d0d562830b4a387102ed64fb2b216023f957
+opentelemetry-sdk==1.46.1 \
+    --hash=sha256:39a60b871ead2d8679c355e1e03c03ad95a4815c36b7f6d62c9d7bcc2a72a80b \
+    --hash=sha256:11de3f580ca275c8b7e57429c74edb5cea129f5d23222055380be67a683940ce
+opentelemetry-semantic-conventions==0.67b1 \
+    --hash=sha256:5df8882bf844fb44d1a8e9be1ac71264fbb8a810e3a88bc677677f486c8e6208 \
+    --hash=sha256:d791e8a68949c606b1e47c0eaadca2ea7e100923852e7cd0d2957f5c6b46b19c
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
+    --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5

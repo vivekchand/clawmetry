@@ -41,6 +41,7 @@ log = logging.getLogger("clawmetry.span_rescrub")
 _CONTENT_COLUMNS = (
     ("name", 8), ("status_message", 11), ("status", 12), ("input", 23),
     ("output", 24), ("attributes", 25), ("events", 26), ("links", 27),
+    ("source_metadata", 35),
 )
 _SELECT_COLS = (
     "span_id", "trace_id", "parent_span_id", "agent_type", "agent_id",
@@ -50,8 +51,9 @@ _SELECT_COLS = (
     "tokens_input", "tokens_output", "input", "output", "attributes",
     "events", "links",
     "conversation_id", "conversation_source", "custom_operation", "content_hash",
+    "source_metadata",
 )
-_BLOB_COLS = ("input", "output", "attributes", "events", "links")
+_BLOB_COLS = ("input", "output", "attributes", "events", "links", "source_metadata")
 MAX_BATCH = 1000
 
 REFUSED_REDACTION_OFF = "redaction_disabled"

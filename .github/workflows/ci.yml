@@ -1972,10 +1972,15 @@ jobs:
         run: |
           pip install --require-hashes -r .github/requirements/ci-tests.txt
           pip install --require-hashes -r .github/requirements/ci-otel-extra.txt
+          pip install --require-hashes -r .github/requirements/ci-support-bot.txt
       - name: Assert the protobuf decoder is actually available
         run: |
           python3 -c "
           import dashboard
+          from importlib.metadata import version
+          import opentelemetry.sdk.trace
+          import opentelemetry.exporter.otlp.proto.http.trace_exporter
+          assert tuple(map(int, version('flask').split('.')[:2])) >= (3, 1)
           assert dashboard._HAS_OTEL_PROTO, (
               'otel extra did not import -- the suite below would silently skip')
           print('OTLP protobuf decoder present')
@@ -1991,6 +1996,9 @@ jobs:
             tests/test_otlp_daemon_free_intake.py \
             tests/test_otlp_trace_guard_redaction.py \
             tests/test_otlp_span_parity_sources_content.py \
+            tests/test_openinference_fidelity.py \
+            tests/test_openinference_storage.py \
+            tests/test_support_bot.py \
             tests/test_otlp_logs.py \
             tests/test_genai_cache_semconv.py \
             tests/test_otlp_metrics_edge_cases.py \
@@ -2339,6 +2347,7 @@ jobs:
             tests/test_assistant_evidence_browser.py \
             tests/test_node_activity_browser.py \
             tests/test_trial_offer_browser.py \
+            tests/test_tracing_responsive.py \
             -v --tb=short -m 'not quarantine' \
             --junitxml=/tmp/junit-e2e-critical.xml
 
