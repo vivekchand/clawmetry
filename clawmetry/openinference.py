@@ -17,20 +17,32 @@ KINDS = {"AGENT": "agent", "CHAIN": "chain", "LLM": "llm", "TOOL": "tool",
          "GUARDRAIL": "guardrail", "EVALUATOR": "evaluator"}
 
 
-def bounded_source_metadata(value):
-    """Stop before retaining/duplicating an oversized source context."""
-    if value is None:
-        return None
+def _reject_json_constant(token):
+    raise ValueError("Non-standard JSON constant: " + token)
+
+
+def _within_json_limit(value, limit):
     try:
         size = 0
         for chunk in json.JSONEncoder(ensure_ascii=True, allow_nan=False).iterencode(value):
             size += len(chunk)
-            if size > 65536:
-                break
-        else:
-            return value
+            if size > limit:
+                return False
+        return True
     except (ValueError, TypeError, RecursionError, OverflowError):
-        pass
+        return False
+
+
+def _is_json_mime(mime):
+    return isinstance(mime, str) and mime.split(";", 1)[0].strip().lower() == "application/json"
+
+
+def bounded_source_metadata(value):
+    """Stop before retaining/duplicating an oversized source context."""
+    if value is None:
+        return None
+    if _within_json_limit(value, 65536):
+        return value
     return {"content_limited": True, "message": "Source metadata exceeds the capture limit."}
 ALIASES = {
     "model": ("gen_ai.request.model", "gen_ai.response.model", "llm.model", "llm.model_name", "model", "embedding.model_name", "reranker.model_name"),
@@ -68,12 +80,14 @@ def number(value, *, count=False):
             return None
     if count:
         return int(result) if result.is_integer() and result <= MAX_COUNT else None
-    return result
+    return 0.0 if result == 0 else result
 
 
 def first(attrs, resource, keys, *, numeric=False, count=False):
     for key in keys:
         for source in (attrs, resource):
+            if not isinstance(source, dict):
+                continue
             value = source.get(key)
             if numeric:
                 value = number(value, count=count)
@@ -85,15 +99,19 @@ def first(attrs, resource, keys, *, numeric=False, count=False):
 
 
 def semantic_kind(attrs):
+    if not isinstance(attrs, dict):
+        return None
     value = attrs.get("openinference.span.kind")
-    if isinstance(value, str) and value.upper() in KINDS:
-        return KINDS[value.upper()]
+    if isinstance(value, str):
+        kind_key = value.strip().upper()
+        if kind_key in KINDS:
+            return KINDS[kind_key]
     op = attrs.get("gen_ai.operation.name")
     if not isinstance(op, str):
         return None
     return {"chat": "llm", "text_completion": "llm", "generate_content": "llm",
             "execute_tool": "tool", "invoke_agent": "agent", "embeddings": "embedding",
-            "retrieval": "retrieval", "rerank": "reranker"}.get(op.lower())
+            "retrieval": "retrieval", "rerank": "reranker"}.get(op.strip().lower())
 
 
 def _index(value):
@@ -190,9 +208,12 @@ def _indexed(attrs, prefix, *, oi=False):
                     for _, call in sorted(calls.items())]
         if not _usable_message(message):
             continue
-        encoded = json.dumps(message, ensure_ascii=True, default=str)
+        try:
+            encoded = json.dumps(message, ensure_ascii=True, allow_nan=False)
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            continue
         if used + len(encoded) > MAX_CONTENT:
-            result.append({"content_limited": True})
+            limited = True
             break
         used += len(encoded)
         result.append(message)
@@ -206,7 +227,7 @@ def _messages(value):
         if len(value) > MAX_CONTENT:
             return None
         try:
-            value = json.loads(value)
+            value = json.loads(value, parse_constant=_reject_json_constant)
         except (ValueError, TypeError, RecursionError):
             return None
     if isinstance(value, dict) and isinstance(value.get("messages"), list):
@@ -227,10 +248,10 @@ def _messages(value):
                 message[key] = message[key][:64]
         try:
             size = len(json.dumps(message, ensure_ascii=True, allow_nan=False))
-        except (ValueError, TypeError, RecursionError):
+        except (ValueError, TypeError, RecursionError, OverflowError):
             continue
         if used + size > MAX_CONTENT:
-            result.append({"content_limited": True})
+            limited = True
             break
         used += size
         result.append(message)
@@ -241,27 +262,30 @@ def _messages(value):
 
 def _raw(value, mime=None):
     if isinstance(value, str):
+        if not value.strip():
+            return None
         if len(value) > MAX_CONTENT:
             return value[:MAX_CONTENT] + "[Unavailable: exceeds content limit]"
-        if mime == "application/json":
+        if _is_json_mime(mime):
             try:
-                parsed = json.loads(value)
+                parsed = json.loads(value, parse_constant=_reject_json_constant)
                 structured = _messages(parsed)
                 return structured if structured is not None else parsed
             except (ValueError, TypeError, RecursionError):
                 pass
         return value
     if isinstance(value, (dict, list)):
-        try:
-            if len(json.dumps(value, ensure_ascii=True, allow_nan=False)) <= MAX_CONTENT:
-                structured = _messages(value)
-                return structured if structured is not None else value
-        except (ValueError, TypeError, RecursionError):
-            pass
+        structured = _messages(value)
+        if structured is not None:
+            return structured
+        if _within_json_limit(value, MAX_CONTENT):
+            return value
     return None
 
 
 def messages(attrs, direction):
+    if not isinstance(attrs, dict) or direction not in ("input", "output"):
+        return None
     input_side = direction == "input"
     flats = ("gen_ai.input.messages", "gen_ai.prompt", "llm.prompts") if input_side else ("gen_ai.output.messages", "gen_ai.completion", "llm.completions")
     for key in flats:
@@ -284,8 +308,9 @@ def messages(attrs, direction):
                 return selected
     # Existing unstructured GenAI strings are useful observed content.
     for key in flats:
-        if isinstance(attrs.get(key), str):
-            return _raw(attrs[key])
+        val = attrs.get(key)
+        if isinstance(val, str) and val.strip():
+            return _raw(val)
     return None
 
 

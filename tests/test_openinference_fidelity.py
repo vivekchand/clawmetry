@@ -314,3 +314,80 @@ def test_sender_string_infinity_is_a_real_identity():
     row = dashboard._otel_to_row(wire, {})
     assert row["model"] == row["tool_name"] == row["conversation_id"] == "Infinity"
     assert project(row["attributes"], {})["provider"] == "Infinity"
+
+
+def test_indexed_messages_and_raw_json_enforce_strict_json():
+    attrs = {
+        "gen_ai.prompt.0.role": "user",
+        "gen_ai.prompt.0.content": "bad row",
+        "gen_ai.prompt.0.score": float("nan"),
+        "gen_ai.prompt.1.role": "user",
+        "gen_ai.prompt.1.content": "clean row",
+    }
+    row = project(attrs, {})
+    json.dumps(row, allow_nan=False)
+    assert row["input"] == [{"role": "user", "content": "clean row"}]
+
+    raw_row = project(
+        {"input.value": '{"score": NaN}', "input.mime_type": "application/json"},
+        {},
+    )
+    json.dumps(raw_row, allow_nan=False)
+    assert raw_row["input"] == '{"score": NaN}'
+
+
+def test_raw_json_mime_accepts_charset_parameter_and_mixed_case():
+    assert project(
+        {"input.value": '{"x": 1}', "input.mime_type": "application/json; charset=utf-8"},
+        {},
+    )["input"] == {"x": 1}
+    assert project(
+        {
+            "output.value": '[{"role": "assistant", "content": "done"}]',
+            "output.mime_type": "APPLICATION/JSON; charset=UTF-8",
+        },
+        {},
+    )["output"] == [{"role": "assistant", "content": "done"}]
+
+
+def test_raw_oversized_message_list_is_bounded_and_single_limit_marker():
+    big_msgs = [{"role": "user", "content": "a" * 2000} for _ in range(130)]
+    raw_out = project({"input.value": big_msgs}, {})["input"]
+    assert isinstance(raw_out, list) and len(raw_out) > 1
+    assert raw_out[-1] == {"content_limited": True}
+    assert raw_out.count({"content_limited": True}) == 1
+
+    dual_cap = [{"role": "user", "content": "b" * 100000} for _ in range(130)]
+    out = project({"gen_ai.input.messages": dual_cap}, {})["input"]
+    assert out[-1] == {"content_limited": True}
+    assert out.count({"content_limited": True}) == 1
+
+    indexed_attrs = {f"llm.input_messages.{i}.message.content": "ok" for i in range(129)}
+    indexed_attrs["llm.input_messages.0.message.content"] = "x" * 200001
+    out2 = project(indexed_attrs, {})["input"]
+    assert out2 == [{"content_limited": True}]
+
+
+def test_semantic_kind_first_messages_and_number_guard_malformed_inputs():
+    import math
+    from clawmetry.openinference import first, messages, number
+
+    assert semantic_kind(None) is None
+    assert semantic_kind("bad") is None
+    assert semantic_kind({"openinference.span.kind": " LLM "}) == "llm"
+    assert semantic_kind({"gen_ai.operation.name": " chat "}) == "llm"
+
+    assert first(None, {"llm.model_name": "m1"}, ("llm.model_name",)) == "m1"
+    assert first("bad", None, ("llm.model_name",)) is None
+
+    assert messages(None, "input") is None
+    assert messages({"output.value": "x"}, "invalid") is None
+
+    z = number("-0.0")
+    assert z == 0.0 and math.copysign(1.0, z) > 0
+
+
+def test_blank_strings_do_not_shadow_fallback_or_emit_whitespace_content():
+    assert project({"input.value": "   ", "input": "real input"}, {})["input"] == "real input"
+    assert project({"gen_ai.input.messages": "   "}, {})["input"] is None
+    assert project({"gen_ai.output.messages": ""}, {})["output"] is None
