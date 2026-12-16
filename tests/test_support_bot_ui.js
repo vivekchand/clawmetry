@@ -25,8 +25,10 @@ async function fetch(url, opts) { calls.push({url,opts}); if (url==='/api/config
 const store = new Map();
 const sandbox = {document:{getElementById:id=>dom[id],createElement:tag=>new Element(tag),querySelectorAll:()=>suggestions},sessionStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)},fetch,URL,AbortController,setTimeout,clearTimeout,console};
 const template = fs.readFileSync(path.join(__dirname, '../examples/otel/support-bot/templates/index.html'),'utf8');
-const scriptPattern = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/i;
+// Test-only extraction from our fixed shipped template, never HTML sanitizing.
+const scriptPattern = /<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/i;
 assert.equal('<SCRIPT>case-insensitive extraction</SCRIPT>'.match(scriptPattern)[1], 'case-insensitive extraction');
+assert.equal('<script>closing-tag extraction</script\t\n bar>'.match(scriptPattern)[1], 'closing-tag extraction');
 const script = template.match(scriptPattern)[1];
 vm.runInNewContext(script,sandbox);
 const settle = () => new Promise(resolve=>setImmediate(resolve));
