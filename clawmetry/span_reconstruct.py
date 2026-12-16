@@ -54,6 +54,7 @@ they're the edges the feature exists for.
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -114,18 +115,36 @@ def _extra_of(obj: Any) -> dict:
     return extra if isinstance(extra, dict) else {}
 
 
+def _ns_id(runtime: str, raw_id: Any) -> str:
+    val = str(raw_id or "").strip()
+    return val if val.startswith(f"{runtime}:") else f"{runtime}:{val}"
+
+
+def _clean_parent_id(obj: Any) -> str:
+    raw = _get(obj, "parent_id")
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()
+
+
 def _f(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return f if f > 0 else None
+    return f if math.isfinite(f) and f > 0 else None
 
 
 def _i(v: Any) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
     try:
         n = int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return n if n > 0 else None
 
@@ -138,6 +157,27 @@ def _first(d: dict, *keys: str) -> Any:
     return None
 
 
+def _first_str(d: dict, *keys: str) -> str:
+    for k in keys:
+        v = d.get(k)
+        if v is None or isinstance(v, bool):
+            continue
+        s = str(v).strip()
+        if s:
+            return s
+    return ""
+
+
+def _first_num(dicts: tuple[dict, ...], parse: Any, *keys: str) -> Any:
+    for d in dicts:
+        for k in keys:
+            if k in d:
+                val = parse(d.get(k))
+                if val is not None:
+                    return val
+    return None
+
+
 def child_agent_label(session: Any) -> str:
     """Stable child label for a subagent session.
 
@@ -147,12 +187,12 @@ def child_agent_label(session: Any) -> str:
     child id, then the literal ``'subagent'``.
     """
     extra = _extra_of(session)
-    label = _first(
+    label = _first_str(
         extra, "agentType", "agent_type", "subagentType", "subagent_type",
         "agentFile", "agent_file",
     )
     if label:
-        return str(label)
+        return label
     sid = str(_get(session, "id") or "")
     if "::" in sid:
         stem = sid.rsplit("::", 1)[1].strip()
@@ -161,38 +201,71 @@ def child_agent_label(session: Any) -> str:
     return "subagent"
 
 
+def _spawn_entry_from_call(call: dict, extra: dict) -> tuple[str, str, dict]:
+    inp = call.get("input") if isinstance(call.get("input"), dict) else {}
+    label = _first_str(inp, "subagent_type", "subagentType", "agent_type",
+                       "agentType", "agent", "name")
+    if not label:
+        label = _first_str(extra, "subagent_type", "subagentType", "agentType",
+                           "agent_type", "label")
+    tool_use_id = _first_str(call, "id")
+    return (label or "subagent", tool_use_id, inp)
+
+
+def _spawn_entries_from_event(event: Any) -> list[tuple[str, str, dict]]:
+    extra = _extra_of(event)
+    calls = _get(event, "tool_calls")
+    if isinstance(calls, (list, tuple)):
+        dict_calls = [c for c in calls if isinstance(c, dict)]
+        named_spawns = [
+            c for c in dict_calls
+            if str(c.get("name") or "").strip().lower() in _SPAWN_TOOL_NAMES
+        ]
+        if named_spawns:
+            return [_spawn_entry_from_call(c, extra) for c in named_spawns]
+        if dict_calls:
+            return [_spawn_entry_from_call(dict_calls[0], extra)]
+    return [_spawn_entry_from_call({}, extra)]
+
+
 def _spawn_label_from_tool_call(event: Any) -> tuple[str, str, dict]:
     """(child_label, tool_use_id, input_dict) for a spawn-shaped tool_call."""
-    calls = _get(event, "tool_calls") or []
-    call = calls[0] if calls and isinstance(calls[0], dict) else {}
-    inp = call.get("input") if isinstance(call.get("input"), dict) else {}
-    label = _first(inp, "subagent_type", "subagentType", "agent_type",
-                   "agentType", "agent", "name") or ""
-    if not label:
-        extra = _extra_of(event)
-        label = _first(extra, "subagent_type", "subagentType", "agentType",
-                       "agent_type", "label") or ""
-    tool_use_id = str(call.get("id") or "")
-    return (str(label) or "subagent", tool_use_id, inp)
+    return _spawn_entries_from_event(event)[0]
 
 
 def _is_spawn_event(event: Any) -> bool:
-    etype = str(_get(event, "type") or "").lower()
+    etype = str(_get(event, "type") or "").strip().lower()
     if etype in _SPAWN_EVENT_TYPES:
         return True
     if etype == "tool_call":
-        return str(_get(event, "tool_name") or "").lower() in _SPAWN_TOOL_NAMES
+        if str(_get(event, "tool_name") or "").strip().lower() in _SPAWN_TOOL_NAMES:
+            return True
+        calls = _get(event, "tool_calls")
+        if isinstance(calls, (list, tuple)):
+            return any(
+                isinstance(c, dict) and str(c.get("name") or "").strip().lower() in _SPAWN_TOOL_NAMES
+                for c in calls
+            )
     return False
 
 
-def _event_has_usage(event: Any) -> bool:
-    if _i(_get(event, "tokens")):
-        return True
+def _extract_usage(event: Any) -> tuple[int | None, int | None, int | None, float | None]:
     extra = _extra_of(event)
-    return bool(
-        _first(extra, "inputTokens", "input_tokens", "outputTokens",
-               "output_tokens", "usage")
-    )
+    usage = extra.get("usage")
+    sources: tuple[dict, ...] = (extra, usage) if isinstance(usage, dict) else (extra,)
+    tok_in = _first_num(sources, _i, "inputTokens", "input_tokens", "prompt_tokens")
+    tok_out = _first_num(sources, _i, "outputTokens", "output_tokens", "completion_tokens")
+    tok_total = _i(_get(event, "tokens"))
+    if tok_total is None:
+        tok_total = _first_num(sources, _i, "totalTokens", "total_tokens")
+    if tok_total is None and (tok_in is not None or tok_out is not None):
+        tok_total = (tok_in or 0) + (tok_out or 0)
+    cost = _first_num(sources, _f, "costUsd", "cost_usd")
+    return tok_in, tok_out, tok_total, cost
+
+
+def _event_has_usage(event: Any) -> bool:
+    return any(x is not None for x in _extract_usage(event))
 
 
 def build_family_spans(
@@ -219,14 +292,13 @@ def build_family_spans(
     span alone is enough to give the child node its stats.
     """
     runtime = str(runtime or "").strip() or "unknown"
-    native_id = str(_get(session, "id") or "")
-    ns_id = native_id if native_id.startswith(f"{runtime}:") else f"{runtime}:{native_id}"
+    ns_id = _ns_id(runtime, _get(session, "id"))
     trace_id = session_trace_id(runtime, ns_id)
     root_id = session_span_id(runtime, ns_id)
-    parent_native = _get(session, "parent_id")
+    parent_native = _clean_parent_id(session)
     is_child = bool(parent_native)
     agent_id = child_agent_label(session) if is_child else "main"
-    model = str(_get(session, "model") or "") or None
+    model = str(_get(session, "model") or "").strip() or None
 
     now = time.time()
     started = _f(_get(session, "started_at")) or now
@@ -238,7 +310,7 @@ def build_family_spans(
         "reconstructed": True,
     }
     if is_child:
-        root_attrs["subagent.parent_session_id"] = f"{runtime}:{parent_native}"
+        root_attrs["subagent.parent_session_id"] = _ns_id(runtime, parent_native)
         root_attrs["subagent.label"] = agent_id
 
     root_span: dict = {
@@ -267,135 +339,146 @@ def build_family_spans(
     }
     spans: list[dict] = [root_span]
 
+    if isinstance(max_spans, bool):
+        cap = MAX_SPANS_PER_SESSION
+    else:
+        try:
+            cap = max(0, int(max_spans))
+        except (TypeError, ValueError, OverflowError):
+            cap = MAX_SPANS_PER_SESSION
+
     truncated = 0
     emitted = 0
     last_llm_span_id: str | None = None
 
     for idx, ev in enumerate(events or []):
-        etype = str(_get(ev, "type") or "").lower()
-        ts = _f(_get(ev, "ts")) or started
-        ev_key = str(_get(ev, "id") or "") or f"idx:{idx}"
-
-        # ── agent.spawn (source (a)) — never truncated ─────────────────
-        if _is_spawn_event(ev):
-            label, tool_use_id, inp = _spawn_label_from_tool_call(ev)
-            spawn_key = tool_use_id or ev_key
-            attrs: dict = {"reconstructed": True, "subagent.label": label}
-            if tool_use_id:
-                attrs["tool_use_id"] = tool_use_id
-            desc = inp.get("description") if isinstance(inp, dict) else None
-            if isinstance(desc, str) and desc.strip():
-                attrs["spawn.description"] = desc.strip()[:200]
-            spans.append({
-                "span_id": _span_id(runtime, ns_id, "spawn", spawn_key),
-                "trace_id": trace_id,
-                # Root-span parent — this is what makes the graph edge:
-                # ps = session span (agent_id 'main'), cs = this span
-                # (agent_id = child label), src != dst → edge survives.
-                "parent_span_id": root_id,
-                "name": "agent.spawn",
-                "kind": "INTERNAL",
-                "start_ts": ts,
-                "session_id": ns_id,
-                "node_id": node_id,
-                "agent_type": runtime,
-                "agent_id": label,
-                "attributes": attrs,
-            })
+        if ev is None:
             continue
+        try:
+            etype = str(_get(ev, "type") or "").strip().lower()
+            ts = _f(_get(ev, "ts")) or started
+            ev_key = str(_get(ev, "id") or "").strip() or f"idx:{idx}"
 
-        # ── capped event timeline ──────────────────────────────────────
-        if emitted >= max_spans:
-            truncated += 1
+            if _is_spawn_event(ev):
+                for spawn_idx, (label, tool_use_id, inp) in enumerate(_spawn_entries_from_event(ev)):
+                    spawn_key = tool_use_id or (ev_key if spawn_idx == 0 else f"{ev_key}:{spawn_idx}")
+                    attrs: dict = {"reconstructed": True, "subagent.label": label}
+                    if tool_use_id:
+                        attrs["tool_use_id"] = tool_use_id
+                    desc = inp.get("description") if isinstance(inp, dict) else None
+                    if isinstance(desc, str) and desc.strip():
+                        attrs["spawn.description"] = desc.strip()[:200]
+                    spans.append({
+                        "span_id": _span_id(runtime, ns_id, "spawn", spawn_key),
+                        "trace_id": trace_id,
+                        "parent_span_id": root_id,
+                        "name": "agent.spawn",
+                        "kind": "INTERNAL",
+                        "start_ts": ts,
+                        "session_id": ns_id,
+                        "node_id": node_id,
+                        "agent_type": runtime,
+                        "agent_id": label,
+                        "attributes": attrs,
+                    })
+                continue
+
+            if etype == "message":
+                tok_in, tok_out, tok_total, cost = _extract_usage(ev)
+                if tok_in is None and tok_out is None and tok_total is None and cost is None:
+                    continue
+                if emitted >= cap:
+                    truncated += 1
+                    continue
+                extra = _extra_of(ev)
+                ev_model = str(extra.get("model") or "").strip() or model
+                spans.append({
+                    "span_id": _span_id(runtime, ns_id, "llm", ev_key),
+                    "trace_id": trace_id,
+                    "parent_span_id": root_id,
+                    "name": f"llm.call {ev_model}".strip() if ev_model else "llm.call",
+                    "kind": "CLIENT",
+                    "start_ts": ts,
+                    "session_id": ns_id,
+                    "node_id": node_id,
+                    "agent_type": runtime,
+                    "agent_id": agent_id,
+                    "model": ev_model,
+                    "tokens_input": tok_in,
+                    "tokens_output": tok_out,
+                    "token_count": tok_total,
+                    "cost_usd": cost,
+                    "attributes": {"reconstructed": True},
+                })
+                last_llm_span_id = spans[-1]["span_id"]
+                emitted += 1
+
+            elif etype == "tool_call":
+                if emitted >= cap:
+                    truncated += 1
+                    continue
+                tool_name = str(_get(ev, "tool_name") or "").strip() or "tool"
+                spans.append({
+                    "span_id": _span_id(runtime, ns_id, "tool", ev_key),
+                    "trace_id": trace_id,
+                    "parent_span_id": last_llm_span_id or root_id,
+                    "name": f"tool.{tool_name}",
+                    "kind": "CLIENT",
+                    "start_ts": ts,
+                    "session_id": ns_id,
+                    "node_id": node_id,
+                    "agent_type": runtime,
+                    "agent_id": agent_id,
+                    "tool_name": tool_name,
+                    "attributes": {"reconstructed": True},
+                })
+                emitted += 1
+
+            elif etype == "thinking":
+                if emitted >= cap:
+                    truncated += 1
+                    continue
+                spans.append({
+                    "span_id": _span_id(runtime, ns_id, "thinking", ev_key),
+                    "trace_id": trace_id,
+                    "parent_span_id": last_llm_span_id or root_id,
+                    "name": "thinking",
+                    "kind": "INTERNAL",
+                    "start_ts": ts,
+                    "session_id": ns_id,
+                    "node_id": node_id,
+                    "agent_type": runtime,
+                    "agent_id": agent_id,
+                    "attributes": {"reconstructed": True},
+                })
+                emitted += 1
+
+            elif etype == "error":
+                if emitted >= cap:
+                    truncated += 1
+                    continue
+                content = _get(ev, "content")
+                attrs = {"reconstructed": True}
+                if isinstance(content, str) and content.strip():
+                    attrs["error.message"] = content.strip()[:500]
+                spans.append({
+                    "span_id": _span_id(runtime, ns_id, "error", ev_key),
+                    "trace_id": trace_id,
+                    "parent_span_id": root_id,
+                    "name": "error",
+                    "kind": "INTERNAL",
+                    "status": "ERROR",
+                    "status_code": "ERROR",
+                    "start_ts": ts,
+                    "session_id": ns_id,
+                    "node_id": node_id,
+                    "agent_type": runtime,
+                    "agent_id": agent_id,
+                    "attributes": attrs,
+                })
+                emitted += 1
+        except Exception:
             continue
-
-        if etype == "message":
-            if not _event_has_usage(ev):
-                continue  # commentary-grade message; skip for volume
-            extra = _extra_of(ev)
-            ev_model = str(extra.get("model") or "") or model
-            spans.append({
-                "span_id": _span_id(runtime, ns_id, "llm", ev_key),
-                "trace_id": trace_id,
-                "parent_span_id": root_id,
-                "name": f"llm.call {ev_model}".strip() if ev_model else "llm.call",
-                "kind": "CLIENT",
-                "start_ts": ts,
-                "session_id": ns_id,
-                "node_id": node_id,
-                "agent_type": runtime,
-                "agent_id": agent_id,
-                "model": ev_model,
-                "tokens_input": _i(_first(extra, "inputTokens", "input_tokens")),
-                "tokens_output": _i(_first(extra, "outputTokens", "output_tokens")),
-                "token_count": _i(_get(ev, "tokens")),
-                "cost_usd": _f(_first(extra, "costUsd", "cost_usd")),
-                "attributes": {"reconstructed": True},
-            })
-            last_llm_span_id = spans[-1]["span_id"]
-            emitted += 1
-
-        elif etype == "tool_call":
-            tool_name = str(_get(ev, "tool_name") or "").strip() or "tool"
-            spans.append({
-                "span_id": _span_id(runtime, ns_id, "tool", ev_key),
-                "trace_id": trace_id,
-                # Nest under the turn's llm.call when we have one — mirrors
-                # the OpenClaw builder's hierarchy for the Tracing tab.
-                "parent_span_id": last_llm_span_id or root_id,
-                "name": f"tool.{tool_name}",
-                "kind": "CLIENT",
-                "start_ts": ts,
-                "session_id": ns_id,
-                "node_id": node_id,
-                "agent_type": runtime,
-                "agent_id": agent_id,
-                "tool_name": tool_name,
-                "attributes": {"reconstructed": True},
-            })
-            emitted += 1
-
-        elif etype == "thinking":
-            spans.append({
-                "span_id": _span_id(runtime, ns_id, "thinking", ev_key),
-                "trace_id": trace_id,
-                "parent_span_id": last_llm_span_id or root_id,
-                "name": "thinking",
-                "kind": "INTERNAL",
-                "start_ts": ts,
-                "session_id": ns_id,
-                "node_id": node_id,
-                "agent_type": runtime,
-                "agent_id": agent_id,
-                "attributes": {"reconstructed": True},
-            })
-            emitted += 1
-
-        elif etype == "error":
-            content = _get(ev, "content")
-            attrs = {"reconstructed": True}
-            if isinstance(content, str) and content.strip():
-                attrs["error.message"] = content.strip()[:500]
-            spans.append({
-                "span_id": _span_id(runtime, ns_id, "error", ev_key),
-                "trace_id": trace_id,
-                "parent_span_id": root_id,
-                "name": "error",
-                "kind": "INTERNAL",
-                "status": "ERROR",
-                "status_code": "ERROR",
-                "start_ts": ts,
-                "session_id": ns_id,
-                "node_id": node_id,
-                "agent_type": runtime,
-                "agent_id": agent_id,
-                "attributes": attrs,
-            })
-            emitted += 1
-
-        # everything else (tool_result, compaction, model_change,
-        # commentary, progress, custom) is skipped: it carries no graph
-        # signal and this path must stay cheap.
 
     if truncated:
         root_attrs["spans.truncated"] = truncated
@@ -408,19 +491,18 @@ def _spawn_span_id_for_child(runtime: str, child_session: Any) -> str:
 
     Keyed on ``extra.toolUseId`` when the adapter carried it (then it
     matches the id source (a) derives from the parent's Task tool_use
-    block → the two sources upsert into ONE row), else on the child's
+    block, so the two sources upsert into ONE row), else on the child's
     namespaced session id.
     """
-    parent_ns = f"{runtime}:{_get(child_session, 'parent_id')}"
+    parent_ns = _ns_id(runtime, _clean_parent_id(child_session))
     extra = _extra_of(child_session)
-    tool_use_id = _first(extra, "toolUseId", "tool_use_id")
-    key = str(tool_use_id) if tool_use_id else _ns_child_id(runtime, child_session)
+    tool_use_id = _first_str(extra, "toolUseId", "tool_use_id")
+    key = tool_use_id if tool_use_id else _ns_child_id(runtime, child_session)
     return _span_id(runtime, parent_ns, "spawn", key)
 
 
 def _ns_child_id(runtime: str, child_session: Any) -> str:
-    cid = str(_get(child_session, "id") or "")
-    return cid if cid.startswith(f"{runtime}:") else f"{runtime}:{cid}"
+    return _ns_id(runtime, _get(child_session, "id"))
 
 
 def build_subagent_spawn_span(
@@ -434,14 +516,14 @@ def build_subagent_spawn_span(
     Emitted by ``sync_family_runtimes`` at the same point it ingests the
     ``subagents`` row (the child-session iteration). The span lives in the
     PARENT's trace and parents onto the parent's session span, stamped
-    ``agent_id=<child label>`` — that's the ``main → child`` edge. Returns
-    ``None`` when the record has no ``parent_id`` (not a child).
+    ``agent_id=<child label>``. Returns ``None`` when the record has no
+    ``parent_id`` (not a child).
     """
-    parent_native = _get(child_session, "parent_id")
+    parent_native = _clean_parent_id(child_session)
     if not parent_native:
         return None
     runtime = str(runtime or "").strip() or "unknown"
-    parent_ns = f"{runtime}:{parent_native}"
+    parent_ns = _ns_id(runtime, parent_native)
     label = child_agent_label(child_session)
     started = _f(_get(child_session, "started_at")) or time.time()
     child_ns = _ns_child_id(runtime, child_session)
@@ -451,9 +533,9 @@ def build_subagent_spawn_span(
         "subagent_id": child_ns,
         "subagent.label": label,
     }
-    tool_use_id = _first(extra, "toolUseId", "tool_use_id")
+    tool_use_id = _first_str(extra, "toolUseId", "tool_use_id")
     if tool_use_id:
-        attrs["tool_use_id"] = str(tool_use_id)
+        attrs["tool_use_id"] = tool_use_id
     return {
         "span_id": _spawn_span_id_for_child(runtime, child_session),
         "trace_id": session_trace_id(runtime, parent_ns),
