@@ -11,12 +11,36 @@ red policy notifies someone instead of only turning red on a screen nobody is
 looking at (the AgentOps scorecard called that "flying blind", 2026-09-11).
 """
 
+import math
 import time
 import uuid
 
 from flask import Blueprint, jsonify, request
 
 bp_sla = Blueprint("sla", __name__)
+
+
+def _finite_float(val):
+    """Parse finite non-boolean float, else return None."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _safe_int(val, default=None):
+    """Parse finite non-boolean int, else return default."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 _VALID_METRICS = ("p95_completion_sec", "error_rate_pct", "cost_per_session_usd")
 
@@ -54,13 +78,17 @@ def api_sla_policies():
         metric = data.get("metric", "")
         if metric not in _VALID_METRICS:
             return jsonify({"error": f"metric must be one of: {', '.join(_VALID_METRICS)}"}), 400
-        threshold = data.get("threshold")
-        try:
-            threshold = float(threshold)
-            if threshold <= 0:
-                raise ValueError
-        except (TypeError, ValueError):
+        threshold = _finite_float(data.get("threshold"))
+        if threshold is None or threshold <= 0:
             return jsonify({"error": "threshold must be a positive number"}), 400
+        raw_window = data.get("window_sec")
+        if raw_window is None:
+            window_sec = 3600
+        else:
+            parsed_window = _safe_int(raw_window)
+            if parsed_window is None:
+                return jsonify({"error": "window_sec must be an integer"}), 400
+            window_sec = max(60, parsed_window)
         policy_id = str(uuid.uuid4())[:8]
         now = time.time()
         with _d._fleet_db_lock:
@@ -75,7 +103,7 @@ def api_sla_policies():
                     data.get("name") or metric,
                     metric,
                     threshold,
-                    max(60, int(data.get("window_sec") or 3600)),
+                    window_sec,
                     data.get("agent_id") or None,
                     1 if data.get("enabled", True) else 0,
                     now,
@@ -120,7 +148,8 @@ def _quality_slice(window_sec, runtime):
     no ``_conn``, so every metric raised, was swallowed, and every policy
     reported ``unknown``. The daemon method is the one path that works in
     both a daemon-backed and a single-process install."""
-    window_minutes = max(1, int(window_sec or 3600) // 60)
+    parsed_window = _safe_int(window_sec, 3600)
+    window_minutes = max(1, (parsed_window or 3600) // 60)
     kwargs = {"window_minutes": window_minutes}
     if runtime:
         kwargs["runtime"] = str(runtime).lower()
@@ -145,14 +174,19 @@ def metric_from_slice(metric, q):
     if not isinstance(q, dict):
         return None
     if metric == "p95_completion_sec":
-        v = q.get("session_duration_p95_sec")
-        return float(v) if v is not None else None
+        return _finite_float(q.get("session_duration_p95_sec"))
     if metric == "error_rate_pct":
-        v = q.get("tool_error_rate")
-        return float(v) * 100.0 if v is not None else None
+        v = _finite_float(q.get("tool_error_rate"))
+        return v * 100.0 if v is not None else None
     if metric == "cost_per_session_usd":
-        n = int(q.get("classified_total") or 0)
-        return float(q.get("window_spend_usd") or 0.0) / n if n else None
+        n = _safe_int(q.get("classified_total"), 0)
+        if not n or n <= 0:
+            return None
+        raw_spend = q.get("window_spend_usd")
+        if raw_spend is None:
+            return 0.0
+        spend = _finite_float(raw_spend)
+        return spend / n if spend is not None else None
     return None
 
 
@@ -179,9 +213,10 @@ def sla_statuses():
     """Per-policy compliance: ``green`` / ``red`` / ``unknown``."""
     statuses = []
     for p in _enabled_policies():
-        actual = _compute_metric(p["metric"], p.get("window_sec", 3600), p.get("agent_id"))
-        colour = "unknown" if actual is None else (
-            "green" if actual <= p["threshold"] else "red"
+        actual = _finite_float(_compute_metric(p["metric"], p.get("window_sec", 3600), p.get("agent_id")))
+        thresh = _finite_float(p.get("threshold"))
+        colour = "unknown" if (actual is None or thresh is None) else (
+            "green" if actual <= thresh else "red"
         )
         statuses.append({
             "id": p["id"],

@@ -443,6 +443,53 @@ def test_red_sla_policy_fires_green_does_not(monkeypatch):
     assert "—" not in msg and "--" not in msg
 
 
+def test_sla_metric_from_slice_and_policies_guard_nonfinite_and_bool(monkeypatch):
+    from routes import sla
+
+    for bad_q in (
+        {"session_duration_p95_sec": float("nan")},
+        {"session_duration_p95_sec": float("inf")},
+        {"session_duration_p95_sec": True},
+        {"session_duration_p95_sec": "not-a-number"},
+    ):
+        assert sla.metric_from_slice("p95_completion_sec", bad_q) is None
+
+    for bad_q in (
+        {"tool_error_rate": float("nan")},
+        {"tool_error_rate": False},
+        {"tool_error_rate": "bad"},
+    ):
+        assert sla.metric_from_slice("error_rate_pct", bad_q) is None
+
+    for bad_q in (
+        {"classified_total": True, "window_spend_usd": 5.0},
+        {"classified_total": -1, "window_spend_usd": 5.0},
+        {"classified_total": 2, "window_spend_usd": float("nan")},
+        {"classified_total": 2, "window_spend_usd": float("inf")},
+        {"classified_total": 2, "window_spend_usd": True},
+    ):
+        assert sla.metric_from_slice("cost_per_session_usd", bad_q) is None
+
+    monkeypatch.setattr(sla, "_enabled_policies", lambda: [
+        {"id": "p1", "name": "BadThresh", "metric": "p95_completion_sec", "threshold": float("nan"), "window_sec": 3600, "agent_id": None},
+    ])
+    monkeypatch.setattr(sla, "_compute_metric", lambda *a: 10.0)
+    assert sla.sla_statuses()[0]["colour"] == "unknown"
+
+    app = Flask(__name__)
+    app.register_blueprint(sla.bp_sla)
+    client = app.test_client()
+    for payload in (
+        {"metric": "p95_completion_sec", "threshold": float("nan")},
+        {"metric": "p95_completion_sec", "threshold": float("inf")},
+        {"metric": "p95_completion_sec", "threshold": True},
+        {"metric": "p95_completion_sec", "threshold": 10, "window_sec": "abc"},
+        {"metric": "p95_completion_sec", "threshold": 10, "window_sec": True},
+    ):
+        resp = client.post("/api/sla/policies", json=payload)
+        assert resp.status_code == 400, payload
+
+
 def test_percentage_review_sampling(monkeypatch):
     import routes.review as rv
     assert rv.per_agent_quota(100, 10, 5) == 5
