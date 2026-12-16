@@ -24,6 +24,8 @@ Endpoints (bp_turn_anatomy):
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
+import re
 
 from flask import Blueprint, jsonify, request
 
@@ -82,17 +84,65 @@ def _events_for(session_id=None, limit=14000):
     return rows
 
 
+_COMPACT_TZ_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+
+
+def _safe_nonneg_int(v):
+    """Return a non-negative int for numeric inputs; 0 for bool/NaN/inf/invalid."""
+    if v is None or isinstance(v, bool):
+        return 0
+    if isinstance(v, float) and not math.isfinite(v):
+        return 0
+    try:
+        iv = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return iv if iv > 0 else 0
+
+
+def _safe_finite_float(v):
+    """Return a finite float; 0.0 for bool/NaN/inf/invalid inputs."""
+    if v is None or isinstance(v, bool):
+        return 0.0
+    try:
+        fv = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return fv if math.isfinite(fv) else 0.0
+
+
 def _ts_ms(ts):
     """Coerce an event ts (ISO-8601 string or epoch s/ms) to ms-since-epoch."""
-    if ts is None:
+    if ts is None or isinstance(ts, bool):
         return None
     if isinstance(ts, (int, float)):
-        return int(ts * 1000) if ts < 1e12 else int(ts)
-    try:
-        return int(datetime.fromisoformat(
-            str(ts).replace("Z", "+00:00")).timestamp() * 1000)
-    except Exception:
+        if not math.isfinite(ts):
+            return None
+        return int(ts * 1000) if abs(ts) < 1e12 else int(ts)
+    s = str(ts).strip()
+    if not s:
         return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    else:
+        s = _COMPACT_TZ_RE.sub(r"\1:\2", s)
+    dot = s.find(".")
+    if dot != -1:
+        end = dot + 1
+        while end < len(s) and s[end].isdigit():
+            end += 1
+        frac_len = end - (dot + 1)
+        if frac_len > 6:
+            s = s[: dot + 7] + s[end:]
+        elif frac_len in (1, 2, 4, 5):
+            s = s[:end] + ("0" * (6 - frac_len)) + s[end:]
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
 
 
 def _now_ms():
@@ -236,6 +286,9 @@ def _build_turns(rows):
     next event's ts (so a bar's width is the wall-clock gap until the next
     activity); a tool span instead ends at its matched result.
     """
+    if not isinstance(rows, list):
+        return []
+    rows = [e for e in rows if isinstance(e, dict)]
     # A Claude Code ``user_prompt`` telemetry event is a boundary only when
     # the transcript gave none (daemon-free machine, WO-57).
     otlp_prompt_ok = not any(_classify(e) == "prompt" for e in rows)
@@ -273,12 +326,12 @@ def _build_turns(rows):
             s_ms = start_ms[gi]
             # Default end = next event's start within the WHOLE session.
             nxt = start_ms[gi + 1] if gi + 1 < len(start_ms) else s_ms
-            tokens = int(e.get("token_count") or 0)
+            tokens = _safe_nonneg_int(e.get("token_count"))
             # cost_usd is daemon-stamped on every event at ingest (same column
             # the tracing waterfall + tool catalog read). Turn anatomy never
             # carried it, so the user couldn't see which span was expensive
             # (#web-accuracy). Read it directly here and roll it up per turn.
-            cost = float(e.get("cost_usd") or 0.0)
+            cost = _safe_finite_float(e.get("cost_usd"))
             model = e.get("model") or _data(e).get("model") or ""
 
             if kind == "tool_result":
@@ -334,10 +387,7 @@ def _build_turns(rows):
                 continue
 
             if kind == "wait":
-                try:
-                    _w = float(_data(e).get("duration_ms") or 0.0)
-                except (TypeError, ValueError):
-                    _w = 0.0
+                _w = max(0.0, _safe_finite_float(_data(e).get("duration_ms")))
                 _tool = _data(e).get("tool") or ""
                 spans.append({
                     "kind": "wait",
@@ -505,9 +555,14 @@ def api_turn_anatomy_stalled():
     if rows is None:
         return jsonify({"available": False, "stalled": [], "threshold_min": stall_min})
 
+    if not isinstance(rows, list):
+        rows = []
     by_sid = {}
     for e in rows:
-        sid = (e.get("session_id") or "").strip()
+        if not isinstance(e, dict):
+            continue
+        raw_sid = e.get("session_id")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
         if not sid:
             continue
         by_sid.setdefault(sid, []).append(e)
