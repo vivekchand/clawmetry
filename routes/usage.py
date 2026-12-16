@@ -756,6 +756,8 @@ def _ls_compute_anomalies():
         return None, None
 
     # Convert ISO start timestamps to epoch.
+    import math as _math
+
     def _to_epoch(s):
         if not s:
             return 0.0
@@ -765,13 +767,34 @@ def _ls_compute_anomalies():
         except Exception:
             return 0.0
 
+    def _safe_cost(v):
+        if v is None or isinstance(v, bool):
+            return 0.0
+        try:
+            num = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return num if _math.isfinite(num) else 0.0
+
+    def _safe_tokens(v):
+        if v is None or isinstance(v, bool):
+            return 0
+        if isinstance(v, float) and not _math.isfinite(v):
+            return 0
+        try:
+            return max(0, int(v))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     enriched = []
     for s in sessions:
+        if not isinstance(s, dict):
+            continue
         enriched.append({
             "session_id": s.get("session_id"),
-            "cost_usd": float(s.get("cost_usd") or 0.0),
+            "cost_usd": _safe_cost(s.get("cost_usd")),
             # Needed for the tokens baseline the Overview card renders.
-            "token_count": int(s.get("token_count") or 0),
+            "token_count": _safe_tokens(s.get("token_count")),
             "start_ts": _to_epoch(s.get("started_at")),
         })
 

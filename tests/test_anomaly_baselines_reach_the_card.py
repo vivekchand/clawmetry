@@ -90,3 +90,41 @@ def test_error_rate_is_absent_rather_than_zero():
             f"{fabricated} is emitted by the fast path, which cannot measure "
             "it. Absent is honest; 0.0 is a fabricated reassurance."
         )
+
+
+def test_ls_compute_anomalies_guards_malformed_and_nonfinite_session_rows(monkeypatch):
+    import importlib
+    import math
+    from datetime import datetime, timedelta, timezone
+
+    usage = importlib.import_module("routes.usage")
+    now = datetime.now(timezone.utc)
+    recent_iso = (now - timedelta(hours=2)).isoformat()
+    old1_iso = (now - timedelta(days=2)).isoformat()
+    old2_iso = (now - timedelta(days=3)).isoformat()
+
+    class _FakeStore:
+        def query_sessions(self, limit=500):
+            return [
+                None,
+                "bad-row",
+                {"session_id": "nan-row", "cost_usd": float("nan"),
+                 "token_count": float("nan"), "started_at": recent_iso},
+                {"session_id": "bool-row", "cost_usd": True,
+                 "token_count": False, "started_at": recent_iso},
+                {"session_id": "base-1", "cost_usd": 1.0,
+                 "token_count": 100, "started_at": old2_iso},
+                {"session_id": "base-2", "cost_usd": 1.0,
+                 "token_count": 200, "started_at": old1_iso},
+                {"session_id": "spike", "cost_usd": 5.0,
+                 "token_count": 500, "started_at": recent_iso},
+            ]
+
+    monkeypatch.setattr(usage, "_ls_get_store", lambda: _FakeStore())
+
+    anomalies, baselines = usage._ls_compute_anomalies()
+    assert anomalies is not None and baselines is not None
+    assert [a["session_id"] for a in anomalies] == ["spike"]
+    assert math.isfinite(baselines["baseline_cost_7d"])
+    assert math.isfinite(baselines["baseline_tokens_7d"])
+    assert math.isfinite(baselines["baseline_sessions_per_day_7d"])
