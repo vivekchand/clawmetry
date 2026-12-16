@@ -658,3 +658,46 @@ def test_health_summary_cron_without_model_gets_empty_string(fast_path_app):
     assert matched[0].get("model") == "", (
         f"expected empty string for model-less cron in health-summary; got: {matched[0].get('model')!r}"
     )
+
+
+def test_parse_iso_to_ms_guards_bool_and_non_finite():
+    """Bool and non-finite float timestamps must degrade to 0 instead of raising or coercing."""
+    import routes.crons as crons_mod
+
+    assert crons_mod._parse_iso_to_ms(True) == 0
+    assert crons_mod._parse_iso_to_ms(False) == 0
+    assert crons_mod._parse_iso_to_ms(float("nan")) == 0
+    assert crons_mod._parse_iso_to_ms(float("inf")) == 0
+    assert crons_mod._parse_iso_to_ms(float("-inf")) == 0
+    assert crons_mod._parse_iso_to_ms(1700000000000) == 1700000000000
+
+
+def test_row_to_cron_job_guards_malformed_created_at_ms():
+    """Non-numeric, boolean, or non-finite createdAtMs in data blob must fall back to 0."""
+    import routes.crons as crons_mod
+
+    for bad in ("not-a-number", float("nan"), float("inf"), True, {"bad": 1}):
+        job = crons_mod._row_to_cron_job({
+            "cron_id": "job-bad-ts",
+            "name": "Bad TS Job",
+            "schedule": "0 * * * *",
+            "enabled": True,
+            "data": {"createdAtMs": bad},
+        })
+        assert job["createdAtMs"] == 0
+
+
+def test_try_local_store_crons_skips_non_dict_rows(monkeypatch):
+    """Non-dict rows returned by _ls_call must be skipped instead of raising."""
+    import routes.crons as crons_mod
+
+    rows = [
+        None,
+        "corrupt-row",
+        123,
+        {"cron_id": "valid-job", "name": "Valid", "schedule": "0 * * * *", "enabled": True, "data": {}},
+    ]
+    monkeypatch.setattr(crons_mod, "_ls_call", lambda method, **kw: rows)
+    out = crons_mod._try_local_store_crons()
+    assert out is not None and out["_source"] == "local_store"
+    assert [j["id"] for j in out["jobs"]] == ["valid-job"]
