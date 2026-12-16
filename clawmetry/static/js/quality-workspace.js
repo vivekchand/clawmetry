@@ -45,6 +45,12 @@
   }
   function data(value, parent) { var p = el('pre', JSON.stringify(value, null, 2), parent); p.tabIndex = 0; return p; }
   function message(value) { status.textContent = value; }
+  function failureMessage(result, statusCode, setup) {
+    if (result && typeof result.message === 'string' && result.message.trim()) return result.message;
+    if (statusCode === 402) return 'Quality review is unavailable with this plan or license. Check your plan and license in Settings.';
+    if (setup) return 'Local review authorization is required. Run clawmetry quality on this machine and open its setup link.';
+    return 'The collector could not complete this request. Check its connection and try again.';
+  }
   function button(label, fn, parent) {
     var epoch=state.epoch,identity=context();
     var b = el('button', label, parent); b.type = 'button'; b.addEventListener('click', function () { if(b.closest('#qw-controls') || valid(epoch,identity)) run(b, fn); }); return b;
@@ -94,7 +100,7 @@
     if (!valid(epoch,identity) || app !== state.app) throw Error('The application changed. Open the selected application again.');
     if (!response.ok) {
       if ([412, 428, 409].includes(response.status)) clearPreview();
-      throw Error((result.message || result.error || 'The quality request failed.') + ([412, 428].includes(response.status) ? ' Refresh the record and review your draft again.' : ''));
+      throw Error(failureMessage(result, response.status, false) + ([412, 428].includes(response.status) ? ' Refresh the record and review your draft again.' : ''));
     }
     if (method !== 'GET') { holder.key = null; holder.signature = null; }
     if (response.headers.get('ETag')) result.etag = response.headers.get('ETag');
@@ -328,11 +334,12 @@
       var authEpoch=state.epoch,authContext=context();
       var setup=await bounded(async function(signal){var response=await fetch('/api/quality/session',{method:nonce?'POST':'GET',credentials:'same-origin',headers:nonce?{'Content-Type':'application/json'}:{},signal:signal,body:nonce?JSON.stringify({nonce:nonce}):undefined});return {response:response,session:await response.json()};});nonce=null;
       if(!valid(authEpoch,authContext))return;
-      var response=setup.response,session=setup.session;if(!response.ok)throw Error(session.message || 'Local review authorization is required. Run clawmetry quality on this machine and open its setup link.');
+      var response=setup.response,session=setup.session;if(!response.ok)throw Error(failureMessage(session,response.status,true));
       if (exchanged) {
-        var verified=await bounded(async function(signal){var response=await fetch('/api/quality/session',{credentials:'same-origin',signal:signal});return {ok:response.ok,data:await response.json()};});
+        var verified=await bounded(async function(signal){var response=await fetch('/api/quality/session',{credentials:'same-origin',signal:signal});return {ok:response.ok,status:response.status,data:await response.json()};});
         if(!valid(authEpoch,authContext))return;
-        if(verified.ok) session=verified.data;
+        if(!verified.ok) throw Error(failureMessage(verified.data,verified.status,true));
+        session=verified.data;
       }
       state.session=session;message('Local review session ready.');
       var authority=document.getElementById('qw-authority');if(authority) authority.textContent='Verified local review scope: '+JSON.stringify(session);

@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import hmac
+import http.client
 import json
 from pathlib import Path
-import urllib.error
-import urllib.request
 
 READS = frozenset({"configs.list", "feedback.list", "datasets.list", "datasets.get", "examples.list", "export.page", "capabilities", "erasures.get"})
 COMMANDS = frozenset({"configs.create", "configs.update", "feedback.create", "feedback.update", "feedback.retract",
@@ -91,9 +90,13 @@ def daemon_request(operation,args=None,context=None, *, read=False,scope=None):
     from clawmetry.quality_auth import _read_private,AuthorityError
     try:
         discovery = _read_private(Path(_DISCOVERY_PATH))
-    except (AuthorityError,OSError,ValueError):
+    except (AuthorityError,OSError,ValueError,TypeError,RecursionError):
         return UNAVAILABLE.copy()
     if not isinstance(discovery,dict) or not discovery or not discovery_serves_this_db(discovery):
+        return UNAVAILABLE.copy()
+    port,token=discovery.get("port"),discovery.get("token")
+    if (type(port) is not int or not 1<=port<=65535 or not isinstance(token,str)
+            or not 1<=len(token)<=256 or any(not 33<=ord(char)<=126 for char in token)):
         return UNAVAILABLE.copy()
     payload = dict(operation=operation,args=args or {},context=context,read=read,scope=scope)
     try:
@@ -102,15 +105,25 @@ def daemon_request(operation,args=None,context=None, *, read=False,scope=None):
         return {"status":400,"data":{"message":"Send a valid structured quality request."}}
     if len(raw)>MAX_BYTES:
         return {"status":413,"data":{"message":"The quality request exceeds its size limit."}}
+    connection=None
     try:
-        req=urllib.request.Request("http://127.0.0.1:"+str(int(discovery["port"]))+"/__quality__/command",data=raw,
-            headers={"Authorization":"Bearer "+discovery["token"],"Content-Type":"application/json"})
-        with urllib.request.urlopen(req,timeout=15) as response:
-            data=response.read(MAX_BYTES+1)
-            result=json.loads(data) if len(data)<=MAX_BYTES else None
-            return result if _valid_result(result) else UNAVAILABLE.copy()
-    except (OSError,ValueError,KeyError,urllib.error.URLError):
+        # A fixed socket/path ignores environment proxies and never follows a
+        # redirect carrying the daemon bearer or the local owner's proof.
+        connection=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
+        connection.request("POST","/__quality__/command",body=raw,
+            headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+        response=connection.getresponse()
+        if response.status!=200:
+            return UNAVAILABLE.copy()
+        data=response.read(MAX_BYTES+1)
+        result=json.loads(data) if len(data)<=MAX_BYTES else None
+        return result if _valid_result(result) else UNAVAILABLE.copy()
+    except (OSError,ValueError,TypeError,RecursionError,http.client.HTTPException):
         return UNAVAILABLE.copy()
+    finally:
+        if connection is not None:
+            try:connection.close()
+            except (OSError,http.client.HTTPException):pass
 
 
 def install_daemon_route(app):

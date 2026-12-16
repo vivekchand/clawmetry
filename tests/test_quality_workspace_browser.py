@@ -150,7 +150,7 @@ def test_quality_forms_preview_confirm_and_preserve_versions(quality_browser, wi
         context.close()
 
 
-def _workspace_page(browser, handler, hosted=False):
+def _workspace_page(browser, handler, hosted=False, session_error=None, nonce=False, after_exchange=False):
     """Explicit isolated component fixtures. No collector or source claims."""
     html = (ROOT / 'clawmetry/templates/tabs/evals.html').read_text()
     html = re.sub(r'{#.*?#}', '', html, flags=re.S).split('<link rel="stylesheet"')[0]
@@ -162,12 +162,13 @@ def _workspace_page(browser, handler, hosted=False):
         if r.request.url.split('?')[0] == 'http://127.0.0.1:8917/':
             r.fulfill(content_type='text/html', body=html+('<script>window.CLOUD_MODE=true;window.readSignals=[];window.CMQualityRead=function(path,args){return new Promise(function(resolve,reject){readSignals.push(args.signal);if(args.signal)args.signal.addEventListener("abort",function(){reject(Error("aborted"));});});};</script>' if hosted else '')+'<script>window.fixtureRuntime="support-bot";function _cmRuntimeFilter(){return fixtureRuntime;}</script><script>'+script+'</script>')
         elif '/api/quality/session' in r.request.url:
-            r.fulfill(json={'actor':'fixture-owner'})
+            if session_error is not None and not (after_exchange and r.request.method=='POST'):r.fulfill(status=402,json=session_error)
+            else:r.fulfill(json={'actor':'fixture-owner'})
         else:
             handler(r)
     page.route('**/*', route)
-    page.goto('http://127.0.0.1:8917/')
-    expect(page.locator('#qw-status')).to_contain_text('Author reviews on your local machine' if hosted else 'Local review session ready')
+    page.goto('http://127.0.0.1:8917/'+('#quality-bootstrap=fixture-one-use-nonce' if nonce else ''))
+    if session_error is None:expect(page.locator('#qw-status')).to_contain_text('Author reviews on your local machine' if hosted else 'Local review session ready')
     return context, page
 
 
@@ -376,3 +377,59 @@ def test_actual_header_and_trial_controls_fit_with_full_dashboard_css(quality_br
         assert not errors
     finally:
         context.close()
+
+
+@pytest.mark.parametrize('bad_message',[None,{},[],42,False,''])
+def test_verified_session_entitlement_failure_has_plan_action_without_internal_keys(quality_browser,bad_message):
+    body={'error':'upgrade_required','feature':'eval_suite'}
+    if bad_message is not None:body['message']=bad_message
+    context,page=_workspace_page(quality_browser,lambda route:route.fulfill(status=402,json=body))
+    try:
+        page.get_by_role('button',name='Use selected application').click()
+        expect(page.locator('#qw-status')).to_contain_text('Check your plan and license in Settings.')
+        text=page.locator('#qw-status').inner_text()
+        assert 'upgrade_required' not in text and 'eval_suite' not in text and '[object Object]' not in text
+    finally:context.close()
+
+
+@pytest.mark.parametrize('nonce',[False,True])
+def test_bootstrap_entitlement_failure_identifies_plan_instead_of_local_authority(quality_browser,nonce):
+    context,page=_workspace_page(quality_browser,lambda route:route.fulfill(json={}),
+        session_error={'error':'upgrade_required','feature':'eval_suite','message':{}},nonce=nonce)
+    try:
+        expect(page.locator('#qw-status')).to_contain_text('Check your plan and license in Settings.')
+        text=page.locator('#qw-status').inner_text()
+        assert 'setup link' not in text and 'upgrade_required' not in text and '[object Object]' not in text
+        assert page.locator('#qw-authority').inner_text()==''
+    finally:context.close()
+
+
+@pytest.mark.parametrize('status',[402,503])
+def test_valid_server_message_is_preserved_and_other_error_keys_stay_private(quality_browser,status):
+    context,page=_workspace_page(quality_browser,lambda route:route.fulfill(status=status,
+        json={'error':'internal_transport_key','message':'The collector is restarting. Try again shortly.'}))
+    try:
+        page.get_by_role('button',name='Use selected application').click()
+        expect(page.locator('#qw-status')).to_have_text('The collector is restarting. Try again shortly.')
+    finally:context.close()
+
+
+def test_generic_collector_error_uses_human_fallback_for_nonstring_message(quality_browser):
+    context,page=_workspace_page(quality_browser,lambda route:route.fulfill(status=503,
+        json={'error':'internal_transport_key','message':['not a sentence']}))
+    try:
+        page.get_by_role('button',name='Use selected application').click()
+        expect(page.locator('#qw-status')).to_contain_text('Check its connection and try again.')
+        assert 'internal_transport_key' not in page.locator('#qw-status').inner_text()
+    finally:context.close()
+
+
+
+def test_scope_lookup_entitlement_failure_after_exchange_does_not_claim_ready(quality_browser):
+    context,page=_workspace_page(quality_browser,lambda route:route.fulfill(json={}),
+        session_error={'error':'upgrade_required','feature':'eval_suite'},nonce=True,after_exchange=True)
+    try:
+        expect(page.locator('#qw-status')).to_contain_text('Check your plan and license in Settings.')
+        assert 'session ready' not in page.locator('#qw-status').inner_text()
+        assert page.locator('#qw-authority').inner_text()==''
+    finally:context.close()

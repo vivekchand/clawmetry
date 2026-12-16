@@ -4,8 +4,11 @@ AC-PHX-FD-101.1: OS-owner sessions and entitlement are independent prerequisites
 AC-PHX-FD-101.9: Scope IDs and generic reads cannot become authoring authority.
 """
 import json
+import http.client
 import os
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from flask import Flask
@@ -209,8 +212,153 @@ def test_transport_does_not_send_proof_to_unverified_discovery(authority,tmp_pat
     monkeypatch.setattr(local_query,"_DISCOVERY_PATH",str(path))
     def forbidden(*args,**kwargs):
         pytest.fail("A proof was sent before OS ownership was verified.")
-    monkeypatch.setattr(bridge.urllib.request,"urlopen",forbidden)
+    monkeypatch.setattr(http.client,"HTTPConnection",forbidden)
     assert bridge.daemon_request("auth.exchange",{"nonce":authority[2],"origin":"http://localhost"})["status"]==503
+
+
+@pytest.fixture
+def owned_transport(authority,tmp_path,monkeypatch):
+    """Disposable actual loopback endpoints; no installed collector is used."""
+    from routes import local_query
+    path=tmp_path/"owned-transport.json"
+    monkeypatch.setattr(local_query,"_DISCOVERY_PATH",str(path))
+    servers=[]
+    def endpoint(status=200,body=b'{"status":200,"data":{"ready":true}}',location=None):
+        calls=[]
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):self.answer()
+            def do_GET(self):self.answer()
+            def answer(self):
+                raw=self.rfile.read(int(self.headers.get("Content-Length","0")))
+                calls.append({"method":self.command,"path":self.path,
+                              "authorization":self.headers.get("Authorization"),"body":raw})
+                if status is None:
+                    self.close_connection=True
+                    return
+                self.send_response(status)
+                self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(body)))
+                if location:self.send_header("Location",location)
+                self.end_headers()
+                try:self.wfile.write(body)
+                except (BrokenPipeError,ConnectionResetError):pass
+            def log_message(self,*args):pass
+        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=lambda:server.serve_forever(poll_interval=0.01),daemon=True)
+        thread.start();servers.append((server,thread))
+        return server.server_port,calls
+    def discover(port,token="owned-transport-token",**fields):
+        qa._write_private(path,{"db_path":os.environ["CLAWMETRY_LOCAL_STORE_PATH"],
+                                "port":port,"token":token,**fields})
+    yield endpoint,discover
+    for server,thread in servers:
+        server.shutdown();thread.join(timeout=2);server.server_close()
+        assert not thread.is_alive()
+
+
+def test_owned_loopback_transport_posts_fixed_path_and_closes(owned_transport,monkeypatch):
+    from clawmetry import quality_bridge as bridge
+    endpoint,discover=owned_transport
+    port,calls=endpoint(body=b'{"status":201,"data":{"id":"accepted"},"etag":"v1"}')
+    discover(port)
+    actual=http.client.HTTPConnection
+    closed=[];created=[]
+    class ObservedConnection(actual):
+        def __init__(self,host,connection_port,**kwargs):
+            created.append((host,connection_port,kwargs.get("timeout")))
+            super().__init__(host,connection_port,**kwargs)
+        def close(self):
+            closed.append(True)
+            super().close()
+    monkeypatch.setattr(http.client,"HTTPConnection",ObservedConnection)
+    result=bridge.daemon_request("datasets.create",{"app_id":"support"},context={"session":"owner-proof"})
+    assert result=={"status":201,"data":{"id":"accepted"},"etag":"v1"}
+    assert created==[("127.0.0.1",port,15)]
+    assert closed and len(calls)==1
+    assert calls[0]["method"]=="POST" and calls[0]["path"]=="/__quality__/command"
+    assert calls[0]["authorization"]=="Bearer owned-transport-token"
+    assert json.loads(calls[0]["body"])["context"]=={"session":"owner-proof"}
+
+
+@pytest.mark.parametrize("status,body",[
+    (None,b''),
+    (401,b'{"status":200,"data":{"must_not_accept":true}}'),
+    (500,b'{"status":200,"data":{"must_not_accept":true}}'),
+    (200,b'x'*(1024*1024+1)),(200,b'not-json'),
+    (200,b'{"status":true,"data":{}}'),(200,b'{"status":200,"data":[]}'),
+    (200,b'{"status":200,"data":{},"etag":"bad\\r\\nheader"}'),
+    (200,b'{"status":200,"data":'+b'['*1100+b'0'+b']'*1100+b'}'),
+])
+def test_owned_loopback_transport_rejects_bad_http_and_bounded_results(owned_transport,monkeypatch,status,body):
+    from clawmetry import quality_bridge as bridge
+    endpoint,discover=owned_transport
+    port,calls=endpoint(status=status,body=body);discover(port)
+    closed=[]
+    class ObservedConnection(http.client.HTTPConnection):
+        def close(self):
+            closed.append(True)
+            super().close()
+    monkeypatch.setattr(http.client,"HTTPConnection",ObservedConnection)
+    assert bridge.daemon_request("datasets.list",{"app_id":"support"})==bridge.UNAVAILABLE
+    assert len(calls)==1 and closed
+
+
+def test_owned_transport_accepts_exact_response_byte_limit(owned_transport):
+    from clawmetry import quality_bridge as bridge
+    endpoint,discover=owned_transport
+    prefix,suffix=b'{"status":200,"data":{"padding":"',b'"}}'
+    body=prefix+b'x'*(bridge.MAX_BYTES-len(prefix)-len(suffix))+suffix
+    assert len(body)==bridge.MAX_BYTES
+    port,calls=endpoint(body=body);discover(port)
+    result=bridge.daemon_request("datasets.list",{"app_id":"support"})
+    assert result["status"]==200 and len(result["data"]["padding"])==bridge.MAX_BYTES-len(prefix)-len(suffix)
+    assert len(calls)==1
+
+
+@pytest.mark.parametrize("status",[301,302,303,307,308])
+def test_owned_transport_never_follows_redirect_or_forwards_proof(owned_transport,status):
+    from clawmetry import quality_bridge as bridge
+    endpoint,discover=owned_transport
+    other_port,other_calls=endpoint()
+    port,calls=endpoint(status=status,location=f"http://127.0.0.1:{other_port}/steal-proof")
+    discover(port)
+    result=bridge.daemon_request("auth.exchange",{"nonce":"private-owner-nonce"})
+    assert other_calls==[],"A redirect destination received the owner's authorization header."
+    assert result==bridge.UNAVAILABLE and len(calls)==1
+
+
+def test_owned_transport_ignores_proxy_environment(owned_transport,monkeypatch):
+    from clawmetry import quality_bridge as bridge
+    import urllib.request
+    endpoint,discover=owned_transport
+    proxy_port,proxy_calls=endpoint(body=b'{"status":200,"data":{"proxy":true}}')
+    port,calls=endpoint();discover(port)
+    for key in ("HTTP_PROXY","http_proxy","ALL_PROXY","all_proxy"):
+        monkeypatch.setenv(key,f"http://127.0.0.1:{proxy_port}")
+    for key in ("NO_PROXY","no_proxy"):monkeypatch.setenv(key,"")
+    monkeypatch.setattr(urllib.request,"_opener",None)
+    assert bridge.daemon_request("auth.exchange",{"nonce":"private-owner-nonce"})=={"status":200,"data":{"ready":True}}
+    assert len(calls)==1 and proxy_calls==[]
+
+
+@pytest.mark.parametrize("fields",[
+    {"port":True},{"port":False},{"port":"1234"},{"port":1234.5},{"port":0},
+    {"port":65536},{"port":None},{"port":[]},{"port":{}},
+    {"token":None},{"token":True},{"token":[]},{"token":{}},{"token":""},
+    {"token":"x"*257},{"token":"bad\r\nAuthorization: stolen"},
+    {"token":"bad\x00token"},{"token":"bad token"},{"token":"private\u2603"},
+    {"db_path":"another-database.duckdb"},
+])
+def test_transport_rejects_invalid_discovery_before_connection(owned_transport,monkeypatch,fields):
+    from clawmetry import quality_bridge as bridge
+    _endpoint,discover=owned_transport
+    values={"port":1234,"token":"valid-token",**fields}
+    discover(**values)
+    class ForbiddenConnection(http.client.HTTPConnection):
+        def __init__(self,*args,**kwargs):
+            pytest.fail("Unverified discovery constructed a connection carrying owner proof.")
+    monkeypatch.setattr(http.client,"HTTPConnection",ForbiddenConnection)
+    assert bridge.daemon_request("auth.exchange",{"nonce":"private-owner-nonce"})==bridge.UNAVAILABLE
 
 
 def test_daemon_discovery_is_os_owner_protected_before_use(authority,tmp_path,monkeypatch):

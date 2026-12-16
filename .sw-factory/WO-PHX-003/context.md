@@ -3,7 +3,7 @@
 # Work Order Entity Index: WO-PHX-003
 
 **Initialized At (UTC):** 2026-12-15T23:38:21Z
-**Current Status:** implementing, independent review in progress
+**Current Status:** code components independently reviewed; integrated CI and delivery in progress
 
 ## Work Order
 
@@ -27,5 +27,6 @@
 ## Delivery
 
 - Branch: `feat/phoenix-feedback-datasets-20261216` in separate OSS and Pro worktrees.
-- Pull Request URL: pending independent review and integration.
+- OSS pull request: https://github.com/vivekchand/clawmetry/pull/7083
+- Pro draft pull request: https://github.com/vivekchand/clawmetry-pro/pull/475
 - Parent owns hosted encrypted reads, release verification and operator evidence; UI work is separately reviewed.

@@ -6,3 +6,5 @@ Requirement and blueprint: reviewed encrypted-quality-read technical record (pri
 Referenced architecture: FLYWHEEL.md, application_history/history_protocol, heartbeat relay, query contract, quality authority and quality bridge. Root inspected those exact source seams before implementation.
 
 Delivery branches: feat/phoenix-feedback-datasets-20261216 (OSS) and feat/phoenix-quality-encrypted-read-20261216 (cloud). First fidelity increment: https://github.com/vivekchand/clawmetry/pull/7080. Private record review log identifies the independent approved candidate.
+
+Current OSS integration: https://github.com/vivekchand/clawmetry/pull/7083. Portable and cloud code components are independently approved; exact published package pairing, companion cloud PR, integrated CI and actual hosted proof remain open.
