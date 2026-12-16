@@ -17,3 +17,5 @@
 @media(max-width:760px){#quality-workspace{padding:12px}#quality-workspace .qw-ledger{grid-template-columns:minmax(0,1fr)}#quality-workspace form{max-width:100%}#quality-workspace button{max-width:100%;overflow-wrap:anywhere}}
 
 #page-evals [hidden]{display:none!important}
+
+#quality-workspace select[name=source_kind]{min-height:44px}

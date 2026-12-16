@@ -43,7 +43,8 @@
     "AC-PHX-OI-",
     "AC-PHX-BOT-",
     "AC-PHX-FD-",
-    "AC-PHX-QPROTO-"
+    "AC-PHX-QPROTO-",
+    "AC-PHX-FOR-"
   ],
   "external_prefixes": {
     "AC-CLOUD-": "clawmetry-cloud",
@@ -3657,6 +3658,54 @@
       "doc": "Encrypted quality read protocol",
       "doc_id": "docs/product-records/quality-encrypted-protocol.md",
       "text": "Managed-copy fencing provides a conservative 95-second deadline for unknown or invalidated replicas, stable within one live store. Existing startup and retention maintenance hooks resume accepted bounded erasure work without a new recurring poller, including unlimited-retention mode."
+    },
+    {
+      "id": "AC-PHX-FOR-101.1",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "All five exact producer labels are accepted; invalid values and types fail without a persisted revision."
+    },
+    {
+      "id": "AC-PHX-FOR-101.2",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "Create defaults, explicit declaration basis and omitted-update preservation distinguish legacy labels from owner declarations without altering old revisions."
+    },
+    {
+      "id": "AC-PHX-FOR-101.3",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "Changes use reason and ETag with immutable history; retraction preserves producer metadata and rejects reclassification."
+    },
+    {
+      "id": "AC-PHX-FOR-101.4",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "Producer fields never replace verified actor, ownership scope, source binding or entitlement and never attest to runtime execution."
+    },
+    {
+      "id": "AC-PHX-FOR-101.5",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "Capabilities and feedback-list metadata share one bounded descriptor; the interface adds no capability request or poller."
+    },
+    {
+      "id": "AC-PHX-FOR-101.6",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "The form requires an explicit create choice, preserves omitted revision labels and safely supports older clients and plugins without silent Human substitution."
+    },
+    {
+      "id": "AC-PHX-FOR-101.7",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "Local and hosted reads show label, basis and actual actor separately with inert text, scope cancellation and existing privacy/retention limits."
+    },
+    {
+      "id": "AC-PHX-FOR-101.8",
+      "doc": "Feedback producer labels",
+      "doc_id": "feedback-producer-labels",
+      "text": "Installed compatibility and browser evidence distinguish metadata-label support from human identity, automated evaluation and hosted mutation capability."
     }
   ]
 }
