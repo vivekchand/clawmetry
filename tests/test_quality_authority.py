@@ -314,6 +314,186 @@ def test_native_windows_parent_handle_prevents_directory_substitution(tmp_path):
     assert moved.is_dir() and not parent.exists()
 
 
+@pytest.mark.parametrize("name,exists",[("metadata.json",False),("metadata.json",True),("café-🤖.json",False)])
+def test_windows_rename_buffer_uses_verified_absolute_parent(monkeypatch,name,exists):
+    import ctypes as c
+    from types import SimpleNamespace
+    class Rename(c.Structure):
+        _fields_=[("replace",c.c_uint32),("parent",c.c_void_p),("length",c.c_uint32),("name",c.c_uint16*1)]
+    api=object.__new__(qa._WindowsPrivateFiles)
+    api.c,api.Rename=c,Rename
+    parent_path="\\\\?\\C:\\verified-parent"
+    calls=[]
+    def apply(handle,kind,buffer,size):
+        info=c.cast(buffer,c.POINTER(Rename)).contents
+        raw=c.string_at(c.addressof(buffer)+Rename.name.offset,info.length)
+        assert handle==123 and kind==3 and info.parent is None
+        assert raw.decode("utf-16-le")==parent_path+"\\"+name
+        assert info.replace==int(exists)
+        assert size==Rename.name.offset+info.length+2
+        assert c.string_at(c.addressof(buffer)+Rename.name.offset+info.length,2)==b"\0\0"
+        calls.append(True)
+        return 1
+    api.kernel=SimpleNamespace(SetFileInformationByHandle=apply)
+    # The helper is handle-bound; a caller-supplied path is never substituted.
+    monkeypatch.setattr(qa._WindowsPrivateFiles,"final_parent_path",lambda self,parent:parent_path,raising=False)
+    api.replace(123,456,name,exists=exists)
+    assert calls==[True]
+
+
+@pytest.mark.parametrize("name",["", ".", "..", "../metadata", "parent\\metadata", "stream:metadata", "metadata\0.json"])
+def test_windows_rename_rejects_non_basename_before_resolution(name):
+    from types import SimpleNamespace
+    api=object.__new__(qa._WindowsPrivateFiles)
+    api.c=None
+    api.kernel=SimpleNamespace(SetFileInformationByHandle=lambda *_args:pytest.fail("Unsafe rename reached Win32"))
+    api.final_parent_path=lambda _parent:pytest.fail("Unsafe basename reached resolution")
+    with pytest.raises(qa.AuthorityError):api.replace(123,456,name,exists=False)
+
+
+@pytest.mark.parametrize("value,length",[("",0),("",32768),("",32769),("relative",8),
+    ("\\\\?\\C:\\parent\\..\\other",len("\\\\?\\C:\\parent\\..\\other")),
+    ("\\\\?\\C:\\parent",1)])
+def test_windows_final_parent_rejects_failed_unbounded_or_malformed_resolution(value,length):
+    import ctypes as c
+    from types import SimpleNamespace
+    api=object.__new__(qa._WindowsPrivateFiles)
+    api.c=c
+    identity=(1,2,3,True)
+    api.identity=lambda _handle:identity
+    api.parent_security=lambda _handle:None
+    api.check_path=lambda *_args:pytest.fail("Invalid resolution reached path verification")
+    def final(handle,buffer,capacity,flags):
+        assert handle==456 and capacity==32768 and flags==0
+        buffer.value=value
+        return length
+    api.kernel=SimpleNamespace(GetFinalPathNameByHandleW=final)
+    with pytest.raises(qa.AuthorityError):api.final_parent_path(456)
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires actual Windows class3 rename and UTF16 buffers")
+@pytest.mark.parametrize("name",["metadata.json","café-🤖.json"])
+def test_native_windows_rename_buffer_initial_and_replacement(tmp_path,monkeypatch,name):
+    path=tmp_path/name
+    original=qa._WindowsPrivateFiles.replace
+    observed=[]
+    def replace(self,handle,parent,basename,*,exists):
+        expected=self.final_parent_path(parent).rstrip("\\")+"\\"+basename
+        native=self.kernel.SetFileInformationByHandle
+        def apply(source,kind,buffer,size):
+            info=self.c.cast(buffer,self.c.POINTER(self.Rename)).contents
+            raw=self.c.string_at(self.c.addressof(buffer)+self.Rename.name.offset,info.length)
+            assert source==handle and kind==3 and info.parent is None
+            assert raw.decode("utf-16-le")==expected
+            assert info.length==len(expected.encode("utf-16-le"))
+            assert info.replace==int(exists)
+            assert size==self.Rename.name.offset+info.length+2
+            assert self.c.string_at(self.c.addressof(buffer)+self.Rename.name.offset+info.length,2)==b"\0\0"
+            observed.append(exists)
+            return native(source,kind,buffer,size)
+        self.kernel.SetFileInformationByHandle=apply
+        try:return original(self,handle,parent,basename,exists=exists)
+        finally:self.kernel.SetFileInformationByHandle=native
+    monkeypatch.setattr(qa._WindowsPrivateFiles,"replace",replace)
+    qa._write_private(path,{"fixture":"first"})
+    assert qa._read_private(path)=={"fixture":"first"}
+    qa._write_private(path,{"fixture":"replacement"})
+    assert qa._read_private(path)=={"fixture":"replacement"}
+    assert observed==[False,True]
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires native Windows ancestor rename protection")
+@pytest.mark.parametrize("victim_name",["ancestor","grandparent"])
+def test_native_windows_precommit_ancestor_substitution_is_refused(tmp_path,monkeypatch,victim_name):
+    grandparent=tmp_path/"grandparent"
+    ancestor=grandparent/"ancestor"
+    parent=ancestor/"private-parent"
+    for directory in (grandparent,ancestor,parent):qa._windows_create_directory(directory)
+    path=parent/"metadata.json"
+    qa._write_private(path,{"fixture":"original"})
+    victim=ancestor if victim_name=="ancestor" else grandparent
+    moved=tmp_path/"moved-victim"
+    unrelated=tmp_path/"unrelated"
+    unrelated.mkdir()
+    marker=unrelated/"marker.json"
+    marker.write_text('{"fixture":"unrelated"}')
+    original=qa._WindowsPrivateFiles.replace
+    events=[]
+    def replace(self,handle,pinned_parent,name,*,exists):
+        # _windows_write_private already compared the destination snapshot.
+        # This interleaving is immediately before the actual class3 commit.
+        with pytest.raises(OSError):victim.rename(moved)
+        events.append("ancestor-rename-refused")
+        with pytest.raises(OSError):unrelated.rename(victim)
+        events.append("replacement-refused")
+        assert json.loads(path.read_text())=={"fixture":"original"}
+        assert json.loads(marker.read_text())=={"fixture":"unrelated"}
+        assert not moved.exists()
+        native=self.kernel.SetFileInformationByHandle
+        def apply(source,kind,buffer,size):
+            assert events==["ancestor-rename-refused","replacement-refused"]
+            assert kind==3
+            events.append("commit")
+            return native(source,kind,buffer,size)
+        self.kernel.SetFileInformationByHandle=apply
+        try:return original(self,handle,pinned_parent,name,exists=exists)
+        finally:self.kernel.SetFileInformationByHandle=native
+    monkeypatch.setattr(qa._WindowsPrivateFiles,"replace",replace)
+    qa._write_private(path,{"fixture":"new private data"})
+    assert qa._read_private(path)=={"fixture":"new private data"}
+    assert events==["ancestor-rename-refused","replacement-refused","commit"]
+    assert json.loads(marker.read_text())=={"fixture":"unrelated"}
+    # The same two namespace operations become possible after handles close.
+    victim.rename(moved)
+    unrelated.rename(victim)
+    assert json.loads((victim/"marker.json").read_text())=={"fixture":"unrelated"}
+    assert json.loads((moved/path.relative_to(victim)).read_text())=={"fixture":"new private data"}
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Requires real Windows handles and final-path resolution failures")
+@pytest.mark.parametrize("failure",["zero","capacity","oversized","relative","short-length","wrong-parent","reparse"])
+def test_native_windows_final_parent_failure_never_commits(tmp_path,monkeypatch,failure):
+    import subprocess
+    parent=tmp_path/"private-parent"
+    qa._windows_create_directory(parent)
+    path=parent/"metadata.json"
+    qa._write_private(path,{"fixture":"original"})
+    other=tmp_path/"other-parent"
+    qa._windows_create_directory(other)
+    marker=other/"unrelated.txt"
+    marker.write_text("unrelated")
+    alias=tmp_path/"alias-parent"
+    if failure=="reparse":
+        subprocess.run(["cmd","/c","mklink","/J",str(alias),str(parent)],check=True,capture_output=True)
+    original=qa._WindowsPrivateFiles.__init__
+    observed=[]
+    def initialize(self):
+        original(self)
+        native=self.kernel.SetFileInformationByHandle
+        def apply(handle,kind,buffer,size):
+            assert kind!=3,"Failed final-path resolution reached rename"
+            return native(handle,kind,buffer,size)
+        def final(handle,buffer,capacity,flags):
+            assert capacity==32768 and flags==0
+            observed.append(True)
+            if failure=="zero":return 0
+            if failure=="capacity":return capacity
+            if failure=="oversized":return capacity+1
+            value=("relative-parent" if failure=="relative" else
+                   "\\\\?\\"+str(alias if failure=="reparse" else other))
+            buffer.value=value
+            length=len(value.encode("utf-16-le"))//2
+            return length-1 if failure=="short-length" else length
+        self.kernel.SetFileInformationByHandle=apply
+        self.kernel.GetFinalPathNameByHandleW=final
+    monkeypatch.setattr(qa._WindowsPrivateFiles,"__init__",initialize)
+    with pytest.raises(qa.AuthorityError):qa._write_private(path,{"fixture":"must not enter"})
+    assert observed==[True]
+    assert json.loads(path.read_text())=={"fixture":"original"}
+    assert marker.read_text()=="unrelated"
+    assert sorted(p.name for p in parent.iterdir())==["metadata.json"]
+
+
 @pytest.mark.skipif(os.name!="nt",reason="Requires native Windows parent namespace ACL checks")
 def test_native_windows_other_writable_parent_refuses_creation(tmp_path):
     import subprocess

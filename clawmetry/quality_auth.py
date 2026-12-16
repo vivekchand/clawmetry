@@ -12,7 +12,7 @@ import ipaddress
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import secrets
 import stat
 import threading
@@ -114,6 +114,7 @@ class _WindowsPrivateFiles:
             (self.kernel.CreateDirectoryW,[w.LPCWSTR,ptr],w.BOOL),
             (self.kernel.GetFileType,[w.HANDLE],w.DWORD),
             (self.kernel.GetFileInformationByHandle,[w.HANDLE,c.POINTER(Information)],w.BOOL),
+            (self.kernel.GetFinalPathNameByHandleW,[w.HANDLE,w.LPWSTR,w.DWORD,w.DWORD],w.DWORD),
             (self.kernel.SetFileInformationByHandle,[w.HANDLE,c.c_int,ptr,w.DWORD],w.BOOL),
             (self.adv.OpenProcessToken,[w.HANDLE,w.DWORD,c.POINTER(w.HANDLE)],w.BOOL),
             (self.adv.GetTokenInformation,[w.HANDLE,c.c_int,ptr,w.DWORD,c.POINTER(w.DWORD)],w.BOOL),
@@ -251,7 +252,7 @@ class _WindowsPrivateFiles:
 
     def parent_security(self,handle):
         # A pinned directory must not let another ordinary account substitute
-        # a destination between its check and the handle-relative rename.
+        # a destination between its check and the pinned-parent rename.
         # This is a namespace-parent check, never the private object's strict
         # TokenUser owner predicate (system/admin-owned parents are common).
         security=self.security(handle)
@@ -286,12 +287,37 @@ class _WindowsPrivateFiles:
         if not self.kernel.SetFileInformationByHandle(handle,4,self.c.byref(deletion),self.c.sizeof(deletion)):
             log.warning("Private Windows temporary cleanup remains pending.")
 
+    def final_parent_path(self,parent):
+        # Keep the no-share-delete parent open throughout resolution and rename.
+        # A failed/oversized resolution must never fall back to a caller path.
+        c=self.c
+        identity=self.identity(parent)
+        if not identity[3]:raise AuthorityError("ordinary_file")
+        self.parent_security(parent)
+        buffer=c.create_unicode_buffer(32768)
+        length=self.kernel.GetFinalPathNameByHandleW(parent,buffer,len(buffer),0)
+        if not 0<length<len(buffer):raise AuthorityError("windows_apply")
+        value=buffer.value
+        try:units=len(value.encode("utf-16-le"))//2
+        except UnicodeError:raise AuthorityError("windows_apply") from None
+        if (units!=length or not value.startswith("\\\\?\\") or
+                not PureWindowsPath(value).is_absolute() or
+                any(part in (".","..") for part in value.split("\\"))):
+            raise AuthorityError("windows_apply")
+        self.check_path(value,identity)
+        return value
+
     def replace(self,handle,parent,name,*,exists):
         c=self.c
-        encoded=name.encode("utf-16-le")
+        if (not isinstance(name,str) or not name or name in (".","..") or
+                any(character in name for character in ("/","\\",":","\0"))):
+            raise AuthorityError("windows_apply")
+        target=self.final_parent_path(parent).rstrip("\\")+"\\"+name
+        encoded=target.encode("utf-16-le")
+        if len(encoded)//2>=32768:raise AuthorityError("windows_apply")
         buffer=c.create_string_buffer(self.Rename.name.offset+len(encoded)+2)
         rename=c.cast(buffer,c.POINTER(self.Rename)).contents
-        rename.replace,rename.parent,rename.length=bool(exists),parent,len(encoded)
+        rename.replace,rename.parent,rename.length=bool(exists),None,len(encoded)
         c.memmove(c.addressof(buffer)+self.Rename.name.offset,encoded,len(encoded))
         if not self.kernel.SetFileInformationByHandle(handle,3,buffer,len(buffer)):
             error_code=c.get_last_error()
