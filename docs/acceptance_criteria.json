@@ -41,7 +41,9 @@
     "AC-BRAND-",
     "AC-PROM-",
     "AC-PHX-OI-",
-    "AC-PHX-BOT-"
+    "AC-PHX-BOT-",
+    "AC-PHX-FD-",
+    "AC-PHX-QPROTO-"
   ],
   "external_prefixes": {
     "AC-CLOUD-": "clawmetry-cloud",
@@ -3547,6 +3549,114 @@
       "doc": "Support bot reference workload",
       "doc_id": "docs/product-records/support-bot-reference.md",
       "text": "Record the quality decision and preserve the original model output in its model span. A failed check must return a useful retry message."
+    },
+    {
+      "id": "AC-PHX-FD-101.1",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Quality mutations require a verified local OS-account session, exact ownership scope and `eval_suite`; shared credentials and caller-authored roles grant no mutation authority."
+    },
+    {
+      "id": "AC-PHX-FD-101.2",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Exact retained source targets and explicitly confirmed span bindings are required for feedback and capture; conversations need explicit provenance and documents need an index and revision digest."
+    },
+    {
+      "id": "AC-PHX-FD-101.3",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Configuration and feedback revisions preserve finite zero-valued scores, configured labels, provenance and correction history; revised or retracted verdicts are excluded from current rollups."
+    },
+    {
+      "id": "AC-PHX-FD-101.4",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Dataset snapshots pin stable example revisions and split membership; capture separates observed output from authored references and commits only the confirmed preview."
+    },
+    {
+      "id": "AC-PHX-FD-101.5",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Import validation is atomic and reports row errors; explicit-version exports preserve JSON values, make CSV cells inert, and use bounded signed continuations."
+    },
+    {
+      "id": "AC-PHX-FD-101.6",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "ETags, scoped durable request receipts and one writer transaction prevent stale updates, duplicate creates and partial revisions across retry, restart and concurrent edits."
+    },
+    {
+      "id": "AC-PHX-FD-101.7",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Current privacy rules, exact source lineage and retention apply to staged and committed copies; erasure fences every retained version and waits for managed read leases."
+    },
+    {
+      "id": "AC-PHX-FD-101.8",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Request, nesting, field, row, split and retained-capacity limits fail atomically with useful responses; unavailable content remains explicitly unavailable."
+    },
+    {
+      "id": "AC-PHX-FD-101.9",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Encrypted quality reads use current trusted content authorization and verified expiry; serialized selectors cannot become read authority and generic read transports cannot invoke mutations."
+    },
+    {
+      "id": "AC-PHX-FD-101.10",
+      "doc": "Local quality review API",
+      "doc_id": "docs/quality-review-contract.md",
+      "text": "Served local and hosted interfaces show provenance, confirmation, conflicts and unavailable states safely; operator evidence includes real support failures, persistence and encrypted hosted reads."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.1",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "Read requests protect application and record selectors with authenticated encryption, bind the routing machine and fingerprint, and use keys separated from other protocols and response encryption."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.2",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "A process-local read proof is created only from the authenticated heartbeat admission path after validating the configured machine/account, request binding, deadline and current local ownership. Serialized scope identifiers, role flags and ordinary generic RPC arguments cannot supply this proof."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.3",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "Only declared reads and exact supported fields are accepted. Page size is an integer from 1 to 100. Current dataset-head discovery is distinct from explicit version reads; examples and export require a positive explicit version. Invalid supplied versions never fall back to the current head."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.4",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "Result leases bind request, machine, key epoch and ownership generation and end within 15 seconds, admission expiry and the earliest verified content expiry. Unknown expiry is rejected; zero explicitly means verified no content expiry. Binding and current time are checked after asynchronous key operations before a browser accepts content."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.5",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "Python and browser implementations agree on request identity, encryption and the established node-key normalization, including Unicode and legacy key encodings. Wrong keys, nodes, fingerprints, generations and altered ciphertext fail closed."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.6",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "Arguments stay within 8 KiB, sealed envelopes within 16 KiB, and decoded responses within 1 MiB. Browser decompression and ciphertext reads stop at their limits; invalid UTF8 and malformed responses cannot become recorded content."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.7",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "The existing daemon dispatch passes the opaque proof directly to the quality read seam, seals the response, and returns the request fingerprint and finite lease. Plugin errors return bounded, content-free authenticated error results instead of exposing prompts or backend diagnostics."
+    },
+    {
+      "id": "AC-PHX-QPROTO-201.8",
+      "doc": "Encrypted quality read protocol",
+      "doc_id": "docs/product-records/quality-encrypted-protocol.md",
+      "text": "Managed-copy fencing provides a conservative 95-second deadline for unknown or invalidated replicas, stable within one live store. Existing startup and retention maintenance hooks resume accepted bounded erasure work without a new recurring poller, including unlimited-retention mode."
     }
   ]
 }

@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-391 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+394 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -346,6 +346,9 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/proxy.py` | large | ClawMetry Proxy — opt-in enforcement layer between OpenClaw and LLM providers. |
 | `clawmetry/published_benchmarks.py` | small | Published (harness, model) benchmark pairs for the Harness Engineering tab. |
 | `clawmetry/quality.py` | medium | the Quality tab's plain-English layer. |
+| `clawmetry/quality_auth.py` | medium | Verified local OS-owner authority for quality commands. |
+| `clawmetry/quality_bridge.py` | medium | Typed quality transport. |
+| `clawmetry/quality_protocol.py` | medium | Sealed quality reads and process-local authority; never a mutation token. |
 | `clawmetry/quality_signals.py` | large | evidence-bearing quality signals. |
 | `clawmetry/quality_thresholds.py` | small | per-runtime threshold calibration. |
 | `clawmetry/query_contract.py` | medium | the declared q/1 query contract registry. |

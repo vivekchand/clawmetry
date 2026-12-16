@@ -1038,6 +1038,33 @@ jobs:
       - name: Module map rows are whole sentences
         run: python3 -m pytest tests/test_module_map_summaries_are_whole.py -q
 
+  # Native authority failures should report before the long general lint job.
+  # The complete cross-platform API matrix below remains mandatory.
+  quality-windows-native:
+    name: Windows quality authority (native)
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install locked test dependencies
+        run: pip install --require-hashes -r .github/requirements/ci-api-tests.txt
+      - name: Verify native owner creation and permissions
+        timeout-minutes: 3
+        run: >-
+          python -m pytest --noconftest
+          tests/test_quality_authority.py tests/test_quality_cli.py
+          -q --tb=short
+      - name: Record safe native ownership diagnostics
+        timeout-minutes: 1
+        run: >-
+          python -m pytest --noconftest tests/test_quality_authority.py
+          -q -s --tb=short -k native_windows_owner_creation_diagnostic
+
   # ── API tests across all 3 platforms ─────────────────────────────────────────────────────────────────────────────────────────
   api-tests:
     name: API Tests (${{ matrix.os }})
@@ -1107,6 +1134,23 @@ jobs:
           python3 -m pytest --noconftest
           tests/test_quality_signals_contract.py tests/test_quality_tool_correlation.py
           -q --tb=short
+
+      - name: Quality OS-owner authority and daemon transport (native)
+        timeout-minutes: 3
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_authority.py
+          tests/test_quality_cli.py
+          tests/test_quality_pro_consumer.py
+          -q --tb=short
+
+      - name: Windows quality creation owner diagnostic
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_authority.py
+          -q -s --tb=short -k native_windows_owner_creation_diagnostic
 
       - name: Pairing audit write retries (owned store)
         timeout-minutes: 2
@@ -1990,6 +2034,8 @@ jobs:
           # Node 20 accepts concatenated gzip, unlike browsers and WHATWG.
           # Fixed upstream: nodejs/node#58247; test the browser contract.
           node-version: "24.22.2"
+      - name: Require native browser crypto runtime
+        run: node -e "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)"
       - name: Run the OTLP receiver suite
         run: |
           python3 -m pytest \
@@ -1999,6 +2045,9 @@ jobs:
             tests/test_openinference_fidelity.py \
             tests/test_openinference_storage.py \
             tests/test_support_bot.py \
+            tests/test_quality_protocol.py \
+            tests/test_quality_protocol_browser.py \
+            tests/test_quality_sync.py \
             tests/test_otlp_logs.py \
             tests/test_genai_cache_semconv.py \
             tests/test_otlp_metrics_edge_cases.py \
@@ -2345,6 +2394,7 @@ jobs:
             tests/test_e2e_oss_all_tabs.py \
             tests/test_archive_compression_browser.py \
             tests/test_assistant_evidence_browser.py \
+            tests/test_quality_workspace_browser.py \
             tests/test_node_activity_browser.py \
             tests/test_trial_offer_browser.py \
             tests/test_tracing_responsive.py \

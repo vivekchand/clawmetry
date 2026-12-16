@@ -142,10 +142,14 @@ def test_an_unknown_verdict_is_rejected(store):
 
 
 def _render_evals_tab():
-    from jinja2 import Environment, FileSystemLoader
+    from pathlib import Path
+    from flask import render_template
 
-    env = Environment(loader=FileSystemLoader("clawmetry/templates"))
-    return env.get_template("tabs/evals.html").render()
+    package = Path(__file__).resolve().parents[1] / "clawmetry"
+    app = Flask(__name__, template_folder=str(package / "templates"),
+                static_folder=str(package / "static"), static_url_path="/static")
+    with app.test_request_context("/"):
+        return render_template("tabs/evals.html", version="unit-fixture", asset_version="unit-fixture")
 
 
 def test_spot_check_panel_is_in_the_rendered_tab():
@@ -160,6 +164,12 @@ def test_spot_check_starts_hidden():
     html = _render_evals_tab()
     section = html[html.index('id="q-spot"'):]
     assert "hidden" in section[: section.index(">")]
+
+
+def test_quality_assets_use_the_live_flask_static_endpoint():
+    html = _render_evals_tab()
+    assert 'href="/static/css/quality-workspace.css?v=unit-fixture"' in html
+    assert 'src="/static/js/quality-workspace.js?v=unit-fixture"' in html
 
 
 def test_the_loader_branches_on_store_available():

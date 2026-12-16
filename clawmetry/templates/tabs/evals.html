@@ -23,6 +23,18 @@
     </div>
   </div>
 
+  <section id="quality-workspace" aria-labelledby="qw-title">
+    <div class="qw-heading"><div><h2 id="qw-title">Review observed work</h2>
+    <p>Keep source-linked verdicts and versioned examples together.</p></div>
+    <button id="qw-refresh" type="button">Refresh saved records</button></div>
+    <p id="qw-status" role="status" aria-live="polite">Use your local setup link to authorize reviews.</p>
+    <input id="qw-app" type="hidden">
+    <details><summary>Local review access</summary><p>Run <code>clawmetry quality</code> on this machine and open its one-use setup link. Sessions expire after 30 minutes.</p>
+    <p id="qw-authority"></p><p>Source copies obey source retention. Permanent erasure cannot recall downloaded files.</p></details>
+    <div id="qw-controls"></div><div id="qw-body"></div>
+    <section id="qw-preview" aria-label="Review before saving" hidden></section>
+  </section>
+
   {# ── The report card: giant stamped letter + one sentence + week dots ── #}
   <section class="q-card" id="q-card" aria-label="This week's grade">
     <div class="q-grade" id="q-grade" aria-hidden="true">—</div>
@@ -100,3 +112,5 @@
   </p>
 
 </div>{# end page-evals #}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/quality-workspace.css', v=asset_version|default(version, true)) }}">
+<script src="{{ url_for('static', filename='js/quality-workspace.js', v=asset_version|default(version, true)) }}"></script>

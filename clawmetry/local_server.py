@@ -94,6 +94,8 @@ def _make_app():
         return None
 
     app.register_blueprint(bp_local_query)
+    from clawmetry.quality_bridge import install_daemon_route
+    install_daemon_route(app)
     return app
 
 
@@ -163,10 +165,10 @@ def _write_discovery_file(port: int, token: str) -> None:
         db_path = process_db_path()
     payload = {"port": port, "token": token, "pid": os.getpid(),
                "db_path": db_path}
-    tmp = DISCOVERY_PATH.with_suffix(DISCOVERY_PATH.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, DISCOVERY_PATH)
+    # Protect the empty temporary file before writing the daemon bearer.
+    # chmod alone cannot restrict a Windows DACL.
+    from clawmetry.quality_auth import _write_private
+    _write_private(DISCOVERY_PATH,payload)
 
 
 
@@ -214,6 +216,11 @@ def start() -> Optional[int]:
             # to let other processes (the dashboard) steal it during a restart.
             _ls.mark_writer_owner()
             _ls.get_store(read_only=False)
+            try:
+                from clawmetry.quality_auth import initialize
+                initialize(str(_ls.DB_PATH))
+            except Exception as exc:
+                log.warning("Local quality authoring is unavailable: %s", exc)
         except Exception as e:
             log.warning(
                 "local_server: failed to pre-warm writer store (%s) — "
