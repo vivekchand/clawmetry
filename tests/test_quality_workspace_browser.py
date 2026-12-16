@@ -318,3 +318,61 @@ def test_hosted_read_consumers_receive_and_abort_the_signal(quality_browser, can
         assert page.locator('#quality-workspace[aria-busy]').count()==0
     finally:
         context.close()
+
+
+@pytest.mark.parametrize('width', [390, 768, 1280, 1920])
+def test_actual_header_and_trial_controls_fit_with_full_dashboard_css(quality_browser, width):
+    """Source-extracted header and real pill renderer; billing data are UI fixtures."""
+    import ast
+    from jinja2 import Template
+    module = ast.parse((ROOT / 'dashboard.py').read_text())
+    source = next(ast.literal_eval(node.value) for node in module.body
+                  if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'DASHBOARD_HTML' for t in node.targets))
+    start = source.index('<div class="nav">')
+    end = source.index("{% include 'partials/banners.html' %}", start)
+    header = Template(source[start:end]).render(legacy_nav=False, v2_enabled=False, version='0.12.999',
+        url_for=lambda endpoint, **args: '/static/' + args.get('filename', ''))
+    css = (ROOT / 'clawmetry/static/css/dashboard.css').read_text()
+    trial = (ROOT / 'clawmetry/static/js/trial-pill.js').read_text()
+    offer = (ROOT / 'clawmetry/static/js/trial-offer.js').read_text()
+    context = quality_browser.new_context(viewport={'width': width, 'height': 1000})
+    page = context.new_page()
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    def route(r):
+        if r.request.url == 'http://127.0.0.1:8917/':
+            r.fulfill(content_type='text/html', body='<!doctype html><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>'+css+'</style><body data-theme="dark">'+header+'''<script>
+              window.profileClicks=0;function cmProfileToggle(){profileClicks++;}
+              function _cmOnGlobalRuntimeChange(select){window.selectedRuntime=select.value;}
+              document.getElementById('cm-global-runtime-wrap').style.display='flex';
+              document.getElementById('cm-global-runtime').innerHTML='<option value="app">clawmetry-support-bot (OpenTelemetry)</option><option value="other">Other application</option>';
+              document.getElementById('cloud-connected-badge').style.display='block';
+              document.getElementById('sync-toggle-btn').style.display='flex';
+              document.getElementById('sync-toggle-label').textContent='Synced';
+              document.getElementById('alerts-bell-btn').style.display='none';
+            </script><script>'''+offer+'</script><script>'+trial+'</script>')
+        elif r.request.url.endswith('/api/trial/status'):
+            r.fulfill(json={'tier':'trial', 'days_until_expiry':51, 'expired':False})
+        elif r.request.url.endswith('/api/paywall/event'):
+            r.fulfill(json={'ok':True})
+        else:
+            r.fulfill(status=204,body='')
+    page.route('**/*', route)
+    try:
+        page.goto('http://127.0.0.1:8917/')
+        expect(page.locator('#cm-trial-pill-slot')).to_contain_text('51 days')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), page.evaluate('({width:innerWidth,scrollWidth:document.documentElement.scrollWidth})')
+        for selector in ('#cm-global-runtime', '#cm-trial-pill-btn', '#cm-profile-btn'):
+            box = page.locator(selector).bounding_box()
+            assert box['x'] >= 0 and box['x'] + box['width'] <= width
+            assert box['height'] >= 44 and box['width'] >= 44
+        assert page.locator('#cm-global-runtime').input_value() == 'app'
+        page.locator('#cm-global-runtime').select_option('other')
+        assert page.evaluate('selectedRuntime') == 'other'
+        page.locator('#cm-profile-btn').click()
+        assert page.evaluate('profileClicks') == 1
+        page.locator('#cm-trial-pill-btn').click()
+        expect(page.locator('#cm-upgrade-modal')).to_be_visible()
+        assert not errors
+    finally:
+        context.close()
