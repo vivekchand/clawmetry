@@ -24,26 +24,48 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
 import time
-from typing import Any, Iterable
+from typing import Any
 
 logger = logging.getLogger("clawmetry.audit")
 
 _DEFAULT_PATH = os.path.expanduser("~/.clawmetry/audit.db")
 _lock = threading.Lock()
-_initialised: set[str] = set()
+_initialised: set[tuple[str, int, int]] = set()
 
 
 def _path() -> str:
-    return os.environ.get("CLAWMETRY_AUDIT_DB", "").strip() or _DEFAULT_PATH
+    raw = os.environ.get("CLAWMETRY_AUDIT_DB", "").strip()
+    if not raw:
+        return os.path.expanduser("~/.clawmetry/audit.db")
+    if raw == ":memory:":
+        return raw
+    return os.path.expanduser(raw)
+
+
+def _schema_key(p: str) -> tuple[str, int, int] | None:
+    if p == ":memory:":
+        return None
+    abs_p = os.path.abspath(p)
+    try:
+        st = os.stat(abs_p)
+    except OSError:
+        return None
+    if st.st_size == 0:
+        return None
+    return (abs_p, st.st_dev, st.st_ino)
 
 
 def _connect() -> sqlite3.Connection:
     p = _path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if p != ":memory:":
+        parent = os.path.dirname(p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(p, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
@@ -51,10 +73,12 @@ def _connect() -> sqlite3.Connection:
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     p = _path()
-    if p in _initialised:
+    key = _schema_key(p)
+    if key is not None and key in _initialised:
         return
     with _lock:
-        if p in _initialised:
+        key = _schema_key(p)
+        if key is not None and key in _initialised:
             return
         conn.execute(
             """CREATE TABLE IF NOT EXISTS audit_log (
@@ -69,7 +93,67 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_type ON audit_log(event_type, ts DESC)")
         conn.commit()
-        _initialised.add(p)
+        new_key = _schema_key(p)
+        if new_key is not None:
+            _initialised.add(new_key)
+
+
+def _sanitize_json(value: Any, _depth: int = 0) -> Any:
+    if _depth > 8:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json(v, _depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize_json(v, _depth + 1) for v in value]
+    return str(value)
+
+
+def _serialize_details(details: Any, max_chars: int = 4096) -> str:
+    if details is None:
+        payload: Any = {}
+    elif isinstance(details, dict):
+        payload = _sanitize_json(details)
+    else:
+        payload = {"value": _sanitize_json(details)}
+    raw = json.dumps(payload, separators=(",", ":"), default=str, allow_nan=False)
+    if len(raw) <= max_chars:
+        return raw
+    budget = max(0, max_chars - 64)
+    wrapped = json.dumps({"_truncated": True, "preview": raw[:budget]}, separators=(",", ":"), allow_nan=False)
+    while len(wrapped) > max_chars and budget > 0:
+        budget = max(0, budget - max(16, len(wrapped) - max_chars))
+        wrapped = json.dumps({"_truncated": True, "preview": raw[:budget]}, separators=(",", ":"), allow_nan=False)
+    return wrapped
+
+
+def _parse_limit(limit: Any, default: int = 200) -> int:
+    if limit is None or isinstance(limit, bool):
+        return default
+    if isinstance(limit, float) and not math.isfinite(limit):
+        return default
+    try:
+        n = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if n == 0:
+        return default
+    return max(1, min(n, 5000))
+
+
+def _parse_since(since: Any) -> float | None:
+    if since is None or isinstance(since, bool):
+        return None
+    if isinstance(since, str) and not since.strip():
+        return None
+    try:
+        f = float(since)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def record_audit(
@@ -78,11 +162,17 @@ def record_audit(
     target: str = "",
     details: dict | None = None,
 ) -> None:
-    """Append a single audit entry. Never raises — a failed audit write must
+    """Append a single audit entry. Never raises; a failed audit write must
     never block the caller's main action."""
-    if not event_type:
+    if event_type is None or isinstance(event_type, bool):
+        return
+    ev_type = str(event_type).strip()[:128]
+    if not ev_type:
         return
     try:
+        actor_s = "" if actor is None else str(actor)[:128]
+        target_s = "" if target is None else str(target)[:256]
+        details_s = _serialize_details(details)
         conn = _connect()
         try:
             _ensure_schema(conn)
@@ -91,10 +181,10 @@ def record_audit(
                 "VALUES (?, ?, ?, ?, ?)",
                 (
                     time.time(),
-                    event_type[:128],
-                    (actor or "")[:128],
-                    (target or "")[:256],
-                    json.dumps(details or {}, separators=(",", ":"))[:4096],
+                    ev_type,
+                    actor_s,
+                    target_s,
+                    details_s,
                 ),
             )
             conn.commit()
@@ -102,7 +192,7 @@ def record_audit(
             conn.close()
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("audit: record failed (%s): %s",
-                       str(event_type or "")[:64].replace("\r", " ").replace("\n", " "),
+                       ev_type[:64].replace("\r", " ").replace("\n", " "),
                        exc)
 
 
@@ -123,7 +213,7 @@ def audit_event(
     pipe). ``action`` becomes the ``event_type``; ``result`` / ``source`` are
     folded into ``details`` alongside any caller ``metadata``.
 
-    Like :func:`record_audit`, this NEVER raises — a failed audit write must
+    Like :func:`record_audit`, this NEVER raises; a failed audit write must
     never break the caller's primary action."""
     try:
         details: dict[str, Any] = {}
@@ -146,24 +236,26 @@ def read_audit_log(
     since: float | None = None,
 ) -> list[dict]:
     """Return recent audit entries, newest first. Never raises."""
-    limit = max(1, min(int(limit or 200), 5000))
     try:
+        cap = _parse_limit(limit)
+        ev_filter = "" if event_type is None or isinstance(event_type, bool) else str(event_type).strip()
+        since_f = _parse_since(since)
         conn = _connect()
         try:
             _ensure_schema(conn)
             sql = "SELECT id, ts, event_type, actor, target, details FROM audit_log"
             args: list[Any] = []
             where: list[str] = []
-            if event_type:
+            if ev_filter:
                 where.append("event_type = ?")
-                args.append(event_type)
-            if since is not None:
+                args.append(ev_filter)
+            if since_f is not None:
                 where.append("ts >= ?")
-                args.append(float(since))
+                args.append(since_f)
             if where:
                 sql += " WHERE " + " AND ".join(where)
             sql += " ORDER BY id DESC LIMIT ?"
-            args.append(limit)
+            args.append(cap)
             rows = list(conn.execute(sql, args))
         finally:
             conn.close()
@@ -187,14 +279,15 @@ def read_audit_log(
         return []
 
 
-def event_types() -> list[str]:
-    """Distinct event types recorded so far — useful for UI filters."""
+def event_types() -> list[dict[str, Any]]:
+    """Distinct event types recorded so far, useful for UI filters."""
     try:
         conn = _connect()
         try:
             _ensure_schema(conn)
             rows = list(conn.execute(
-                "SELECT event_type, COUNT(*) AS n FROM audit_log GROUP BY event_type ORDER BY n DESC"
+                "SELECT event_type, COUNT(*) AS n FROM audit_log "
+                "GROUP BY event_type ORDER BY n DESC, event_type ASC"
             ))
         finally:
             conn.close()

@@ -17,7 +17,9 @@ shape here.
 
 from __future__ import annotations
 
+import importlib
 import logging
+import math
 
 from flask import Blueprint, jsonify, request
 
@@ -28,6 +30,16 @@ logger = logging.getLogger("clawmetry.routes.audit")
 bp_audit = Blueprint("audit", __name__)
 
 
+def _parse_since_param(raw: str | None) -> float | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
 @bp_audit.route("/api/audit-log", methods=["GET"])
 @gate("audit_logs")
 def api_audit_log():
@@ -35,15 +47,14 @@ def api_audit_log():
     the shared :func:`clawmetry._gate.gate` decorator; permissive during
     the open-core grace period. Never raises."""
     try:
-        from clawmetry import audit as _audit
+        _audit = importlib.import_module("clawmetry.audit")
 
         try:
             limit = max(1, min(int(request.args.get("limit", 200) or 200), 5000))
         except Exception:
             limit = 200
-        event_type = request.args.get("event_type") or None
-        since_raw = request.args.get("since")
-        since = float(since_raw) if since_raw else None
+        event_type = (request.args.get("event_type") or "").strip() or None
+        since = _parse_since_param(request.args.get("since"))
 
         entries = _audit.read_audit_log(limit=limit, event_type=event_type, since=since)
         return jsonify({
