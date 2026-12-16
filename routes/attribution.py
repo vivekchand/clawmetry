@@ -23,6 +23,7 @@ Two honesty rules the endpoints keep:
 from __future__ import annotations
 
 import logging
+import math
 
 from flask import Blueprint, jsonify, request
 
@@ -33,6 +34,17 @@ bp_attribution = Blueprint("attribution", __name__)
 #: Artifact kinds a caller may ask for. ``pr`` is the default because it is
 #: the only kind that carries money.
 _KINDS = ("pr", "repo", "branch", "commit", "file")
+
+
+def _finite_float(value, default: float = 0.0) -> float:
+    """Coerce numeric inputs to a finite float, rejecting bool and NaN/inf."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return out if math.isfinite(out) else default
 
 
 def _via_daemon(method: str, **kwargs):
@@ -83,10 +95,14 @@ def api_delivery():
             "hint": f"kind must be one of: {', '.join(_KINDS)}",
         }), 400
     since = (request.args.get("since") or "").strip() or None
-    try:
-        limit = int(request.args.get("limit") or 100)
-    except (TypeError, ValueError):
+    raw_limit = request.args.get("limit")
+    if raw_limit is None or str(raw_limit).strip() == "":
         limit = 100
+    else:
+        try:
+            limit = max(1, min(500, int(raw_limit)))
+        except (TypeError, ValueError):
+            limit = 100
     runtime = _runtime_filter()
 
     body = _via_daemon("query_delivery", kind=kind, runtime=runtime,
@@ -99,8 +115,10 @@ def api_delivery():
                       "could not be read. It is usually the sync daemon "
                       "being restarted.",
         })
-    rows = body.get("rows") or []
-    totals = body.get("totals") or {}
+    raw_rows = body.get("rows")
+    rows = raw_rows if isinstance(raw_rows, list) else []
+    raw_totals = body.get("totals")
+    totals = raw_totals if isinstance(raw_totals, dict) else {}
     out = {
         "rows": rows,
         "totals": totals,
@@ -116,11 +134,7 @@ def api_delivery():
         ),
     }
     if not rows:
-        attributed = 0.0
-        try:
-            attributed = float(totals.get("attributed_usd") or 0.0)
-        except (TypeError, ValueError):
-            attributed = 0.0
+        attributed = _finite_float(totals.get("attributed_usd"), 0.0)
         if runtime and attributed == 0.0:
             out["reason"] = (
                 f"No {kind} delivery recorded for this runtime yet. "
@@ -155,7 +169,10 @@ def api_delivery_session(session_id):
             "reason": "The local store could not be reached.",
         })
     if isinstance(rows, dict):
-        rows = rows.get("rows") or []
+        raw_rows = rows.get("rows")
+        rows = raw_rows if isinstance(raw_rows, list) else []
+    elif not isinstance(rows, list):
+        rows = []
     return jsonify({
         "session_id": sid,
         "artifacts": rows,
