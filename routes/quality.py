@@ -47,8 +47,8 @@ def _quality_response(result):
 
 
 def _quality_request(operation, resource_id=None, example_id=None):
-    from clawmetry.quality_bridge import daemon_request, READS, entitled, request_json
-    from clawmetry.quality_auth import browser_context, AuthorityError
+    from clawmetry.quality_bridge import daemon_request, READS, entitled, request_json, request_error_message
+    from clawmetry.quality_auth import browser_context, AuthorityError, public_authority_message
     if not entitled():
         return _quality_response({"status":402,"data":{"error":"upgrade_required","feature":"eval_suite"}})
     try:
@@ -66,15 +66,15 @@ def _quality_request(operation, resource_id=None, example_id=None):
             args["example_id"]=example_id
         return _quality_response(daemon_request(operation,args,context,read=operation in READS))
     except AuthorityError as exc:
-        return _quality_response({"status":403,"data":{"message":str(exc)}})
+        return _quality_response({"status":403,"data":{"message":public_authority_message(exc)}})
     except ValueError as exc:
-        return _quality_response({"status":400,"data":{"message":str(exc)}})
+        return _quality_response({"status":400,"data":{"message":request_error_message(exc)}})
 
 
 @bp_quality.route("/api/quality/session",methods=["POST","GET"])
 def quality_session():
-    from clawmetry.quality_auth import browser_context, AuthorityError, COOKIE
-    from clawmetry.quality_bridge import daemon_request, request_json
+    from clawmetry.quality_auth import browser_context, AuthorityError, COOKIE, public_authority_message
+    from clawmetry.quality_bridge import daemon_request, request_json, request_error_message
     try:
         context=browser_context(request)
         if request.method=="GET":
@@ -93,9 +93,9 @@ def quality_session():
             response.set_cookie(COOKIE,token,max_age=1800,httponly=True,samesite="Strict",secure=request.is_secure,path="/api/quality")
         return response
     except AuthorityError as exc:
-        return _quality_response({"status":403,"data":{"message":str(exc)}})
+        return _quality_response({"status":403,"data":{"message":public_authority_message(exc)}})
     except ValueError as exc:
-        return _quality_response({"status":400,"data":{"message":str(exc)}})
+        return _quality_response({"status":400,"data":{"message":request_error_message(exc)}})
 
 
 @bp_quality.route("/api/quality/annotation-configs",methods=["GET","POST"])

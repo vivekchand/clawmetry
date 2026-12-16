@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import http.client
 import json
+import logging
 from pathlib import Path
 
 READS = frozenset({"configs.list", "feedback.list", "datasets.list", "datasets.get", "examples.list", "export.page", "capabilities", "erasures.get"})
@@ -13,6 +14,35 @@ COMMANDS = frozenset({"configs.create", "configs.update", "feedback.create", "fe
     "sources.preview", "sources.bind"})
 MAX_BYTES = 1024*1024
 UNAVAILABLE = {"status":503, "data":{"error":"quality_unavailable", "message":"Start the collector with ClawMetry Pro to use local quality authoring."}}
+log = logging.getLogger(__name__)
+_REQUEST_PUBLIC_MESSAGES = {
+    "invalid_request":"The quality request could not be validated. Check the fields and retry.",
+    "too_large":"The quality request exceeds its size limit.",
+    "duplicate_fields":"Duplicate JSON fields are not supported.",
+    "nonfinite":"Use finite JSON numbers.",
+    "too_deep":"The quality request is nested too deeply.",
+    "invalid_json":"Send a valid structured JSON request.",
+    "reads_only":"Quality review only supports declared reads.",
+    "read_scope":"Choose the quality owner, node, generation and application.",
+}
+
+
+class QualityRequestError(ValueError):
+    """Server-authored validation codes with canonical public messages."""
+    def __init__(self,code):
+        self.code=code if isinstance(code,str) and code in _REQUEST_PUBLIC_MESSAGES else "invalid_request"
+        super().__init__(_REQUEST_PUBLIC_MESSAGES[self.code])
+
+    @property
+    def public_message(self):
+        return request_error_message(self)
+
+
+def request_error_message(error):
+    if type(error) is QualityRequestError and isinstance(error.code,str):
+        return _REQUEST_PUBLIC_MESSAGES.get(error.code,_REQUEST_PUBLIC_MESSAGES["invalid_request"])
+    log.warning("Quality request validation failed (%s).",type(error).__name__[:64])
+    return _REQUEST_PUBLIC_MESSAGES["invalid_request"]
 
 
 def _valid_result(result):
@@ -25,27 +55,29 @@ def _valid_result(result):
 def request_json(request, limit=MAX_BYTES):
     raw=request.stream.read(limit+1)
     if len(raw)>limit:
-        raise ValueError("The quality request exceeds its size limit.")
+        raise QualityRequestError("too_large")
     def pairs(items):
         result={}
         for key,value in items:
-            if key in result:raise ValueError("Duplicate JSON fields are not supported.")
+            if key in result:raise QualityRequestError("duplicate_fields")
             result[key]=value
         return result
     def constant(value):
-        raise ValueError("Use finite JSON numbers.")
+        raise QualityRequestError("nonfinite")
     try:
         value=json.loads(raw,object_pairs_hook=pairs,parse_constant=constant)
         def depth(item,level=0):
-            if level>20:raise ValueError("The quality request is nested too deeply.")
+            if level>20:raise QualityRequestError("too_deep")
             if isinstance(item,dict):
                 for child in item.values():depth(child,level+1)
             elif isinstance(item,list):
                 for child in item:depth(child,level+1)
         depth(value)
         return value
-    except (UnicodeError,RecursionError,json.JSONDecodeError):
-        raise ValueError("Send a valid structured JSON request.") from None
+    except QualityRequestError:
+        raise
+    except (UnicodeError,RecursionError,ValueError):
+        raise QualityRequestError("invalid_json") from None
 
 
 def entitled():
@@ -55,7 +87,7 @@ def entitled():
 
 def dispatch(store, operation, args, context=None, *, read=False, scope=None):
     from clawmetry import local_store, extensions
-    from clawmetry.quality_auth import verify_actor_context, verify_read_scope, AuthorityError
+    from clawmetry.quality_auth import verify_actor_context, verify_read_scope, AuthorityError, public_authority_message
     if not isinstance(operation,str) or operation not in (READS if read else COMMANDS):
         return {"status":400,"data":{"message":"This quality operation is not supported."}}
     if not isinstance(args,dict):
@@ -70,7 +102,7 @@ def dispatch(store, operation, args, context=None, *, read=False, scope=None):
         else:
             verify_actor_context(context,store)
     except AuthorityError as exc:
-        return {"status":403,"data":{"message":str(exc)}}
+        return {"status":403,"data":{"message":public_authority_message(exc)}}
     result = extensions.call("quality.read" if read else "quality.command", {
         "store":store,"operation":operation,"args":args,"context":context,"scope":scope}, default=None)
     if not _valid_result(result):
@@ -129,7 +161,7 @@ def daemon_request(operation,args=None,context=None, *, read=False,scope=None):
 def install_daemon_route(app):
     from flask import request, jsonify
     from clawmetry import local_server, local_store
-    from clawmetry.quality_auth import exchange_nonce, verify_actor_context, AuthorityError, current_scope, rotate_nonce, LocalReadAuthority, verify_read_scope
+    from clawmetry.quality_auth import exchange_nonce, verify_actor_context, AuthorityError, current_scope, rotate_nonce, LocalReadAuthority, verify_read_scope, public_authority_message
     @app.route("/__quality__/command",methods=["POST"])
     def quality_private_command():
         token=local_server.get_token()
@@ -143,13 +175,13 @@ def install_daemon_route(app):
             # Recheck writer/database/generation authority before reading a body.
             current_scope(store)
         except AuthorityError as exc:
-            return jsonify({"status":403,"data":{"message":str(exc)}})
+            return jsonify({"status":403,"data":{"message":public_authority_message(exc)}})
         if request.content_length is None or request.content_length>MAX_BYTES:
             return jsonify({"message":"The quality request exceeds its size limit."}),413
         try:
             payload=request_json(request)
         except ValueError as exc:
-            return jsonify({"status":400,"data":{"message":str(exc)}})
+            return jsonify({"status":400,"data":{"message":request_error_message(exc)}})
         if not isinstance(payload,dict) or set(payload)-{"operation","args","context","read","scope"}:
             return jsonify({"status":400,"data":{"message":"Send a structured quality request."}})
         if (not isinstance(payload.get("args",{}),dict) or
@@ -181,4 +213,4 @@ def install_daemon_route(app):
             return jsonify(dispatch(store,operation,payload.get("args") or {},payload.get("context"),
                 read=payload.get("read") is True,scope=payload.get("scope")))
         except AuthorityError as exc:
-            return jsonify({"status":403,"data":{"message":str(exc)}})
+            return jsonify({"status":403,"data":{"message":public_authority_message(exc)}})

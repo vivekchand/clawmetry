@@ -21,3 +21,11 @@ Independent APPROVED cloud seven-file integration scope SHA-256 ad4756a6634b0c5f
 The full exact46-file receiver list passes837tests with one operator-only skip and two existing compatibility-listener teardown warnings. Current protocol/UI group101passes. AC coverage533/601,68legacy uncovered unchanged; generated module map and CI-file coverage guards pass.
 
 Verdict: APPROVED for these code components. The Dockerfile remains at the old published package intentionally until a verified quality release exists. Published OSS/Pro artifacts, final matching cloud pin, integrated CI, actual hosted encrypted read and full parent parity remain required open gates.
+
+## Opaque-token lookup versus password hashing
+
+Independent security assessment classified CodeQL alerts1165through1168 as password-KDF category false positives. Alert1165 fingerprints live configuration inside a short-lived process-local authority. Alert1166 preserves the existing SHA256 account-token owner identifier required by cloud routing. Alerts1167/1168 reproduce that wire identifier with inert unit fixtures. Issuance uses server-generated opaque bearers and includes legacy issuance forms; no assertion that every supported credential has the same length or entropy is made. These paths do not store or verify human-chosen passwords.
+
+The reviewer recommended preserving the exact owner-lookup wire digest, HKDF and AES contracts and documenting only these alert-specific classifications. A password KDF would change the routing identifier; renaming or hiding data flow to evade analysis is unnecessary. Primary rule guidance: https://codeql.github.com/codeql-query-help/python/py-weak-sensitive-data-hashing/. Source comments and the portable protocol record now state the purpose. Template autoescape and exception-response findings are separate corrections, not covered by this classification.
+
+The repository API recorded alerts1165/1166/1167/1168 as dismissed with the alert-specific reason false positive after independent review. This does not classify the separate template/error-response findings. No scan configuration, query, baseline or test assertion is disabled.

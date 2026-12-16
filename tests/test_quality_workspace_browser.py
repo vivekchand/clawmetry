@@ -321,18 +321,22 @@ def test_hosted_read_consumers_receive_and_abort_the_signal(quality_browser, can
         context.close()
 
 
-@pytest.mark.parametrize('width', [390, 768, 1280, 1920])
-def test_actual_header_and_trial_controls_fit_with_full_dashboard_css(quality_browser, width):
-    """Source-extracted header and real pill renderer; billing data are UI fixtures."""
+def _render_actual_header(version='0.12.999', url_for=None):
     import ast
-    from jinja2 import Template
+    from jinja2 import Environment
     module = ast.parse((ROOT / 'dashboard.py').read_text())
     source = next(ast.literal_eval(node.value) for node in module.body
                   if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'DASHBOARD_HTML' for t in node.targets))
     start = source.index('<div class="nav">')
     end = source.index("{% include 'partials/banners.html' %}", start)
-    header = Template(source[start:end]).render(legacy_nav=False, v2_enabled=False, version='0.12.999',
-        url_for=lambda endpoint, **args: '/static/' + args.get('filename', ''))
+    return Environment(autoescape=True).from_string(source[start:end]).render(legacy_nav=False, v2_enabled=False, version=version,
+        url_for=url_for or (lambda endpoint, **args: '/static/' + args.get('filename', '')))
+
+
+@pytest.mark.parametrize('width', [390, 768, 1280, 1920])
+def test_actual_header_and_trial_controls_fit_with_full_dashboard_css(quality_browser, width):
+    """Source-extracted header and real pill renderer; billing data are UI fixtures."""
+    header = _render_actual_header()
     css = (ROOT / 'clawmetry/static/css/dashboard.css').read_text()
     trial = (ROOT / 'clawmetry/static/js/trial-pill.js').read_text()
     offer = (ROOT / 'clawmetry/static/js/trial-offer.js').read_text()
@@ -432,4 +436,22 @@ def test_scope_lookup_entitlement_failure_after_exchange_does_not_claim_ready(qu
         expect(page.locator('#qw-status')).to_contain_text('Check your plan and license in Settings.')
         assert 'session ready' not in page.locator('#qw-status').inner_text()
         assert page.locator('#qw-authority').inner_text()==''
+    finally:context.close()
+
+
+
+def test_source_header_fixture_escapes_supplied_version_and_url_variables(quality_browser):
+    unsafe_version='<img id="unsafe-version" src=x onerror="window.fixtureUnsafe=true">'
+    unsafe_url='/static/logo.svg" data-injected-url="true'
+    header=_render_actual_header(version=unsafe_version,url_for=lambda *args,**kwargs:unsafe_url)
+    context=quality_browser.new_context()
+    page=context.new_page()
+    page.route('**/*',lambda route:route.fulfill(status=204,body=''))
+    try:
+        page.set_content('<!doctype html><meta charset="UTF-8">'+header)
+        assert page.locator('#unsafe-version').count()==0
+        assert page.locator('[data-injected-url]').count()==0
+        expect(page.locator('#version-badge')).to_have_text('v'+unsafe_version)
+        assert page.locator('.nav h1 img').get_attribute('src')==unsafe_url
+        assert page.evaluate('window.fixtureUnsafe') is None
     finally:context.close()

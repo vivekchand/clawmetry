@@ -173,6 +173,9 @@ def open_request(envelope, key, node):
         raise ValueError('This quality request could not be verified. Refresh and try again.') from None
 
 
+# Account API keys are machine-issued opaque bearers. These SHA256 values are
+# existing lookup/configuration fingerprints, not stored password verifiers.
+# Payload encryption keys are derived separately with purpose-separated HKDF.
 def _config_binding(config):
     return hashlib.sha256(_canonical([config.get('node_id'),
         hashlib.sha256(str(config.get('api_key', '')).encode()).hexdigest(),

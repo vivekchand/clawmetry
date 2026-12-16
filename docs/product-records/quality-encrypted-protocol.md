@@ -36,3 +36,5 @@ Disabling protocol readiness stops new hosted reads while retaining local qualit
 ## Review and verification
 
 The parent requirement and blueprint were independently reviewed before implementation. This public record describes only the portable component contract. Independent foundation review approved its implementation after cross-runtime, authority, asynchronous expiry and dispatch regressions. Hosted relay authorization, browser integration, native platform checks, packaging and deployed verification remain separate delivery gates.
+
+The account ownership digest preserves the existing SHA256 identifier for machine-issued opaque bearer credentials, including legacy credentials. It is not a human-password verifier. The configuration digest is an in-process mutation binding for a short-lived read authority, not a persisted verifier. Payload keys remain separately derived with HKDF and ciphertext uses AES-GCM.

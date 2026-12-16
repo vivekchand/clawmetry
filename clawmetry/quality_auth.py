@@ -24,9 +24,67 @@ _authority = None
 _lock = threading.RLock()
 log = logging.getLogger(__name__)
 
+_AUTH_PUBLIC_MESSAGES = {
+    "unavailable":"Local quality authority could not be verified. Restart the collector.",
+    "windows_account":"The Windows account could not be verified.",
+    "windows_owner":"The Windows owner could not be verified.",
+    "windows_directory":"The private Windows directory could not be protected.",
+    "windows_permissions":"The private Windows permissions could not be verified.",
+    "windows_apply":"The private Windows permissions could not be applied.",
+    "windows_file_permissions":"The Windows file permissions could not be verified.",
+    "windows_file_owner":"The Windows file is not restricted to its owner.",
+    "windows_inspect":"The Windows permissions could not be inspected.",
+    "windows_other_account":"Another Windows account can access this file.",
+    "linked_file":"Quality authority cannot use a linked file or directory.",
+    "ordinary_file":"Quality authority requires an ordinary private file.",
+    "private_owner":"Quality authority files must be accessible only to their OS owner.",
+    "file_changed":"Quality authority file changed during verification.",
+    "permissions_changed":"Quality authority permissions changed.",
+    "start_collector":"Start the collector before opening local quality authoring.",
+    "invalid_identity":"The local quality ownership record is invalid.",
+    "foreign_installation":"This quality authority belongs to another installation or OS owner.",
+    "restart_collector":"Local quality authority is unavailable. Restart the collector.",
+    "generation_changed":"The quality ownership generation changed. Open a new local session.",
+    "writer_required":"Quality commands require the collector writer.",
+    "database_mismatch":"The collector database does not match this quality authority.",
+    "ordinary_database":"Quality review requires an ordinary owned database file.",
+    "private_database":"Quality review requires a database protected from other OS writers.",
+    "setup_expired":"This local setup link expired or was already used. Run clawmetry quality again.",
+    "session_capacity":"Too many local review sessions are open. Wait for one to expire.",
+    "session_required":"Open a verified local quality session.",
+    "session_expired":"Your local quality session expired. Run clawmetry quality again.",
+    "dashboard_origin":"Open quality authoring from this dashboard address.",
+    "direct_browser":"Quality authoring requires a direct local browser connection.",
+    "content_authority":"Verified quality content read authority is required.",
+    "foreign_generation":"This quality request belongs to another ownership generation.",
+    "localhost_url":"Use a direct localhost dashboard URL.",
+    "foreign_database":"The collector serves a different database.",
+    "setup_unavailable":"The collector could not create a new local setup link.",
+    "setup_restart":"Restart the collector to create a new local setup link.",
+    "authoring_unavailable":"Local quality authoring is unavailable.",
+    "access_changed":"Quality access changed. Refresh this workspace.",
+}
+_AUTH_MESSAGE_CODES = {message:code for code,message in _AUTH_PUBLIC_MESSAGES.items()}
+
 
 class AuthorityError(ValueError):
-    pass
+    """Finite public domain errors, never arbitrary underlying exception text."""
+    def __init__(self,message=None):
+        code = (_AUTH_MESSAGE_CODES.get(message) or
+                (message if message in _AUTH_PUBLIC_MESSAGES else None)) if isinstance(message,str) else None
+        self.code = code or "unavailable"
+        super().__init__(_AUTH_PUBLIC_MESSAGES[self.code])
+        if code is None:
+            log.warning("Unrecognized local quality authority failure.")
+
+    @property
+    def public_message(self):
+        return public_authority_message(self)
+
+
+def public_authority_message(error):
+    code = error.code if type(error) is AuthorityError and isinstance(error.code,str) else "unavailable"
+    return _AUTH_PUBLIC_MESSAGES.get(code,_AUTH_PUBLIC_MESSAGES["unavailable"])
 
 
 def _windows_security(path=None, restrict=False):

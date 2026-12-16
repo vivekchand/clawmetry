@@ -450,3 +450,109 @@ def test_private_daemon_token_and_matching_ids_do_not_authorize_read(authority,m
     result=app.test_client().post("/__quality__/command",json=dict(operation="datasets.list",args={"app_id":"support"},
         read=True,scope=authority[1]),headers={"Authorization":"Bearer private-test-token"})
     assert result.get_json()["status"]==403
+
+
+_PRIVATE_ERROR = "/private/operator/credential-file token=do-not-expose Traceback: private stack"
+
+
+class _UnsafeAuthorityError(qa.AuthorityError):
+    @property
+    def public_message(self):return _PRIVATE_ERROR
+
+
+@pytest.mark.parametrize("error_type",[ValueError,qa.AuthorityError,_UnsafeAuthorityError])
+@pytest.mark.parametrize("method,path",[("GET","/api/quality/session"),
+    ("POST","/api/quality/session"),("GET","/api/quality/datasets?app_id=support"),
+    ("POST","/api/quality/datasets?app_id=support")])
+def test_quality_http_never_serializes_unknown_exception_details(monkeypatch,caplog,error_type,method,path):
+    from clawmetry import quality_bridge as bridge
+    from routes.quality import bp_quality
+    monkeypatch.setattr(bridge,"entitled",lambda:True)
+    def broken(_request):raise error_type(_PRIVATE_ERROR)
+    monkeypatch.setattr(qa,"browser_context",broken)
+    app=Flask(__name__);app.register_blueprint(bp_quality)
+    response=app.test_client().open(path,method=method,json={"nonce":"fixture-nonce"})
+    assert response.status_code in {400,403}
+    assert response.is_json and _PRIVATE_ERROR not in response.get_data(as_text=True)
+    assert _PRIVATE_ERROR not in caplog.text
+    assert caplog.records
+    assert response.get_json()["message"]
+
+
+@pytest.mark.parametrize("stage",["scope","request","exchange","actor"])
+def test_private_quality_errors_do_not_expose_exception_details(authority,monkeypatch,caplog,stage):
+    from clawmetry import quality_bridge as bridge,local_store,local_server
+    monkeypatch.setattr(bridge,"entitled",lambda:True)
+    monkeypatch.setattr(local_server,"_token","private-test-token")
+    monkeypatch.setattr(local_store,"get_store",lambda **kwargs:authority[0])
+    def denied(*args,**kwargs):raise qa.AuthorityError(_PRIVATE_ERROR)
+    operation="auth.scope"
+    if stage=="scope":monkeypatch.setattr(qa,"current_scope",denied)
+    elif stage=="request":
+        def malformed(*args,**kwargs):raise ValueError(_PRIVATE_ERROR)
+        monkeypatch.setattr(bridge,"request_json",malformed)
+    elif stage=="exchange":
+        monkeypatch.setattr(qa,"exchange_nonce",denied)
+        operation="auth.exchange"
+    else:monkeypatch.setattr(qa,"verify_actor_context",denied)
+    app=Flask(__name__);bridge.install_daemon_route(app)
+    response=app.test_client().post("/__quality__/command",json=dict(operation=operation,
+        args={"nonce":"fixture-nonce","origin":"http://localhost"}),
+        headers={"Authorization":"Bearer private-test-token"})
+    assert response.is_json and response.get_json()["status"] in {400,403}
+    assert _PRIVATE_ERROR not in response.get_data(as_text=True) and _PRIVATE_ERROR not in caplog.text
+
+
+@pytest.mark.parametrize("reading",[False,True])
+def test_dispatch_authority_errors_are_public_domain_messages(authority,monkeypatch,caplog,reading):
+    from clawmetry import quality_bridge as bridge
+    monkeypatch.setattr(bridge,"entitled",lambda:True)
+    def denied(*args,**kwargs):raise qa.AuthorityError(_PRIVATE_ERROR)
+    monkeypatch.setattr(qa,"verify_read_scope" if reading else "verify_actor_context",denied)
+    result=bridge.dispatch(authority[0],"datasets.list" if reading else "datasets.create",{},read=reading)
+    assert result["status"]==403
+    assert _PRIVATE_ERROR not in json.dumps(result) and _PRIVATE_ERROR not in caplog.text
+
+
+@pytest.mark.parametrize("stage",["authority","coercion"])
+def test_quality_generic_read_boundary_never_exposes_unknown_exception(monkeypatch,caplog,stage):
+    from routes import local_query
+    def broken(*args,**kwargs):raise ValueError(_PRIVATE_ERROR)
+    if stage=="authority":monkeypatch.setattr(qa,"browser_context",broken)
+    else:monkeypatch.setattr(local_query,"_coerce_args",broken)
+    app=Flask(__name__);app.register_blueprint(local_query.bp_local_query)
+    fields={key:"fixture" for key in ("owner_id","node_id","generation","app_id")}
+    response=app.test_client().post("/api/local/query",json={"shape":"quality_review","args":fields})
+    assert response.status_code==403 and response.is_json
+    assert _PRIVATE_ERROR not in response.get_data(as_text=True) and _PRIVATE_ERROR not in caplog.text
+
+
+@pytest.mark.parametrize("message",[
+    "Your local quality session expired. Run clawmetry quality again.",
+    "Quality authority files must be accessible only to their OS owner.",
+    "Quality access changed. Refresh this workspace.",
+])
+def test_known_authority_errors_keep_useful_canonical_messages(monkeypatch,message):
+    from clawmetry import quality_bridge as bridge
+    from routes.quality import bp_quality
+    monkeypatch.setattr(bridge,"entitled",lambda:True)
+    def denied(_request):raise qa.AuthorityError(message)
+    monkeypatch.setattr(qa,"browser_context",denied)
+    app=Flask(__name__);app.register_blueprint(bp_quality)
+    response=app.test_client().get("/api/quality/session")
+    assert response.status_code==403 and response.get_json()["message"]==message
+
+
+@pytest.mark.parametrize("body,message",[
+    ('{"name":"a","name":"b"}',"Duplicate JSON fields are not supported."),
+    ('{"score":NaN}',"Use finite JSON numbers."),
+    ('{broken',"Send a valid structured JSON request."),
+])
+def test_known_quality_request_errors_keep_useful_messages(monkeypatch,body,message):
+    from clawmetry import quality_bridge as bridge
+    from routes.quality import bp_quality
+    monkeypatch.setattr(bridge,"entitled",lambda:True)
+    app=Flask(__name__);app.register_blueprint(bp_quality)
+    response=app.test_client().post("/api/quality/datasets?app_id=support",data=body,
+        content_type="application/json",headers={"Origin":"http://localhost"})
+    assert response.status_code==400 and response.get_json()["message"]==message

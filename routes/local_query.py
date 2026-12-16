@@ -289,12 +289,14 @@ def _coerce_args(shape: str, raw: dict) -> dict:
             "limit":      _safe_int(raw.get("limit"), default=200, lo=1, hi=2000),
         }
     if shape == "quality_review":
-        from clawmetry.quality_bridge import READS
+        from clawmetry.quality_bridge import READS, QualityRequestError
+        if not isinstance(raw,dict):
+            raise QualityRequestError("read_scope")
         if not isinstance(raw.get("operation","capabilities"),str) or raw.get("operation","capabilities") not in READS:
-            raise ValueError("Quality review only supports declared reads.")
+            raise QualityRequestError("reads_only")
         for key in ("owner_id","node_id","generation","app_id"):
             if not isinstance(raw.get(key),str) or not 1<=len(raw[key])<=256:
-                raise ValueError("Choose the quality owner, node, generation and application.")
+                raise QualityRequestError("read_scope")
         return {key:raw.get(key) for key in ("owner_id","node_id","generation","app_id","id","cursor","version","format")} | {
             "operation":raw.get("operation","capabilities"),"limit":_safe_int(raw.get("limit"),default=50,lo=1,hi=100)}
     if shape == "application_history":
@@ -806,16 +808,18 @@ def http_query():
     body = request.get_json(silent=True) or {}
     shape = body.get("shape")
     if shape == "quality_review":
-        from clawmetry.quality_auth import browser_context, AuthorityError
-        from clawmetry.quality_bridge import daemon_request
+        from clawmetry.quality_auth import browser_context, AuthorityError, public_authority_message
+        from clawmetry.quality_bridge import daemon_request, request_error_message
         try:
             args=_coerce_args(shape,body.get("args") or {})
             context=browser_context(request)
             scope={key:args.pop(key) for key in ("owner_id","node_id","generation")}
             operation=args.pop("operation")
             return jsonify(daemon_request(operation,args,context,read=True,scope=scope))
-        except (AuthorityError,ValueError) as exc:
-            return jsonify({"message":str(exc)}),403
+        except AuthorityError as exc:
+            return jsonify({"message":public_authority_message(exc)}),403
+        except ValueError as exc:
+            return jsonify({"message":request_error_message(exc)}),403
     if shape not in _SHAPES:
         return jsonify({"error": f"unknown shape: {shape!r}",
                         "allowed_shapes": sorted(_SHAPES.keys())}), 400

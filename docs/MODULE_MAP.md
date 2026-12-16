@@ -347,7 +347,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/published_benchmarks.py` | small | Published (harness, model) benchmark pairs for the Harness Engineering tab. |
 | `clawmetry/quality.py` | medium | the Quality tab's plain-English layer. |
 | `clawmetry/quality_auth.py` | medium | Verified local OS-owner authority for quality commands. |
-| `clawmetry/quality_bridge.py` | small | Typed quality transport. |
+| `clawmetry/quality_bridge.py` | medium | Typed quality transport. |
 | `clawmetry/quality_protocol.py` | medium | Sealed quality reads and process-local authority; never a mutation token. |
 | `clawmetry/quality_signals.py` | large | evidence-bearing quality signals. |
 | `clawmetry/quality_thresholds.py` | small | per-runtime threshold calibration. |
