@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from typing import Any
 
 _ATTR_COPY = {
@@ -89,39 +90,90 @@ def _esc(v: Any) -> str:
 
 
 def _fmt_money(v) -> str:
+    if isinstance(v, bool):
+        return "$0.00"
     try:
-        return f"${float(v):,.2f}"
+        num = float(v)
     except (TypeError, ValueError):
         return "$0.00"
+    if not math.isfinite(num):
+        return "$0.00"
+    return f"${num:,.2f}"
 
 
 def _fmt_int(v) -> str:
+    if isinstance(v, bool):
+        return "0"
     try:
+        if isinstance(v, float) and not math.isfinite(v):
+            return "0"
         return f"{int(v):,}"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "0"
 
 
 def _models_line(models: dict) -> str:
-    if not models:
+    if not isinstance(models, dict) or not models:
         return "no model recorded"
-    total = sum(models.values()) or 1
+    cleaned: list[tuple[str, float]] = []
+    for name, raw_n in models.items():
+        if not isinstance(name, str) or not name or isinstance(raw_n, bool):
+            continue
+        try:
+            n = float(raw_n)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(n) or n <= 0:
+            continue
+        cleaned.append((name, n))
+    if not cleaned:
+        return "no model recorded"
+    total = sum(n for _, n in cleaned) or 1.0
     parts = [f"{name} ({round(100 * n / total)}%)"
-             for name, n in sorted(models.items(), key=lambda kv: -kv[1])]
+             for name, n in sorted(cleaned, key=lambda kv: (-kv[1], kv[0]))]
     return " · ".join(parts)
+
+
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
+def _text_preview(value: Any, limit: int = 2000) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value[:limit]
+    try:
+        return json.dumps(_sanitize_json(value), default=str, allow_nan=False)[:limit]
+    except Exception:
+        return str(value)[:limit]
 
 
 def render_html(bundle: dict) -> str:
     """Return a complete, dependency-free HTML document for ``bundle``."""
-    summary = bundle.get("summary") or {}
+    bundle = bundle if isinstance(bundle, dict) else {}
+    raw_summary = bundle.get("summary")
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
     project = bundle.get("project") or "(unknown project)"
     pr = bundle.get("pr")
     attr = bundle.get("attribution") or "heuristic"
     attr_label, attr_why = _ATTR_COPY.get(attr, _ATTR_COPY["heuristic"])
     title = f"{project} #{pr}" if pr else f"{project} {bundle.get('commit_range','')}"
 
-    prompts = (bundle.get("lenses") or {}).get("prompts") or []
-    trace = (bundle.get("lenses") or {}).get("trace") or []
+    raw_lenses = bundle.get("lenses")
+    lenses = raw_lenses if isinstance(raw_lenses, dict) else {}
+    raw_prompts = lenses.get("prompts")
+    prompts = [p for p in raw_prompts if isinstance(p, dict)] if isinstance(raw_prompts, list) else []
+    raw_trace = lenses.get("trace")
+    trace = [ev for ev in raw_trace if isinstance(ev, dict)] if isinstance(raw_trace, list) else []
+    raw_commits = bundle.get("commits")
+    commit_count = len(raw_commits) if isinstance(raw_commits, list) else 0
 
     stats = [
         (_fmt_money(summary.get("cost_usd")), "cost" + (" (upper bound)"
@@ -130,7 +182,7 @@ def render_html(bundle: dict) -> str:
         (_fmt_int(summary.get("prompts")), "prompts"),
         (_fmt_int(summary.get("turns")), "turns"),
         (_fmt_int(summary.get("tools")), "tool calls"),
-        (_fmt_int(len(bundle.get("commits") or [])), "commits"),
+        (_fmt_int(commit_count), "commits"),
     ]
 
     out = [
@@ -180,7 +232,7 @@ def render_html(bundle: dict) -> str:
     if trace:
         for ev in trace:
             label = ev.get("tool") or ev.get("role") or ev.get("type") or ""
-            text = (ev.get("text") or "")[:2000]
+            text = _text_preview(ev.get("text"), 2000)
             out.append(
                 f"<div class=ev><span class=t>{_esc(ev.get('ts'))} "
                 f"{_esc(ev.get('type'))}</span>"
@@ -200,4 +252,4 @@ def render_html(bundle: dict) -> str:
 
 
 def render_json(bundle: dict) -> str:
-    return json.dumps(bundle, indent=2, default=str)
+    return json.dumps(_sanitize_json(bundle), indent=2, default=str, allow_nan=False)
