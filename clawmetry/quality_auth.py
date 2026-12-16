@@ -294,6 +294,8 @@ class _WindowsPrivateFiles:
         rename.replace,rename.parent,rename.length=bool(exists),parent,len(encoded)
         c.memmove(c.addressof(buffer)+self.Rename.name.offset,encoded,len(encoded))
         if not self.kernel.SetFileInformationByHandle(handle,3,buffer,len(buffer)):
+            error_code=c.get_last_error()
+            log.warning("Private Windows rename failed with error code %d.",error_code)
             raise AuthorityError("windows_apply")
 
 
