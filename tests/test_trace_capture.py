@@ -441,3 +441,213 @@ def test_default_branch_falls_back_without_a_remote(tmp_path):
 
 def test_pr_inference_never_raises_without_a_remote(tmp_path):
     assert tc.infer_pr(_repo_with_commits(tmp_path)) is None
+
+
+def test_resolve_sessions_partial_known_trailers_are_shared_and_numeric_epochs_overlap():
+    import datetime
+
+    commits = [
+        _commit(sha="a1", session="claude_code:s1"),
+        _commit(sha="b2", session="claude_code:gone"),
+    ]
+    ids, attr = tc.resolve_sessions(commits, [_session("claude_code:s1")])
+    assert ids == ["claude_code:s1"]
+    assert attr == tc.ATTR_SHARED
+
+    commit_ts = int(datetime.datetime(
+        2026, 8, 22, 23, 0, tzinfo=datetime.timezone.utc
+    ).timestamp())
+    updated_ms = int(datetime.datetime(
+        2026, 8, 23, 0, 0, tzinfo=datetime.timezone.utc
+    ).timestamp() * 1000)
+    sessions = [
+        "not-a-dict",
+        {"started_at": "2026-08-22T00:00:00z", "updated_at": updated_ms},
+        {"session_id": "claude_code:s2", "started_at": "2026-08-22T00:00:00z",
+         "updated_at": updated_ms},
+        {"session_id": "claude_code:s2", "started_at": "2026-08-22T00:00:00z",
+         "updated_at": updated_ms},
+    ]
+    ids2, attr2 = tc.resolve_sessions([_commit(ts=commit_ts, coauth=True)], sessions)
+    assert ids2 == ["claude_code:s2"]
+    assert attr2 == tc.ATTR_HEURISTIC
+
+
+def test_build_bundle_guards_nonfinite_bool_metrics_and_numeric_event_cutoff():
+    import datetime
+
+    commit_ts = int(datetime.datetime(
+        2026, 8, 22, 1, 0, tzinfo=datetime.timezone.utc
+    ).timestamp())
+    after_ms = (commit_ts + 300) * 1000
+    evs = [
+        {"ts": commit_ts - 120, "event_type": "message", "model": "claude-opus-5",
+         "token_count": 10, "cost_usd": 0.5,
+         "data": {"role": "user", "content": "first"}},
+        {"ts": commit_ts - 60, "event_type": "message", "model": "claude-opus-5",
+         "token_count": float("nan"), "cost_usd": float("inf"),
+         "data": {"role": "assistant", "content": "nan row"}},
+        {"ts": commit_ts - 30, "event_type": "message", "model": "claude-opus-5",
+         "token_count": True, "cost_usd": True,
+         "data": {"role": "assistant", "content": "bool row"}},
+        {"ts": commit_ts - 10, "event_type": "message", "model": "claude-opus-5",
+         "token_count": "not-a-number", "cost_usd": 0.25,
+         "data": {"role": "assistant", "content": "bad token good cost"}},
+        {"ts": after_ms, "event_type": "message", "model": "claude-opus-5",
+         "token_count": 99, "cost_usd": 9.9,
+         "data": {"role": "assistant", "content": "after commit"}},
+    ]
+    b = _build([_commit(ts=commit_ts, session="claude_code:s1")], ["claude_code:s1"],
+               tc.ATTR_EXACT, {"claude_code:s1": evs})
+    assert b["attribution"] == tc.ATTR_SHARED
+    assert b["summary"]["cost_is_upper_bound"] is True
+    assert b["summary"]["tokens"] == 10
+    assert b["summary"]["cost_usd"] == 0.75
+    assert b["summary"]["turns"] == 4
+
+
+def test_build_bundle_redacts_structured_content_blocks():
+    import datetime
+    from clawmetry import trace_viewer
+
+    ts = int(datetime.datetime(2026, 8, 22, 9, 0,
+                               tzinfo=datetime.timezone.utc).timestamp())
+    secret = "sk-ant-api03-" + "Q" * 24
+    price_id = "price_1TcBFeEj3JIGZB1MtqWYDF59"
+    evs = [
+        {"ts": "2026-08-22T00:00:00+00:00", "event_type": "message",
+         "token_count": 5, "cost_usd": 0.1,
+         "data": {"role": "user", "content": [
+             {"type": "text", "text": f"use {secret} ping dev@example.com {price_id}"},
+         ]}},
+        {"ts": "2026-08-22T00:01:00+00:00", "event_type": "message",
+         "token_count": 5, "cost_usd": 0.1,
+         "data": {"role": "assistant", "content": {"text": "read /Users/alice/secret.txt"}}},
+    ]
+    b = _build([_commit(ts=ts, session="claude_code:s1")], ["claude_code:s1"],
+               tc.ATTR_EXACT, {"claude_code:s1": evs})
+    prompt_text = b["lenses"]["prompts"][0]["text"]
+    turn_text = b["lenses"]["trace"][1]["text"]
+    assert isinstance(prompt_text, str)
+    assert isinstance(turn_text, str)
+    assert secret not in prompt_text
+    assert "dev@example.com" not in prompt_text
+    assert price_id not in prompt_text
+    assert "/Users/alice" not in turn_text
+    page = trace_viewer.render_html(b)
+    assert secret not in page
+    assert "/Users/alice" not in page
+
+
+def test_read_commits_rejects_flag_range_and_infer_pr_quotes_special_branch(tmp_path, monkeypatch):
+    import subprocess
+    import urllib.request
+
+    repo = _repo_with_commits(tmp_path)
+    assert tc.read_commits(repo, "-n1") == []
+    assert tc.read_commits(repo, chr(45) * 2 + "all") == []
+
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/octo/demo.git"],
+                   cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "fix/a#1+b"], cwd=repo, check=True)
+
+    seen_urls = []
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'[{"number": 77}]'
+
+    def _fake_urlopen(req, timeout=None):
+        seen_urls.append(req.full_url)
+        return _Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    assert tc.infer_pr(repo) == "77"
+    assert len(seen_urls) == 1
+    assert "head=octo%3Afix%2Fa%231%2Bb&state=open&per_page=1" in seen_urls[0]
+
+
+def test_publish_strips_app_url_sanitizes_nonfinite_json_and_guards_non_dict_reply(monkeypatch):
+    import json
+    import urllib.request
+
+    seen = {}
+
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return self._payload
+
+    def _fake_urlopen_ok(req, timeout=None):
+        seen["url"] = req.full_url
+        seen["body"] = req.data
+        return _Resp(b'{"ok": true, "url": "https://trace.clawmetry.com/ok"}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen_ok)
+    bundle = {
+        "project": "owner/repo",
+        "pr": "42",
+        "summary": {"cost_usd": float("nan"), "tokens": float("inf")},
+    }
+    res = tc.publish(bundle, app_url="  https://app.example.com/  ", api_key="cm_test")
+    assert res["ok"] is True
+    assert seen["url"] == "https://app.example.com/api/pr-trace/publish"
+    parsed_body = json.loads(
+        seen["body"].decode("utf-8"),
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+    )
+    assert parsed_body["summary"]["cost_usd"] is None
+    assert parsed_body["summary"]["tokens"] is None
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _Resp(b"[]"))
+    res2 = tc.publish(bundle, app_url="https://app.example.com", api_key="cm_test")
+    assert isinstance(res2, dict) and res2["ok"] is False
+
+
+def test_trace_viewer_guards_nonfinite_bool_stats_non_string_text_and_strict_json():
+    import json
+    from clawmetry import trace_viewer
+
+    assert trace_viewer._fmt_money(True) == "$0.00"
+    assert trace_viewer._fmt_money(float("nan")) == "$0.00"
+    assert trace_viewer._fmt_money(float("inf")) == "$0.00"
+    assert trace_viewer._fmt_int(True) == "0"
+    assert trace_viewer._fmt_int(float("inf")) == "0"
+    assert trace_viewer._models_line({
+        "z-model": 2, "a-model": 2, "bad-bool": True, "bad-nan": float("nan"),
+    }) == "a-model (50%) · z-model (50%)"
+
+    bundle = {
+        "project": "owner/repo",
+        "pr": "42",
+        "attribution": "exact",
+        "commits": [{}],
+        "summary": {
+            "cost_usd": float("nan"),
+            "tokens": float("inf"),
+            "prompts": True,
+            "turns": 1,
+            "tools": 0,
+            "models": {"z-model": 1, "a-model": 1},
+        },
+        "lenses": {
+            "prompts": ["bad-prompt", {"ts": "t0", "text": "hello"}],
+            "trace": ["bad-turn", {"ts": "t0", "type": "message", "text": {"k": "v"}}],
+        },
+    }
+    page = trace_viewer.render_html(bundle)
+    assert "$nan" not in page.lower()
+    assert "$inf" not in page.lower()
+    assert "a-model (50%) · z-model (50%)" in page
+    assert "hello" in page
+
+    raw_json = trace_viewer.render_json(bundle)
+    decoded = json.loads(
+        raw_json,
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+    )
+    assert decoded["summary"]["cost_usd"] is None
+    assert decoded["summary"]["tokens"] is None

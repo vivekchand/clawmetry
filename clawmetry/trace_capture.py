@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -66,6 +67,11 @@ def _git(repo: str, *args: str) -> str:
 
 def read_commits(repo: str, commit_range: str) -> list[dict]:
     """Return commits in ``commit_range`` with their session trailers."""
+    if not isinstance(commit_range, str):
+        return []
+    commit_range = commit_range.strip()
+    if not commit_range or commit_range.startswith("-"):
+        return []
     raw = _git(repo, "log", commit_range, "--pretty=format:%H%x1f%ct%x1f%an%x1f%s%x1f%b%x1e")
     commits = []
     for rec in raw.split("\x1e"):
@@ -100,41 +106,133 @@ def project_from_remote(repo: str) -> str | None:
 
 def resolve_sessions(commits: list[dict], all_sessions: list[dict]) -> tuple[list[str], str]:
     """Resolve commits to session ids. Returns ``(session_ids, attribution)``."""
-    known = {s.get("session_id") for s in all_sessions if s.get("session_id")}
+    valid_commits = [c for c in (commits or []) if isinstance(c, dict)]
+    valid_sessions = [s for s in (all_sessions or []) if isinstance(s, dict)]
+    known = {s.get("session_id") for s in valid_sessions if s.get("session_id")}
 
-    stamped = [c["session_id"] for c in commits if c.get("session_id")]
+    stamped = [c["session_id"] for c in valid_commits if c.get("session_id")]
     resolved = [sid for sid in dict.fromkeys(stamped) if sid in known]
-    if resolved and len(stamped) == len(commits):
+    all_resolved = (
+        bool(valid_commits)
+        and len(stamped) == len(valid_commits)
+        and all(sid in known for sid in stamped)
+    )
+    if resolved and all_resolved:
         return resolved, ATTR_EXACT
     if resolved:
-        # Some commits stamped, some not -- still exact for what we have, but
-        # the range is not fully accounted for.
+        # Some commits stamped or resolved, others not; still exact for
+        # what we have, but the range is not fully accounted for.
         return resolved, ATTR_SHARED
 
     # Heuristic tier: AI-coauthored commits + session activity overlap.
-    if not any(c.get("ai_coauthored") for c in commits):
+    if not any(c.get("ai_coauthored") for c in valid_commits):
         return [], ATTR_HEURISTIC
-    lo = min((c["ts"] for c in commits if c["ts"]), default=0)
-    hi = max((c["ts"] for c in commits if c["ts"]), default=0)
-    cands = []
-    for s in all_sessions:
-        start, end = _epoch(s.get("started_at")), _epoch(s.get("updated_at"))
-        if start is None:
+    commit_ts = [t for t in (_epoch(c.get("ts")) for c in valid_commits) if t is not None]
+    lo = min(commit_ts, default=0)
+    hi = max(commit_ts, default=0)
+    cands: list[str] = []
+    seen: set[str] = set()
+    for s in valid_sessions:
+        sid = s.get("session_id")
+        if not sid or sid in seen:
             continue
-        end = end or start
+        start, end = _epoch(s.get("started_at")), _epoch(s.get("updated_at"))
+        if start is None and end is None:
+            continue
+        if start is None:
+            start = end
+        if end is None or end < start:
+            end = start
         if start - HEURISTIC_WINDOW_S <= hi and end + HEURISTIC_WINDOW_S >= lo:
-            cands.append(s["session_id"])
+            seen.add(sid)
+            cands.append(sid)
     return cands, ATTR_HEURISTIC
 
 
 def _epoch(value) -> float | None:
-    if not value:
+    if value is None or isinstance(value, bool):
+        return None
+    from datetime import datetime, timezone
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return ts if math.isfinite(ts) else None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        return num / 1000.0 if num >= 1e12 else num
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
         return None
     try:
-        from datetime import datetime
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return ts if math.isfinite(ts) else None
+    except Exception:
+        pass
+    try:
+        num = float(raw)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        return num / 1000.0 if num >= 1e12 else num
     except Exception:
         return None
+
+
+def _nonneg_float(value) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num) or num < 0:
+        return 0.0
+    return num
+
+
+def _sanitize_json(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
+def _content_text(value, _depth: int = 0) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if _depth > 8:
+        return str(value)
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            part = _content_text(item, _depth + 1)
+            if part:
+                parts.append(part)
+        return "\n".join(parts)
+    if isinstance(value, dict):
+        for key in ("text", "content"):
+            inner = value.get(key)
+            if isinstance(inner, (str, list, dict)):
+                text = _content_text(inner, _depth + 1)
+                if text:
+                    return text
+        try:
+            return json.dumps(_sanitize_json(value), default=str, allow_nan=False)
+        except Exception:
+            return str(value)
+    return str(value)
 
 
 def _as_dict(value) -> dict:
@@ -214,7 +312,11 @@ def build_bundle(
     project: str | None = None,
 ) -> dict:
     """Assemble the publishable bundle. Pure -- no I/O, so it is easy to test."""
-    last_commit_ts = max((c["ts"] for c in commits if c["ts"]), default=0)
+    valid_commits = [c for c in (commits or []) if isinstance(c, dict)]
+    last_commit_ts = max(
+        (t for t in (_epoch(c.get("ts")) for c in valid_commits) if t is not None),
+        default=0,
+    )
 
     prompts: list[dict] = []
     turns: list[dict] = []
@@ -222,39 +324,44 @@ def build_bundle(
     tools = 0
     models: dict[str, int] = {}
     spans_outside = False
+    events_map = events_by_session if isinstance(events_by_session, dict) else {}
+    meta_map = sessions_meta if isinstance(sessions_meta, dict) else {}
 
     for sid in session_ids:
-        for ev in events_by_session.get(sid, []):
+        for ev in events_map.get(sid) or []:
+            if not isinstance(ev, dict):
+                continue
             ts = _epoch(ev.get("ts")) or 0
             if last_commit_ts and ts > last_commit_ts:
                 spans_outside = True
                 continue  # work that happened after this PR's last commit
             data = _as_dict(ev.get("data"))
             etype = ev.get("event_type") or ""
-            try:
-                tokens += float(ev.get("token_count") or 0)
-                cost += float(ev.get("cost_usd") or 0)
-            except (TypeError, ValueError):
-                pass
-            if ev.get("model"):
-                models[ev["model"]] = models.get(ev["model"], 0) + 1
+            ev_tokens = _nonneg_float(ev.get("token_count"))
+            ev_cost = _nonneg_float(ev.get("cost_usd"))
+            tokens += ev_tokens
+            cost += ev_cost
+            model = ev.get("model")
+            if isinstance(model, str) and model:
+                models[model] = models.get(model, 0) + 1
             if etype == "tool_call":
                 tools += 1
+            clean_text = redact_for_publication(_content_text(data.get("content")))
             if etype == "message" and data.get("role") == "user":
                 prompts.append({
                     "ts": ev.get("ts"),
                     "session_id": sid,
-                    "text": redact_for_publication(data.get("content") or ""),
+                    "text": clean_text,
                 })
             turns.append({
                 "ts": ev.get("ts"),
                 "type": etype,
                 "role": data.get("role"),
                 "tool": data.get("tool_name"),
-                "model": ev.get("model"),
-                "tokens": ev.get("token_count") or 0,
-                "cost_usd": ev.get("cost_usd") or 0,
-                "text": redact_for_publication(data.get("content") or ""),
+                "model": model if isinstance(model, str) else None,
+                "tokens": int(ev_tokens) if ev_tokens.is_integer() else ev_tokens,
+                "cost_usd": ev_cost,
+                "text": clean_text,
             })
 
     # §3c: a session that also produced work outside this range makes the cost
@@ -268,14 +375,14 @@ def build_bundle(
         "pr": pr,
         "commit_range": commit_range,
         "commits": [
-            {k: c[k] for k in ("short_sha", "subject", "author", "ts", "session_id")}
-            for c in commits
+            {k: c.get(k) for k in ("short_sha", "subject", "author", "ts", "session_id")}
+            for c in valid_commits
         ],
         "sessions": [
             {
                 "session_id": sid,
-                "cost_usd": (sessions_meta.get(sid) or {}).get("cost_usd"),
-                "started_at": (sessions_meta.get(sid) or {}).get("started_at"),
+                "cost_usd": (meta_map.get(sid) if isinstance(meta_map.get(sid), dict) else {}).get("cost_usd"),
+                "started_at": (meta_map.get(sid) if isinstance(meta_map.get(sid), dict) else {}).get("started_at"),
             }
             for sid in session_ids
         ],
@@ -326,12 +433,14 @@ def publish(bundle: dict, *, app_url: str | None = None,
     if api_key is None:
         try:
             with open(os.path.expanduser("~/.clawmetry/config.json")) as fh:
-                api_key = (_json.load(fh) or {}).get("api_key")
+                cfg = _json.load(fh)
+                api_key = cfg.get("api_key") if isinstance(cfg, dict) else None
         except Exception:
             api_key = None
-    if not api_key:
+    if not isinstance(api_key, str) or not api_key.strip():
         return {"ok": False,
                 "error": "no account key found; run `clawmetry connect` first"}
+    api_key = api_key.strip()
 
     if app_url is None:
         try:
@@ -340,8 +449,9 @@ def publish(bundle: dict, *, app_url: str | None = None,
         except Exception:
             app_url = "https://app.clawmetry.com"
 
-    body = _json.dumps(bundle, default=str).encode("utf-8")
-    url = app_url.rstrip("/") + "/api/pr-trace/publish"
+    body = _json.dumps(_sanitize_json(bundle), default=str, allow_nan=False).encode("utf-8")
+    base_url = app_url.strip() if isinstance(app_url, str) else ""
+    url = (base_url.rstrip("/") + "/api/pr-trace/publish") if base_url else ""
     # `app_url` is operator configuration: the caller may pass one, and
     # otherwise it is endpoints.app_url() (CLAWMETRY_APP_BASE >
     # CLAWMETRY_ENDPOINT > CLAWMETRY_INGEST_URL > the "endpoint" key in
@@ -374,7 +484,10 @@ def publish(bundle: dict, *, app_url: str | None = None,
         with urllib.request.urlopen(  # nosec B310 - url_guard.is_http_url
             req, timeout=timeout
         ) as resp:
-            return _json.loads(resp.read().decode("utf-8", "replace"))
+            parsed = _json.loads(resp.read().decode("utf-8", "replace"))
+            if not isinstance(parsed, dict):
+                return {"ok": False, "error": "publish endpoint returned non-object JSON"}
+            return parsed
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -426,15 +539,23 @@ def infer_pr(repo: str, timeout: int = 15) -> str | None:
     returns nothing and the caller falls back to asking.
     """
     import json as _json
+    import urllib.parse
     import urllib.request
 
     branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
     project = project_from_remote(repo)
     if not branch or branch == "HEAD" or not project or "/" not in project:
         return None
-    owner = project.split("/")[0]
-    url = (f"https://api.github.com/repos/{project}/pulls"
-           f"?head={owner}:{branch}&state=open&per_page=1")
+    owner, repo_name = project.split("/", 1)
+    if not owner or not repo_name:
+        return None
+    repo_path = (
+        f"{urllib.parse.quote(owner, safe='')}/"
+        f"{urllib.parse.quote(repo_name, safe='')}"
+    )
+    head_q = urllib.parse.quote(f"{owner}:{branch}", safe="")
+    url = (f"https://api.github.com/repos/{repo_path}/pulls"
+           f"?head={head_q}&state=open&per_page=1")
     try:
         req = urllib.request.Request(url, headers={
             "Accept": "application/vnd.github+json",
@@ -442,7 +563,7 @@ def infer_pr(repo: str, timeout: int = 15) -> str | None:
         })
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - https literal
             rows = _json.loads(resp.read().decode("utf-8", "replace"))
-        if isinstance(rows, list) and rows:
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
             return str(rows[0].get("number") or "") or None
     except Exception as exc:
         logger.debug("PR lookup failed: %s", exc)
