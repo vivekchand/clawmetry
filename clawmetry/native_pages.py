@@ -23,6 +23,17 @@ def _digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def _parse_positive_int(value, *, max_value=None):
+    if isinstance(value, bool):
+        raise TypeError("boolean is not a valid integer bound")
+    parsed = int(value)
+    if parsed < 1:
+        parsed = 1
+    if max_value is not None and parsed > max_value:
+        parsed = max_value
+    return parsed
+
+
 def _validated_cursor(cursor):
     """Keep only fixed-size native progress, before issuing any source read."""
     if cursor is None:
@@ -103,37 +114,39 @@ def read_jsonl_page(
         "bytes_read": 0,
     }
     try:
-        limit = max(1, min(int(limit), 20000))
-        max_bytes = max(1, int(max_bytes))
-        max_record_bytes = max(1, int(max_record_bytes))
+        limit = _parse_positive_int(limit, max_value=20000)
+        max_bytes = _parse_positive_int(max_bytes)
+        max_record_bytes = _parse_positive_int(max_record_bytes)
         with open(path, "rb") as stream:
             stat = os.fstat(stream.fileno())
             identity = [stat.st_dev, stat.st_ino]
             offset = max(0, int(previous.get("offset", 0)))
             stream.seek(max(0, offset - _ANCHOR_BYTES))
             anchor = _digest(stream.read(min(offset, _ANCHOR_BYTES)))
-            # A growing short head is not a changed prefix: compare exactly
-            # the number of bytes originally captured, up to 64 bytes.
-            head_length = min(
-                int(previous.get("head_length", stat.st_size)), _ANCHOR_BYTES
-            )
+            # A growing short head is not a changed prefix: compare against
+            # the originally captured prefix length, then upgrade the saved
+            # head digest up to 64 bytes as the file grows.
             stream.seek(0)
-            head = _digest(stream.read(head_length))
+            raw_head = stream.read(min(stat.st_size, _ANCHOR_BYTES))
+            prev_head_length = min(
+                int(previous.get("head_length", len(raw_head))), _ANCHOR_BYTES
+            )
+            head_check = _digest(raw_head[:prev_head_length])
+            head_length = len(raw_head)
+            head = _digest(raw_head)
             reset = bool(previous) and (
                 previous.get("identity") != identity
                 or offset > stat.st_size
                 or previous.get("anchor") != anchor
-                or previous.get("head") != head
+                or len(raw_head) < prev_head_length
+                or previous.get("head") != head_check
             )
             generation = previous.get("generation", 0) + int(reset or invalid_cursor)
-            source_errors = previous.get("source_errors", 0)
+            source_errors = 0 if reset else previous.get("source_errors", 0)
             cursor_errors = previous.get("cursor_errors", 0) + int(invalid_cursor)
             if reset:
                 offset = 0
                 previous = {}
-                head_length = min(stat.st_size, _ANCHOR_BYTES)
-                stream.seek(0)
-                head = _digest(stream.read(head_length))
             current = dict(
                 previous,
                 schema=_SCHEMA,
@@ -211,19 +224,29 @@ def read_jsonl_page(
 
 def read_jsonl_preview(path, limit=500):
     """Bounded discovery facts only; never a lifetime usage measurement."""
-    page = read_jsonl_page(path, limit=limit)
+    try:
+        bound_limit = _parse_positive_int(limit, max_value=20000)
+    except (ValueError, TypeError, OverflowError):
+        return []
+    page = read_jsonl_page(path, limit=bound_limit)
     records = list(page["records"])
-    if page["caught_up"]:
+    if page["caught_up"] or page.get("error") == "source_unavailable":
         return records
     try:
         with open(path, "rb") as stream:
             size = os.fstat(stream.fileno()).st_size
-            at = max(page["cursor"].get("offset", 0), size - 65536)
-            stream.seek(at)
-            if at:
-                stream.readline(65537)
+            head_offset = page["cursor"].get("offset", 0)
+            at = max(head_offset, size - 65536)
+            if at > head_offset:
+                stream.seek(at - 1)
+                if stream.read(1) != b"\n":
+                    skipped = stream.readline(65537)
+                    if not skipped.endswith(b"\n"):
+                        return records
+            else:
+                stream.seek(at)
             remaining = 65536
-            for _ in range(limit):
+            for _ in range(bound_limit):
                 raw = stream.readline(min(remaining + 1, 65537))
                 remaining -= len(raw)
                 if not raw or remaining < 0 or not raw.endswith(b"\n"):
