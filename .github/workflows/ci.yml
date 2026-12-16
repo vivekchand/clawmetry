@@ -1113,6 +1113,7 @@ jobs:
         run: >-
           python3 -m pytest --noconftest
           tests/test_quality_authority.py
+          tests/test_quality_cli.py
           tests/test_quality_pro_consumer.py
           -q --tb=short
 

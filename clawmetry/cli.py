@@ -9464,11 +9464,14 @@ def main() -> None:
     p_quality = sub.add_parser("quality", help="Open verified local quality authoring")
     p_quality.add_argument("--url", default="http://127.0.0.1:8900")
     def _quality_link(args):
-        from clawmetry.quality_auth import bootstrap_url, AuthorityError
+        from clawmetry.quality_auth import bootstrap_url, AuthorityError, public_authority_message
         try:
             print(bootstrap_url(args.url,refresh=True))
-        except (AuthorityError, OSError, ValueError) as exc:
-            print("Local quality authoring is unavailable. " + str(exc))
+        except AuthorityError as exc:
+            print("Local quality authoring is unavailable. " + public_authority_message(exc))
+            raise SystemExit(1)
+        except (OSError, ValueError):
+            print("Local quality authoring is unavailable. Start the collector and try again.")
             raise SystemExit(1)
     p_quality.set_defaults(func=_quality_link)
 
@@ -9775,6 +9778,7 @@ def main() -> None:
         "secure",
         "reports",
         "eval",
+        "quality",
         "key",
         "setup-prompt",
         "mcp",
@@ -9835,8 +9839,8 @@ def main() -> None:
         parser.print_help()
         sys.exit(0)
 
-    # --sample: load synthetic sessions instead of the user's own, so a fresh
-    if len(sys.argv)>1 and sys.argv[1]=="quality":
+    # Owner setup links must not initialize a separate dashboard or writer.
+    if len(sys.argv) > 1 and sys.argv[1] == "quality":
         _quality_link(parser.parse_args())
         return
 
