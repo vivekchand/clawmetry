@@ -18,6 +18,7 @@ reached via late ``import dashboard as _d`` to avoid circular imports.
 
 import difflib
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -32,10 +33,14 @@ def _parse_iso_ts(ts_str):
     """Parse an ISO-8601 timestamp string to a Unix float; return 0 on error."""
     if not ts_str or not isinstance(ts_str, str):
         return 0.0
+    s = ts_str.strip()
+    if s.endswith(("z", "Z")):
+        s = s[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp()
+        ts = datetime.fromisoformat(s).timestamp()
     except Exception:
         return 0.0
+    return ts if math.isfinite(ts) else 0.0
 
 
 def _compute_heartbeat_data(sessions_dir):
@@ -88,12 +93,11 @@ def _compute_heartbeat_data(sessions_dir):
                     except Exception:
                         continue
 
-                    if ev.get("type") != "message":
+                    if not isinstance(ev, dict) or ev.get("type") != "message":
                         continue
 
-                    msg = ev.get("message") or {}
-                    role = msg.get("role", "")
-                    if role != "assistant":
+                    msg = ev.get("message")
+                    if not isinstance(msg, dict) or msg.get("role", "") != "assistant":
                         continue
 
                     ev_ts = _parse_iso_ts(ev.get("timestamp", ""))
@@ -111,7 +115,9 @@ def _compute_heartbeat_data(sessions_dir):
                     reply_text = ""
                     for blk in content:
                         if isinstance(blk, dict) and blk.get("type") == "text":
-                            reply_text += (blk.get("text") or "")
+                            blk_text = blk.get("text")
+                            if isinstance(blk_text, str):
+                                reply_text += blk_text
                         elif isinstance(blk, str):
                             reply_text += blk
 
@@ -206,10 +212,10 @@ def _detect_heartbeat_loops(sessions_dir):
                         ev = json.loads(raw)
                     except Exception:
                         continue
-                    if ev.get("type") != "message":
+                    if not isinstance(ev, dict) or ev.get("type") != "message":
                         continue
-                    msg = ev.get("message") or {}
-                    if msg.get("role") != "assistant":
+                    msg = ev.get("message")
+                    if not isinstance(msg, dict) or msg.get("role") != "assistant":
                         continue
                     ev_ts = _parse_iso_ts(ev.get("timestamp", ""))
                     if ev_ts <= 0:
@@ -220,7 +226,9 @@ def _detect_heartbeat_loops(sessions_dir):
                     text = ""
                     for blk in content:
                         if isinstance(blk, dict) and blk.get("type") == "text":
-                            text += blk.get("text") or ""
+                            blk_text = blk.get("text")
+                            if isinstance(blk_text, str):
+                                text += blk_text
                         elif isinstance(blk, str):
                             text += blk
                     text = text.strip()
