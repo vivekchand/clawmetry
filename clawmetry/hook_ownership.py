@@ -27,11 +27,14 @@ write.**
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 _QUOTE_CHARS = ("'", '"')
+_EXE_TOKEN_RE = re.compile(r"\.exe(?=\s|$)", re.IGNORECASE)
 
 
 def _installed_in_user_site() -> bool:
@@ -39,8 +42,8 @@ def _installed_in_user_site() -> bool:
     try:
         import site
         import clawmetry
-        usp = os.path.abspath(site.getusersitepackages())
-        return os.path.abspath(clawmetry.__file__).startswith(usp + os.sep)
+        usp = os.path.normcase(os.path.abspath(site.getusersitepackages()))
+        return os.path.normcase(os.path.abspath(clawmetry.__file__)).startswith(usp + os.sep)
     except Exception:  # noqa: BLE001
         return False
 
@@ -101,7 +104,7 @@ def normalize_command(cmd: str) -> str:
     out = cmd
     for q in _QUOTE_CHARS:
         out = out.replace(q, "")
-    return out.replace(".exe", "")
+    return _EXE_TOKEN_RE.sub("", out)
 
 
 def command_binary(cmd: str) -> str:
@@ -117,9 +120,14 @@ def command_binary(cmd: str) -> str:
     try:
         import shlex
         parts = shlex.split(cmd, posix=(os.name != "nt"))
-    except ValueError:          # unbalanced quotes — fall back to raw split
+    except ValueError:          # unbalanced quotes; fall back to raw split
         parts = cmd.split()
-    return parts[0] if parts else ""
+    if not parts:
+        return ""
+    first = parts[0]
+    if len(first) >= 2 and first[0] == first[-1] and first[0] in _QUOTE_CHARS:
+        first = first[1:-1]
+    return first
 
 
 def command_binary_exists(cmd: str) -> bool:
@@ -133,7 +141,9 @@ def command_binary_exists(cmd: str) -> bool:
         return False
     if not os.path.isabs(first):
         return True
-    return os.path.exists(first) if os.name == "nt" else os.access(first, os.X_OK)
+    if not os.path.isfile(first):
+        return False
+    return True if os.name == "nt" else os.access(first, os.X_OK)
 
 
 def hook_is_ours(hook: dict, markers: Sequence[str]) -> bool:
@@ -159,7 +169,10 @@ def split_entry(entry: dict, markers: Sequence[str],
     pred = ours_pred or (lambda h: hook_is_ours(h, markers))
     ours: List[dict] = []
     foreign: List[dict] = []
-    for h in (entry or {}).get("hooks") or []:
+    raw_hooks = entry.get("hooks") if isinstance(entry, dict) else None
+    if not isinstance(raw_hooks, list):
+        return ours, foreign
+    for h in raw_hooks:
         (ours if pred(h) else foreign).append(h)
     return ours, foreign
 
@@ -205,7 +218,10 @@ def foreign_hook_count(entries: "Optional[Iterable]", markers: Sequence[str],
     for entry in entries or []:
         if not isinstance(entry, dict):
             continue
-        for h in entry.get("hooks") or []:
+        raw_hooks = entry.get("hooks")
+        if not isinstance(raw_hooks, list):
+            continue
+        for h in raw_hooks:
             if isinstance(h, dict) and not pred(h):
                 n += 1
     return n
@@ -238,14 +254,24 @@ def hook_timeout_ceiling_s(environ=None) -> int:
     """
     import os as _os
     env = _os.environ if environ is None else environ
-    raw = (env.get(_CEILING_ENV) or "").strip()
-    if not raw:
+    raw_val = env.get(_CEILING_ENV)
+    if raw_val is None or isinstance(raw_val, bool):
         return DEFAULT_HOOK_TIMEOUT_CEILING_S
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
+    if isinstance(raw_val, int):
+        val = raw_val
+    elif isinstance(raw_val, str):
+        raw = raw_val.strip()
+        if not raw:
+            return DEFAULT_HOOK_TIMEOUT_CEILING_S
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_HOOK_TIMEOUT_CEILING_S
+    else:
         return DEFAULT_HOOK_TIMEOUT_CEILING_S
-    return max(0, val)
+    if val < 0:
+        return DEFAULT_HOOK_TIMEOUT_CEILING_S
+    return val
 
 
 def clamp_hook_timeout(seconds: int, environ=None) -> int:
@@ -257,6 +283,19 @@ def clamp_hook_timeout(seconds: int, environ=None) -> int:
     is the deliberate trade: a bounded block beats an unbounded one.
     """
     ceiling = hook_timeout_ceiling_s(environ)
+    if isinstance(seconds, bool):
+        return 0
+    if isinstance(seconds, float):
+        if math.isnan(seconds) or seconds <= 0:
+            return 0
+        if math.isinf(seconds):
+            return ceiling if ceiling > 0 else DEFAULT_HOOK_TIMEOUT_CEILING_S
+    try:
+        secs = int(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if secs <= 0:
+        return 0
     if ceiling <= 0:
-        return int(seconds)
-    return min(int(seconds), ceiling)
+        return secs
+    return min(secs, ceiling)
