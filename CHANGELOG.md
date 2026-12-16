@@ -1,5 +1,14 @@
 ## Unreleased
 
+### Standalone application traces preserve OpenInference details (#7080)
+
+- OpenInference instrumentation now supplies model names, token counts, structured messages, tool calls and semantic operation kinds to the existing OpenTelemetry receiver. Invalid usage stays unknown; explicit zero stays zero.
+- The operation inspector adds Documents, Links and Source views and fits narrow screens. It reuses the selected operation already fetched by the browser.
+- Plain text inputs and outputs remain readable through application history and encrypted archives. Missing content in older saved archive objects cannot be reconstructed.
+- A runnable support bot example uses local Ollama inference, bounded public-document retrieval, read-only tools and independent standard OTLP exports to ClawMetry and another collector. It checks supported ClawMetry helper calls and signatures in generated Python blocks before showing them.
+- The example listens on loopback, keeps browser conversations separate, and bounds retrieval, tool use, request sizes and model time.
+- Verified with actual model replies and matching trace IDs in ClawMetry and local Phoenix, model and collector failures, desktop and mobile browsers, the 759-test receiver suite and a separate actual model usage and accounting receipt. This release covers trace fidelity and the example bot; the broader quality improvement workflow remains in progress.
+
 ### Starter includes anomaly detection and the cost optimizer
 - The Starter plan lists anomaly detection and the cost optimizer, but with enforcement on a Starter account was refused both and told to upgrade to Pro. Starter is now allowed both. A free install is still refused and is pointed at Starter. Pro, trial and Enterprise are unchanged, and custom alerts and alert webhooks stay in Pro.
 - Value change in the entitlement API: for `anomaly_detection` and `cost_optimizer` the minimum tier is now `cloud_starter` where it was `cloud_pro`, and both rows move into the Starter group of the feature catalogue.
