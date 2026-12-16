@@ -6,6 +6,7 @@
 - The operation inspector adds Documents, Links and Source views and fits narrow screens. It reuses the selected operation already fetched by the browser.
 - Plain text inputs and outputs remain readable through application history and encrypted archives. Missing content in older saved archive objects cannot be reconstructed.
 - A runnable support bot example uses local Ollama inference, bounded public-document retrieval, read-only tools and independent standard OTLP exports to ClawMetry and another collector. It checks supported ClawMetry helper calls and signatures in generated Python blocks before showing them.
+- The example listens on loopback, keeps browser conversations separate, and bounds retrieval, tool use, request sizes and model time.
 - Verified with actual model replies and matching trace IDs in ClawMetry and local Phoenix, model and collector failures, desktop and mobile browsers, the 759-test receiver suite and a separate actual model usage and accounting receipt. This release covers trace fidelity and the example bot; the broader quality improvement workflow remains in progress.
 
 ### Starter includes anomaly detection and the cost optimizer
