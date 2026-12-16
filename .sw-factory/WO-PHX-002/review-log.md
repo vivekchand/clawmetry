@@ -79,3 +79,7 @@ The dependency discovery guard caught the new support-bot requirements file outs
 The security gate also detected newly published GHSA-rfgr-cjwv-66j6 in pre-existing CI-only OpenClaw dependencies: semver 7.8.5. The same-major 7.8.6 patch was published November 2, outside the seven-day cooldown. A narrow override/lock update leaves the OpenClaw and Node pins unchanged. Existing artifact: two npm advisories and one OSV advisory; local post-fix npm audit: zero findings. Installed the exact lock in this isolated worktree, booted its real gateway on loopback18879 with a disposable state/config path, and verified HTTP200 from /ready. Native local Node26 smoke complements the existing remote Node22 boot gate. The disposable gateway was stopped by its verified PID.
 
 Independent four-path CI/security delta approval: SHA-256 5329a7f427912663f1e704e4aa9db1ebabdac897491b25aa13df56b69aecd421. No audit baseline, assertion or gate was weakened.
+
+## Main reconciliation
+
+Upstream183bf6f8d6 independently shipped the same semver7.8.6 resolution. Retained the upstream manifest and exact unchanged lock, removing our redundant bare override and duplicate advisory note. Product and test code remain identical to independently approved de11f471db. Component handoff checklist now reflects already-recorded real model/browser and CI evidence. Release and cloud proof remain open.
