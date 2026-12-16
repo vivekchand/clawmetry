@@ -5554,11 +5554,16 @@ async function loadEvaluators() {
 // functions stay defined below (they're still used by other surfaces like
 // the Overview evaluators strip); only the tab bootstrap changed.
 function loadEvalsTab() {
+  if(window.CMQualityContextChanged)window.CMQualityContextChanged();
   // Detect the redesigned tab shell by its marker attribute — if we land
   // on an older cached template (e.g. cloud pin hasn't rolled yet), fall
   // back to the legacy renderer so the tab still shows something honest.
   var host = document.getElementById('page-evals');
   if (host && host.getAttribute('data-quality-tab') === '1') {
+    var application = typeof _cmIsOtlpRuntime === 'function' && _cmIsOtlpRuntime(_cmRuntimeFilter());
+    ['q-card','q-outcomes','q-spot'].forEach(function(id){var item=document.getElementById(id);if(item)item.hidden=!!application;});
+    var patterns=host.querySelector('.q-below');if(patterns)patterns.hidden=!!application;
+    if(application) { var line=document.getElementById('q-status-line');if(line)line.textContent='Review recorded application work';return; }
     loadQualityTab();
     return;
   }
@@ -12871,7 +12876,7 @@ var _CM_RT_ALL_TABS = ['node-activity','flow','brain','models','tracing','turn-a
 // model/tool/usage metadata stays in those traces; native-runtime screens
 // require a separately verified integration and are not implied by OTLP.
 var _CM_OTLP_CAPS = ['TRACES'];
-var _CM_APP_TABS = {tracing:1, usage:1, inventory:1};
+var _CM_APP_TABS = {tracing:1, usage:1, inventory:1, evals:1};
 function _cmCapsForRuntime(rt) {
   if (_cmIsOtlpRuntime(rt)) return _CM_OTLP_CAPS;
   return _CM_RT_CAPS[rt];
@@ -12887,6 +12892,7 @@ function _cmShownTabsForRuntime(rt) {
   return show;
 }
 function _cmApplyRuntimeTabVisibility() {
+  if(window.CMQualityContextChanged)window.CMQualityContextChanged();
   var rt = (typeof _cmRuntimeFilter === 'function') ? _cmRuntimeFilter() : 'all';
   var customApp = _cmIsOtlpRuntime(rt);
   document.documentElement.classList.toggle('cm-app-workspace', customApp);
@@ -17221,6 +17227,7 @@ function traceShowSpan(spanId) {
     + '<div style="font-weight:700;font-size:14px;color:' + (isErr ? '#f87171' : 'var(--text-primary)') + ';flex:1;min-width:0;word-break:break-word;">' + _traceIcon(s) + ' ' + escHtml(s.name) + '</div>'
     + '</div>'
     + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">' + chips.join('') + '</div>'
+    + '<div class="qw-trace-actions"><button type="button" onclick="CMQuality.fromTrace(\'span\')">Review this work</button><button type="button" onclick="CMQuality.fromTrace(\'trace\')">Review request</button><button type="button" onclick="CMQuality.fromTrace(\'session\')">Review conversation</button><label>Document index <input id="qw-document-index" type="number" min="0" value="0"></label><button type="button" onclick="CMQuality.fromTrace(\'document\')">Review document</button></div>'
     + '<div id="span-tabs-bar" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border-primary);">'
     + _TRACE_SPAN_TABS.map(function(t) { return _traceSpanTabBtn(t, t === window._traceActiveTab); }).join('')
     + '</div>'

@@ -4484,6 +4484,21 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         from clawmetry.asimov.store import physical_ai_events
         return physical_ai_events(self, run_id=run_id, after=after, limit=limit)
 
+    def query_quality_review(self, *, owner_id, node_id, generation, app_id,
+                             operation="capabilities", id=None, cursor=None, limit=50, version=None, format=None,
+                             read_authority=None):
+        """Content-scoped read only. Commands have no generic RPC entry."""
+        from clawmetry.quality_bridge import dispatch
+        from clawmetry.quality_auth import verify_read_scope,AuthorityError
+        try:
+            expected=verify_read_scope(read_authority,self)
+            if expected!=dict(owner_id=owner_id,node_id=node_id,generation=generation):
+                raise AuthorityError("This quality request belongs to another ownership generation.")
+        except AuthorityError as exc:
+            return {"status":403,"data":{"message":str(exc)}}
+        return dispatch(self, operation, dict(app_id=app_id,id=id,cursor=cursor,limit=limit,version=version,format=format),
+            read=True,scope=read_authority)
+
     def robotics_runs(self, *, limit=50, before_ns=None, before_run_id=None) -> dict:
         return self.robotics_query("runs", {"limit": limit, "before_ns": before_ns,
                                             "before_run_id": before_run_id})

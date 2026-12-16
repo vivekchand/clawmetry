@@ -288,6 +288,15 @@ def _coerce_args(shape: str, raw: dict) -> dict:
             "until":      raw.get("until"),
             "limit":      _safe_int(raw.get("limit"), default=200, lo=1, hi=2000),
         }
+    if shape == "quality_review":
+        from clawmetry.quality_bridge import READS
+        if not isinstance(raw.get("operation","capabilities"),str) or raw.get("operation","capabilities") not in READS:
+            raise ValueError("Quality review only supports declared reads.")
+        for key in ("owner_id","node_id","generation","app_id"):
+            if not isinstance(raw.get(key),str) or not 1<=len(raw[key])<=256:
+                raise ValueError("Choose the quality owner, node, generation and application.")
+        return {key:raw.get(key) for key in ("owner_id","node_id","generation","app_id","id","cursor","version","format")} | {
+            "operation":raw.get("operation","capabilities"),"limit":_safe_int(raw.get("limit"),default=50,lo=1,hi=100)}
     if shape == "application_history":
         # The store validates semantic bounds. Keep coercion transport-neutral.
         for required in ("agent_type", "since_ms", "until_ms"):
@@ -466,7 +475,7 @@ def _dispatch(shape: str, args: dict) -> dict:
     store = _store()
     if shape == "health":
         body = store.health()
-    elif shape in ("application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events", "replay_events"):
+    elif shape in ("quality_review", "application_history", "agent_graph", "transcript_page", "similar_sessions", "investigation", "activity", "error_groups", "session_catalog", "robotics_runs", "robotics_events", "robotics_incidents", "physical_ai_runs", "physical_ai_events", "replay_events"):
         # These return a dict directly (nodes/edges/count for agent_graph,
         # rows/has_more/next_before_ts for transcript_page), not a list, so
         # pass them through like health rather than wrapping in {"rows": ...}.
@@ -796,6 +805,17 @@ def http_query():
     """
     body = request.get_json(silent=True) or {}
     shape = body.get("shape")
+    if shape == "quality_review":
+        from clawmetry.quality_auth import browser_context, AuthorityError
+        from clawmetry.quality_bridge import daemon_request
+        try:
+            args=_coerce_args(shape,body.get("args") or {})
+            context=browser_context(request)
+            scope={key:args.pop(key) for key in ("owner_id","node_id","generation")}
+            operation=args.pop("operation")
+            return jsonify(daemon_request(operation,args,context,read=True,scope=scope))
+        except (AuthorityError,ValueError) as exc:
+            return jsonify({"message":str(exc)}),403
     if shape not in _SHAPES:
         return jsonify({"error": f"unknown shape: {shape!r}",
                         "allowed_shapes": sorted(_SHAPES.keys())}), 400
@@ -1066,6 +1086,7 @@ _DAEMON_METHODS = frozenset({
     # Powers /api/local/traces + the cloud relay query.traces shape.
     "query_traces",
     "query_application_history",
+    "query_quality_review",
     # Foreign OTLP / OpenLLMetry apps (#2822 stamps agent_type from
     # service.name): a single GROUP BY agent_type rollup so the runtime
     # switcher + Agent Inventory surface a bring-your-own-agent app that only
@@ -1456,7 +1477,7 @@ def http_local_method(method: str):
     # keep in step with the private package's own ``OPERATIONS``, and a read
     # added there but not here was served without the daemon's private token.
     # A prefix fails closed: a new trace operation is gated the day it exists.
-    if method in {"query_node_activity", "query_node_activity_live", "set_node_activity_preferences", "review_node_activity_event",
+    if method in {"query_quality_review", "query_node_activity", "query_node_activity_live", "set_node_activity_preferences", "review_node_activity_event",
                   "query_asimov_runs", "query_asimov_events", "query_physical_ai_runs", "query_physical_ai_events",
                   # Custom run writes: the ingest routes own authentication
                   # and the entitlement gate, so this RPC must not be a way

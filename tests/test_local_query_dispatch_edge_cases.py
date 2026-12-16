@@ -97,6 +97,8 @@ def test_known_shapes_are_exactly_the_allowlist(lq_app):
                                # Scoped evidence and private robotics stay on the encrypted relay.
                                "incidents", "investigation", "activity",
                                "error_groups", "session_catalog",
+                                   # Owner-scoped quality reads use encrypted content authority.
+                                   "quality_review",
                                # Free physical agent evidence uses the same
                                # encrypted read-only relay, without controls.
                                "physical_ai_runs", "physical_ai_events",

@@ -167,6 +167,7 @@ def test_committed_doc_matches_generator():
 # Pinned on purpose: changing a method's trust class is a privacy decision
 # and must be made twice (registry + here), never as a drive-by.
 EXPECTED_TRUST = {
+    "quality_review": "e2e",
     "error_groups": "e2e",
     "session_catalog": "e2e",
     "activity": "e2e",

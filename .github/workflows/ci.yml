@@ -1108,6 +1108,14 @@ jobs:
           tests/test_quality_signals_contract.py tests/test_quality_tool_correlation.py
           -q --tb=short
 
+      - name: Quality OS-owner authority and daemon transport (native)
+        timeout-minutes: 3
+        run: >-
+          python3 -m pytest --noconftest
+          tests/test_quality_authority.py
+          tests/test_quality_pro_consumer.py
+          -q --tb=short
+
       - name: Pairing audit write retries (owned store)
         timeout-minutes: 2
         run: >-
@@ -1990,6 +1998,8 @@ jobs:
           # Node 20 accepts concatenated gzip, unlike browsers and WHATWG.
           # Fixed upstream: nodejs/node#58247; test the browser contract.
           node-version: "24.22.2"
+      - name: Require native browser crypto runtime
+        run: node -e "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)"
       - name: Run the OTLP receiver suite
         run: |
           python3 -m pytest \
@@ -1999,6 +2009,9 @@ jobs:
             tests/test_openinference_fidelity.py \
             tests/test_openinference_storage.py \
             tests/test_support_bot.py \
+            tests/test_quality_protocol.py \
+            tests/test_quality_protocol_browser.py \
+            tests/test_quality_sync.py \
             tests/test_otlp_logs.py \
             tests/test_genai_cache_semconv.py \
             tests/test_otlp_metrics_edge_cases.py \
@@ -2345,6 +2358,7 @@ jobs:
             tests/test_e2e_oss_all_tabs.py \
             tests/test_archive_compression_browser.py \
             tests/test_assistant_evidence_browser.py \
+            tests/test_quality_workspace_browser.py \
             tests/test_node_activity_browser.py \
             tests/test_trial_offer_browser.py \
             tests/test_tracing_responsive.py \

@@ -9461,6 +9461,17 @@ def main() -> None:
         ),
     )
 
+    p_quality = sub.add_parser("quality", help="Open verified local quality authoring")
+    p_quality.add_argument("--url", default="http://127.0.0.1:8900")
+    def _quality_link(args):
+        from clawmetry.quality_auth import bootstrap_url, AuthorityError
+        try:
+            print(bootstrap_url(args.url,refresh=True))
+        except (AuthorityError, OSError, ValueError) as exc:
+            print("Local quality authoring is unavailable. " + str(exc))
+            raise SystemExit(1)
+    p_quality.set_defaults(func=_quality_link)
+
     # maintenance: explicit, operator-run store upkeep (REQ-OBS-OTG-001).
     p_maint = sub.add_parser(
         "maintenance",
@@ -9823,6 +9834,11 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         parser.print_help()
         sys.exit(0)
+
+    # --sample: load synthetic sessions instead of the user's own, so a fresh
+    if len(sys.argv)>1 and sys.argv[1]=="quality":
+        _quality_link(parser.parse_args())
+        return
 
     # --sample: load synthetic sessions instead of the user's own, so a fresh
     # install on a machine with no agent history is never an empty product.

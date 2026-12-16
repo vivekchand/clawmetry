@@ -1,0 +1,117 @@
+<!--lint disable strong-marker-->
+
+# Review Log: WO-PHX-003
+
+**Work Order:** WO-PHX-003 — Trace feedback and versioned datasets
+**Initialized At (UTC):** 2026-12-15T23:38:21Z
+
+This file records review and verification rounds. Append new rounds; do not overwrite prior rounds.
+
+---
+
+## Round 1
+
+### Requirements Alignment
+
+**Blocking:**
+
+- Initial independent engine audit reproduced stale preview disclosure after policy tightening/source deletion, trace-only lineage, sibling-document capture, CSV row-error gaps and unbounded dataset snapshot accounting. Candidate was not approved.
+
+**Advisory:**
+
+### Blueprint Alignment
+
+**Blocking:**
+
+**Advisory:**
+
+### Architecture And Conventions
+
+**Blocking:**
+
+**Advisory:**
+
+### Tests And Build
+
+**Commands run:**
+
+- Independent OSS authority and query contracts: 66 passed, one native-Windows ACL test skipped on macOS, 9.69 seconds.
+- Private engine integration and lifecycle suite: 43 passed, 10.08 seconds, against isolated real DuckDB and new OSS/Pro paths.
+- Public installed-Pro consumer API suite: three passed, 3.06 seconds, using actual daemon HTTP and plugin persistence. Ordinary OSS without the optional package explicitly skips these consumer tests; private wheel CI must assert plugin and entitlement readiness first.
+- Public AC traceability: 525/593 covered, 68 legacy uncovered, ratchet unchanged.
+
+**Blocking:**
+
+**Advisory:**
+
+### User-Facing Verification
+
+**Skipped:** no. Separate UI agent is exercising served local forms; hosted/operator/release evidence remains a delivery gate.
+
+**Evidence:**
+
+**Blocking:**
+
+- Candidate fixes add full-policy preview invalidation, exact span references, selected-document capture, row-specific CSV validation, 100 distinct datasets, 10,000 dataset snapshots, 10,000 example revisions and 1,000,000 materialized membership references. Independent recheck pending.
+- Accepted erasure remains pending through the server-owned managed-read quarantine. Native Windows execution, encrypted hosted reads, exact candidate CI and served artifact evidence remain required.
+
+**Advisory:**
+
+### Security, Privacy, And Data Safety
+
+**Skipped:** no. Security and privacy were independently reviewed; findings and gates are recorded below.
+
+**Blocking:**
+
+**Advisory:**
+
+### Round 1 Verdict
+
+- Total blocking: initial audit findings fixed with regression guards; independent recheck pending.
+- Total advisory: delivery evidence incomplete.
+- Files reviewed: OSS quality authority/transport partition and private quality engine, with separate UI/remote read review.
+- **Verdict:** CHANGES_REQUESTED (not an exact-candidate approval).
+
+---
+
+<!-- Subsequent rounds: copy the structure above and increment the round number. -->
+
+## Round 2: private implementation review
+
+Independent review approved the seven-file private engine candidate at staged binary diff SHA-256 `9448a8f60a825c224b912a25426c639e370e56d8e4bc754aec39fbfd700468df`. The independent run passed 54 tests in 13.84 seconds, including the same public installed-plugin consumer suite. All initial findings and the subsequently reproduced cross-generation document-cache bypass have regression guards and were independently rechecked.
+
+The engine reuses the bounded shared span decoder. A real retained support request was captured through the authenticated served API after collector restart; its explicit version-two JSONL export preserved the exact original question, observed retrieval result and documents with no omissions. This is API persistence evidence; browser evidence is separately reviewed.
+
+Verdict: **APPROVED for private implementation code only**. Dedicated private CI must still pin the exact OSS candidate and assert the installed plugin and entitlement before running the public consumer suite. Native Windows authority execution, hosted read/lease verification, exact integrated CI, package/release checks and parent parity completion remain open.
+
+## Frontend candidate verification
+
+The frontend partition uses the existing Evals and trace-inspector surfaces. The browser component test uses explicit API unit fixtures. At 390px and 1280px it physically submits bootstrap, scoped dataset and example forms, checks stable retry keys after an interrupted response, keeps the failed draft, reviews permanent erasure, refuses unchecked confirmation, submits exactly once, renders hostile HTML as text, checks page width, and clears content on the expiry hook. Two parametrized tests pass. JavaScript syntax and diff checks pass. The English checker reports 4920 extracted messages and zero findings; this is its mechanical subset.
+
+Actual operator evidence is separate at `/private/tmp/clawmetry-quality-lab-20261216/evidence/`. It uses a real owner bootstrap, installed Pro, private daemon transport, DuckDB, and support trace `26902df840f517391d723a1d7e60b455`. Real UI actions bind the selected source, create configurations and finite scored/labelled feedback, preview and capture retrieval evidence, preview and import an operator-authored example, and export dataset version 4 with regression and safety splits. Browser page errors and page overflow are zero. Earlier retries left two operator test datasets and duplicate configuration/verdict records in this isolated lab. They are test actions, not product seed data.
+
+The capture export exposed an input fidelity gap in the current Pro source decoder: raw retrieval input was omitted while observed JSON output and documents survived. The backend owner has the exact export evidence and is correcting this before any full-fidelity claim. The first OSS increment's decoder and mobile split fixes still require root integration into this worktree. The desktop-to-mobile resize screenshot also showed existing global navigation occlusion, so a fresh mobile context check remains required. Hosted read integration, independent implementation review, release and live verification remain open.
+
+Fresh mobile-context follow-up passed at width 390: the actual served UI opened the selected application dataset and physically selected retained version 2. The sidebar stayed closed, controls were usable, document width equaled viewport width (390), and page errors were empty. Screenshot: `quality-real-fresh-mobile-v2-viewport.png` in the same evidence directory. The earlier resized desktop sidebar occlusion does not occur in a fresh mobile context.
+
+## UI review correction candidate
+
+The four requested UI blockers are corrected. Full context includes global runtime, local/hosted mode, node, account, and the scoped encryption key. Context changes clear drafts and rendered content, invalidate captured controls, cancel pending consumers, and suppress old completions. Runtime visibility and Evals entry notify the context hook. Hosted node/account/key transitions must also call `CMQualityContextChanged`; focus, storage, change, and visibility notifications check the same boundary. Every request revalidates the full captured context before rendering. Local fetch and JSON decoding have a 15-second deadline. Hosted reads receive the same AbortSignal so timeout and context reset cancel their consumers. Uncertain mutations retain the draft and idempotency key.
+
+Conversation handoff uses the ordered explicit aliases and valid scalar provenance. Malformed, withheld, empty, oversized and derived compatibility values cannot shadow valid explicit evidence. Dataset, configuration, feedback, example, and revision continuations remove consumed controls and advance cursors. Configuration continuation also updates verdict choices.
+
+The component browser suite now passes 23 cases in 6.53 seconds. It includes twelve scope-switch cases across pending GET, preview, and mutation requests; local timeout with a stable retry key; hosted timeout/context cancellation with actual aborted signals; three-page datasets/configurations/feedback; and five conversation evidence cases. The original desktop/mobile form tests remain green. JavaScript syntax, diff checks, and the English checker pass.
+
+Localized regression mutation proofs independently removed context invalidation (one failure), bounded requests (one failure), explicit conversation selection (four failures, one pass), and pagination advancement (one failure). These process-local source substitutions did not modify the working tree. They are focused guard proofs, not a replay of the unretained f36655d reviewer snapshot. Logs are `/private/tmp/quality-ui-{scope,deadline,identity,pagination}-mutation.txt`; the green log is `/private/tmp/quality-ui-review-regressions.txt`.
+
+The backend owner supplied actual follow-up evidence in `quality-real-decoder-proof.json` and `quality-real-decoder-version2.jsonl`. Reading that evidence confirms the exact retrieval question, observed output, and documents survived source capture and export on trace `26902df840f517391d723a1d7e60b455`, with no preview omissions. This resolves the recorded backend decoder gap. It does not replace independent UI review or hosted/release verification.
+
+## Independent component approvals
+
+The local authority partition was independently approved at 810f0a7840a0311779d13a4821420f49af78eae2507101625a9dcc048e991b10. The private implementation and subsequent explicit-zero expiry correction were approved separately; the actual installed-wheel run passed 58 engine/consumer tests without checkout shadowing.
+
+Independent corrected UI review approved frozen main JS 945cbc7ba1448283a35babf1446aa1c998ad3d0bd43dae366ac91d405612176a and all six component files, with 23 independently passing browser cases. A subsequent timing-only correction gives hosted reads the reviewed 75-second transport deadline while local requests remain 15 seconds; the independently reviewed final JS is 90bfe4033fa08533add920fb5586b4f11479d0e28370099128666359f2b7c233. Context cancellation remains immediate.
+
+The portable encrypted-read foundation has separate independent approval recorded in WO-PHX-004. Public record/AC/module-map/CI annotation scope approval is 53830358959f7fc1ca647e264efecc54ff88745e3ef74e10223506b5acc2a3fe. The quality generic-dispatch golden remains a denial with HTTP403; independent golden metadata approval is ac3f209e99f9a504dc17641d85e5b029f9077137ae90d1200e277f172fd41e64.
+
+Verdict: APPROVED for these component candidates. Integrated exact-candidate CI, native Windows, hosted bridge, publishing and served verification remain open. No parent parity completion is implied.

@@ -33,6 +33,10 @@ REGEN = os.environ.get("CLAWMETRY_REGEN_GOLDENS") == "1"
 
 # Fixed args per live method (deterministic dispatch inputs).
 DISPATCH_ARGS = {
+    # Generic dispatch has no process-local read proof. Its golden must stay a
+    # denial even when selectors happen to name an otherwise valid workspace.
+    "quality_review": {"owner_id": "owner+golden", "node_id": "node+golden",
+                       "generation": "generation+golden", "app_id": "app+golden"},
     "error_groups": {},
     "session_catalog": {"node_id": "agent+golden", "limit": 2},
     "activity": {"node_id": "agent+golden", "limit": 2},
