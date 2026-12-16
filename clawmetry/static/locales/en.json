@@ -1138,7 +1138,7 @@
   "quality.status_no_runs": "No runs yet this week",
   "quality.status_prefix_off": "Grading from signals · ",
   "quality.status_prefix_on": "Grading on · ",
-  "quality.store_unavailable": "This view needs your local session history. No history is available here.",
+  "quality.store_unavailable": "Session grade history is unavailable in this view. Open the review workspace below for application feedback and datasets.",
   "quality.subline_loading": "Reading your agent's recent work.",
   "quality.subtitle_period": "this week",
   "quality.threshold_prefix": "Flagged above",
