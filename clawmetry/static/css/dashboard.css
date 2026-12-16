@@ -4488,6 +4488,17 @@ html.cm-app-workspace #anomaly-engine-banner,
 html.cm-app-workspace #alerts-bell-btn,
 html.cm-app-workspace #cm-waiting-strip-bar { display: none !important; }
 
+/* Preserve the operation picker when the inspector cannot fit beside it. */
+#trace-split {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,520px);gap:10px;align-items:stretch;}
+#trace-left, #trace-span-pane {min-width:0;min-height:340px;max-width:100%;}
+#span-tab-content input {min-width:0;}
+@media (max-width:900px) {
+  #trace-split {grid-template-columns:minmax(0,1fr);}
+  #trace-left, #trace-span-pane {min-height:0;}
+  #trace-treegantt {min-width:640px;}
+  #trace-left .trace-row, #span-tabs-bar button {min-height:44px;}
+}
+
 /* Dated application investigations share the existing Tracing canvas. */
 .app-history-toolbar {display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px;}
 .app-history-toolbar [role="group"] {display:flex;gap:5px;}

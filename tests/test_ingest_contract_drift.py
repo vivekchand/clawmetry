@@ -19,6 +19,8 @@ pricing cached tokens as free.
 from __future__ import annotations
 
 import pathlib
+import ast
+from functools import lru_cache
 import subprocess
 import sys
 
@@ -91,8 +93,32 @@ def test_declared_response_codes_are_the_ones_we_return():
 
 # ── the GenAI list is checked against the mapper ────────────────────────
 
-def _mapper_source() -> str:
-    return (ROOT / "dashboard.py").read_text()
+@lru_cache(maxsize=4)
+def _mapper_source(entry_source=None) -> str:
+    source = (ROOT / "dashboard.py").read_text() if entry_source is None else entry_source
+    mapper = next(node for node in ast.parse(source).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_otel_to_row")
+    # Follow the extracted projector only when the receiver actually calls
+    # that imported function. An unused import cannot establish support.
+    projectors = {name.asname or name.name for node in ast.walk(mapper)
+                  if isinstance(node, ast.ImportFrom) and node.module == "clawmetry.openinference"
+                  for name in node.names if name.name == "project"}
+    calls = {node.func.id for node in ast.walk(mapper)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    if projectors & calls:
+        source += "\n" + (ROOT / "clawmetry" / "openinference.py").read_text()
+    return source
+
+
+def test_mapper_guard_follows_only_the_called_projection_module():
+    unused = ('def _otel_to_row(span, resource):\n'
+              '    from clawmetry.openinference import project as mapping\n'
+              '    return {}\n')
+    called = unused.replace('return {}', 'return mapping({}, resource)')
+    name = '"gen_ai.usage.total_tokens"'
+    assert name not in _mapper_source(unused)
+    assert name in _mapper_source(called)
+    assert name not in _mapper_source(unused.replace('return {}', '# mapping({}, resource)\n    return {}'))
 
 
 @pytest.mark.parametrize("attr", [a for a, _ in __import__(
@@ -106,8 +132,8 @@ def test_every_attribute_declared_read_is_named_in_the_mapper(attr):
     we did not implement, and cached tokens were priced as free (#5685).
     """
     assert f'"{attr}"' in _mapper_source(), (
-        f"the ingest contract says we read {attr}, but dashboard.py never "
-        "names it. Either wire it up, or move it to GENAI_NOT_READ -- "
+        f"the ingest contract says we read {attr}, but the receiver and its called projector never "
+        "name it. Either wire it up, or move it to GENAI_NOT_READ -- "
         "advertising an attribute we ignore is how cached tokens came to "
         "be priced as free."
     )

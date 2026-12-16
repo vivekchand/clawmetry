@@ -1651,6 +1651,10 @@ _DDL = [
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS conversation_source VARCHAR",
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS custom_operation BLOB",
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS custom_operation_bytes INTEGER",
+    # Optional scalar/source evidence. Legacy rows remain explicitly unknown;
+    # upgrading does not decompress or rewrite historical attribute blobs.
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS semantic_kind VARCHAR",
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS source_metadata BLOB",
     """CREATE TABLE IF NOT EXISTS application_costs_apps (
         app_id VARCHAR PRIMARY KEY, service_name VARCHAR, namespace VARCHAR,
         activated_ms BIGINT NOT NULL, revision BIGINT NOT NULL
@@ -11341,6 +11345,10 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         rows: dict[str, tuple[list[Any], dict[str, Any], str]] = {}
         for span in spans:
             try:
+                if isinstance(span, dict) and span.get("source_metadata") is not None:
+                    from clawmetry.openinference import bounded_source_metadata
+                    span = dict(span)
+                    span["source_metadata"] = bounded_source_metadata(span["source_metadata"])
                 from clawmetry import application_accounting as _accounting
                 companion = span.get(_accounting.KEY) if isinstance(span, dict) else None
                 if companion is not None:
@@ -11363,6 +11371,8 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             # Keep the legacy hash for rows with no new conversation evidence.
             # Native replay must not rewrite millions of unchanged spans.
             hash_fields = params[:31] if params[29] is not None else params[:29]
+            if params[34] is not None or params[35] is not None:
+                hash_fields = hash_fields + [params[34], params[35]]
             if companion is not None:
                 hash_fields = hash_fields + [_accounting.capture_digest(companion)]
             rows[str(params[0])] = (params, span, _content_hash(hash_fields))
@@ -11486,7 +11496,8 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                     tokens_input, tokens_output,
                     input, output, attributes, events, links,
                     ts, conversation_id, conversation_source,
-                    custom_operation, custom_operation_bytes, created_at, content_hash
+                    custom_operation, custom_operation_bytes, created_at,
+                    semantic_kind, source_metadata, content_hash
                 ) VALUES (?, ?, ?, ?, ?,
                           ?, ?, ?, ?, ?,
                           ?, ?, ?,
@@ -11494,7 +11505,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                           ?, ?, ?, ?,
                           ?, ?,
                           ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?, ?, ?)
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, to_write)
             app_rows = {}
             for row in to_write:
@@ -12200,7 +12211,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         canonical query).
 
         BLOB columns (``input``, ``output``, ``attributes``, ``events``,
-        ``links``) are decoded back to JSON dict/list where the stored
+        ``links``, ``source_metadata``) are decoded back to JSON dict/list where the stored
         bytes parse, plain str when they don't, ``None`` when empty.
         """
         clauses: list[str] = []
@@ -12238,7 +12249,10 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                    model, tool_name, cost_usd, token_count,
                    tokens_input, tokens_output,
                    input, output, attributes, events, links,
-                   ts
+                   ts, semantic_kind,
+                   CASE WHEN OCTET_LENGTH(source_metadata) <= 65536
+                        THEN source_metadata ELSE NULL END,
+                   OCTET_LENGTH(source_metadata) > 65536
             FROM spans
             {where}
             ORDER BY start_ts DESC, span_id DESC
@@ -12253,18 +12267,24 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             "model", "tool_name", "cost_usd", "token_count",
             "tokens_input", "tokens_output",
             "input", "output", "attributes", "events", "links",
-            "ts",
+            "ts", "semantic_kind", "source_metadata", "source_metadata_limited",
         ]
-        blob_cols = ("input", "output", "attributes", "events", "links")
+        blob_cols = ("input", "output", "attributes", "events", "links", "source_metadata")
         out: list[dict[str, Any]] = []
         for r in self._fetch(sql, params):
             d = dict(zip(cols, r))
+            if d.pop("source_metadata_limited", False):
+                d["source_metadata"] = "[Unavailable: exceeds history content limit]"
             for c in blob_cols:
                 raw = d.get(c)
                 if raw is None:
                     continue
                 try:
-                    raw = _ccr.maybe_decompress(raw)
+                    raw = (_ccr.maybe_decompress(raw, max_bytes=65536)
+                           if c == "source_metadata" else _ccr.maybe_decompress(raw))
+                    if raw is None:
+                        d[c] = "[Unavailable: exceeds history content limit]"
+                        continue
                     text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
                     try:
                         d[c] = json.loads(text)
@@ -22258,10 +22278,11 @@ def _session_content_parts(session: dict[str, Any]) -> list[Any]:
 
 
 def _span_row(span: dict[str, Any]) -> list[Any]:
-    """Validate + coerce one OTel-shaped span dict into the 30-column spans
+    """Validate + coerce one OTel-shaped span dict into the spans parameter
     row (the ``ingest_span`` docstring documents the accepted shape). Raises
     ValueError on missing span_id/trace_id/name/start_ts, same as the old
     inline ``ingest_span`` body this was extracted from."""
+    from clawmetry.openinference import bounded_source_metadata
     span_id = span.get("span_id")
     if not span_id:
         raise ValueError("span must include 'span_id'")
@@ -22349,7 +22370,16 @@ def _span_row(span: dict[str, Any]) -> list[Any]:
         *_span_conversation(span),
         *_span_operation(span),
         int(time.time() * 1000),
+        _span_semantic_kind(span.get("semantic_kind")),
+        _to_blob(bounded_source_metadata(span.get("source_metadata"))),
     ]
+
+
+def _span_semantic_kind(value):
+    """Only a bounded semantic enum can enter header-only read paths."""
+    allowed = {"agent", "chain", "llm", "tool", "retrieval", "embedding",
+               "reranker", "guardrail", "evaluator"}
+    return value if isinstance(value, str) and value in allowed else None
 
 
 def _span_conversation(span):

@@ -11,8 +11,8 @@ MAX_TRACE_JSON_BYTES = 2 * 1024 * 1024
 FIELDS = ('span_id','trace_id','parent_span_id','agent_type','agent_id','node_id',
           'session_id','service_name','name','kind','status_code','status_message',
           'status','start_ts','end_ts','duration_ms','duration_ns','model','tool_name',
-          'cost_usd','token_count','tokens_input','tokens_output')
-BLOBS = ('input','output','attributes','events','links')
+          'cost_usd','token_count','tokens_input','tokens_output','semantic_kind')
+BLOBS = ('input','output','attributes','events','links','source_metadata')
 
 
 def capture_locked(conn, changes):
@@ -45,6 +45,7 @@ def capture_locked(conn, changes):
 def decode(captures):
     """Decode capped compressed columns outside the writer boundary."""
     from clawmetry import ccr
+    from clawmetry.application_history import decode_span_content
     result=[]
     keys=FIELDS+BLOBS+tuple(key+'_limited' for key in BLOBS)
     for captured in captures:
@@ -70,7 +71,7 @@ def decode(captures):
                 decoded=ccr.maybe_decompress(value,max_bytes=MAX_FIELD_BYTES)
                 limited=bool(span.pop(field+'_limited')) or (value is not None and decoded is None)
                 try:
-                    parsed=json.loads(decoded) if decoded else None
+                    parsed=decode_span_content(decoded,allow_text=field in ('input','output'))
                     # Enforce an incremental encoded budget before retaining each
                     # expanded field, not after allocating the whole trace JSON.
                     size=len(json.dumps(parsed,ensure_ascii=True,allow_nan=False).encode())

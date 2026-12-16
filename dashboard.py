@@ -4035,7 +4035,16 @@ def _otel_attr_value(val):
     if val.HasField("int_value"):
         return val.int_value
     if val.HasField("double_value"):
-        return val.double_value
+        import math
+        number = val.double_value
+        # Bare NaN/Infinity break browser JSON.parse. Retain the ProtoJSON
+        # spelling in a diagnostic object so persisted identity readers cannot
+        # mistake an invalid double for a genuine sender string named "NaN".
+        # This shared decoder also covers event/link/resource/scope evidence.
+        if not math.isfinite(number):
+            spelling = "NaN" if math.isnan(number) else "Infinity" if number > 0 else "-Infinity"
+            return {"clawmetry.otel.nonfinite_double": spelling}
+        return number
     if val.HasField("bool_value"):
         return val.bool_value
     return str(val)
@@ -4589,7 +4598,7 @@ def _hex(b):
         return ""
 
 
-def _otel_to_row(span, resource_attrs, classification=None):
+def _otel_to_row(span, resource_attrs, classification=None, source_metadata=None):
     """Translate one OTel proto Span (plus its resource attributes) to the
     dict shape :func:`clawmetry.local_store.LocalStore.ingest_span` expects.
 
@@ -4645,6 +4654,19 @@ def _otel_to_row(span, resource_attrs, classification=None):
     for attr in span.attributes:
         attrs[attr.key] = _otel_attr_value(attr.value)
 
+    # Preserve diagnostic evidence while keeping every typed identity/profile
+    # fallback on the original valid value space. Container diagnostics remain
+    # distinguishable after persistence and legacy conversation backfill.
+    raw_attrs, raw_resource_attrs = attrs, resource_attrs
+    def projection_attributes(values):
+        return {key: value for key, value in values.items() if not (
+            isinstance(value, dict) and set(value) == {"clawmetry.otel.nonfinite_double"})}
+    attrs = projection_attributes(attrs)
+    resource_attrs = projection_attributes(resource_attrs)
+
+    from clawmetry.openinference import project as _oi_project, bounded_source_metadata
+    _semantic = _oi_project(attrs, resource_attrs)
+
     # deployment.environment is a RESOURCE attribute (deployment.environment
     # .name since semconv 1.27; the bare key before that), so it used to be
     # dropped with the rest of the resource. Keep it on the span's attribute
@@ -4689,13 +4711,8 @@ def _otel_to_row(span, resource_attrs, classification=None):
         return None
 
     def _pick_int(*keys):
-        v = _pick(*keys)
-        if v is None:
-            return None
-        try:
-            return int(v)
-        except (TypeError, ValueError):
-            return None
+        from clawmetry.openinference import first
+        return first(attrs, resource_attrs, keys, numeric=True, count=True)
 
     def _pick_float(*keys):
         v = _pick(*keys)
@@ -4706,12 +4723,10 @@ def _otel_to_row(span, resource_attrs, classification=None):
         except (TypeError, ValueError):
             return None
 
-    model = _pick("gen_ai.request.model", "gen_ai.response.model", "llm.model", "model")
-    tokens_input = _pick_int("gen_ai.usage.input_tokens", "llm.usage.prompt_tokens", "input_tokens")
-    tokens_output = _pick_int("gen_ai.usage.output_tokens", "llm.usage.completion_tokens", "output_tokens")
-    token_count = _pick_int("gen_ai.usage.total_tokens", "llm.usage.total_tokens", "total_tokens")
-    if token_count is None and (tokens_input or tokens_output):
-        token_count = (tokens_input or 0) + (tokens_output or 0)
+    model = _semantic["model"]
+    tokens_input = _semantic["tokens_input"]
+    tokens_output = _semantic["tokens_output"]
+    token_count = _semantic["token_count"]
     # Prompt-cache tokens (OTel GenAI semconv + Anthropic convention). Not
     # stored as typed columns — they ride the attributes blob — but read here
     # so the derived cost below is cache-aware (matches the #2049 event path).
@@ -4732,15 +4747,19 @@ def _otel_to_row(span, resource_attrs, classification=None):
     #
     # ``_pick`` takes the first non-None, so a span carrying both forms is
     # counted once and nothing double-counts.
-    cache_read = _pick_int("gen_ai.usage.cache_read.input_tokens",
+    cache_read = _semantic["cache_read"]
+    if cache_read is None:
+        cache_read = _pick_int("gen_ai.usage.cache_read.input_tokens",
                            "gen_ai.usage.cache_read_input_tokens", "cache_read_input_tokens",
                            *(_al.get("cache_read") or ())) or 0
-    cache_write = _pick_int("gen_ai.usage.cache_creation.input_tokens",
+    cache_write = _semantic["cache_write"]
+    if cache_write is None:
+        cache_write = _pick_int("gen_ai.usage.cache_creation.input_tokens",
                             "gen_ai.usage.cache_creation_input_tokens", "cache_creation_input_tokens",
                             *(_al.get("cache_write") or ())) or 0
     # Provider: OTel GenAI semconv renamed gen_ai.system -> gen_ai.provider.name.
-    provider = _pick("gen_ai.provider.name", "gen_ai.system", "llm.provider", "provider") or ""
-    cost_usd = _pick_float("gen_ai.usage.cost_usd", "llm.usage.cost", "cost_usd")
+    provider = _semantic["provider"] or ""
+    cost_usd = _semantic["cost_usd"]
     # Cost is NOT an OTel-standard span attribute, so GenAI emitters (MLflow's
     # OpenClaw plugin, raw OpenAI/Anthropic auto-trace, …) ship token-only spans
     # that would read as $0 in our usage/cost views. Derive it the same way the
@@ -4763,8 +4782,7 @@ def _otel_to_row(span, resource_attrs, classification=None):
         except Exception:
             pass
     # tool.name: OTel GenAI semconv uses gen_ai.tool.name on execute_tool spans.
-    tool_name = _pick("gen_ai.tool.name", "tool.name", "code.function",
-                      *(_al.get("tool_name") or ()))
+    tool_name = _semantic["tool_name"] or _pick(*(_al.get("tool_name") or ()))
     # session/conversation: semconv uses gen_ai.conversation.id.
     #
     # REQ-OBS-OTR-001 (AC-OBS-OTR-001.3): OpenLLMetry's LangGraph
@@ -4944,14 +4962,8 @@ def _otel_to_row(span, resource_attrs, classification=None):
                 break
         return out_msgs or None
 
-    input_val = (attrs.get("gen_ai.input.messages") or attrs.get("gen_ai.prompt")
-                 or attrs.get("llm.prompts") or attrs.get("input"))
-    if input_val is None:
-        input_val = _assemble_indexed("gen_ai.prompt")
-    output_val = (attrs.get("gen_ai.output.messages") or attrs.get("gen_ai.completion")
-                  or attrs.get("llm.completions") or attrs.get("output"))
-    if output_val is None:
-        output_val = _assemble_indexed("gen_ai.completion")
+    input_val = _semantic["input"]
+    output_val = _semantic["output"]
 
     # AC-OBS-OTG-001.9: the operator's content profile, applied before the
     # row reaches the store (clawmetry/otlp_content.py).
@@ -4968,6 +4980,8 @@ def _otel_to_row(span, resource_attrs, classification=None):
         "service_name": service_name,
         "name": span.name,
         "kind": kind_name,
+        "semantic_kind": _semantic["semantic_kind"],
+        "source_metadata": bounded_source_metadata(source_metadata if source_metadata is not None else {"resource": raw_resource_attrs}),
         "status_code": status_code_name,
         "status_message": status_message,
         "status": status_code_name,
@@ -4983,7 +4997,7 @@ def _otel_to_row(span, resource_attrs, classification=None):
         "tokens_output": tokens_output,
         "input": input_val,
         "output": output_val,
-        "attributes": attrs,
+        "attributes": {**raw_attrs, **attrs},
         "events": events,
         "links": links,
     })
@@ -5104,6 +5118,14 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
         _apply_ingest_routing(resource_attrs, runtime, env)
 
         for scope_spans in resource_spans.scope_spans:
+            from clawmetry.openinference import bounded_source_metadata
+            _source_scope = getattr(scope_spans, "scope", None)
+            _source_metadata = bounded_source_metadata({"resource": resource_attrs,
+                "scope": {"name": getattr(_source_scope, "name", ""),
+                    "version": getattr(_source_scope, "version", ""),
+                    "attributes": {a.key: _otel_attr_value(a.value) for a in getattr(_source_scope, "attributes", ())}},
+                "resource_schema": getattr(resource_spans, "schema_url", ""),
+                "scope_schema": getattr(scope_spans, "schema_url", "")})
             _is_litellm = _gw_litellm.is_litellm_telemetry(
                 getattr(getattr(scope_spans, "scope", None), "name", ""),
                 resource_attrs,
@@ -5125,6 +5147,8 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
                 ts = time.time()
                 _result["received"] += 1
                 _source_scope = getattr(scope_spans, "scope", None)
+                from clawmetry.openinference import project as _oi_project, first as _oi_first
+                _tile_projection = _oi_project(attrs, resource_attrs, include_content=False)
                 _classification, _operation = None, None
                 try:
                     if _application_version == "unsupported":
@@ -5178,22 +5202,22 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
                 # operation on ``gen_ai.operation.name`` (chat / text_completion
                 # / generate_content). Without this a "bring your own agent"
                 # install records spans but the live Runs tile stays at zero.
-                _genai_op = (attrs.get("gen_ai.operation.name") or "").lower()
                 _is_genai_run = (
-                    _genai_op in ("chat", "text_completion", "generate_content")
-                    or span_name.endswith(".chat")
-                    or span_name.endswith(".completion")
-                    or span_name in ("openai.chat", "anthropic.chat")
+                    _tile_projection["semantic_kind"] == "llm"
+                    if _tile_projection["semantic_kind"] is not None else
+                    (span_name.endswith(".chat") or span_name.endswith(".completion"))
                 )
-                if _live and ("run" in span_name or "completion" in span_name or _is_genai_run):
+                _legacy_run_name = (_tile_projection["semantic_kind"] is None
+                                    and ("run" in span_name or "completion" in span_name))
+                _native_run_name = (span_name == "openclaw.agent.run"
+                                    and _tile_projection["semantic_kind"] == "agent")
+                if _live and (_legacy_run_name or _native_run_name or _is_genai_run):
                     _pending_tiles.append((
                         _span_key, "runs",
                         {
                             "timestamp": ts,
                             "duration_ms": duration_ms,
-                            "model": attrs.get(
-                                "model", resource_attrs.get("model", "")
-                            ),
+                            "model": _tile_projection["model"] or "",
                             "channel": attrs.get(
                                 "channel", resource_attrs.get("channel", "")
                             ),
@@ -5219,32 +5243,33 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
                 # arrives via the /v1/metrics path (openclaw.cost.usd), not span
                 # attrs, so this doesn't double-count. Same shape as /v1/logs
                 # (#2591).
-                _sc = (attrs.get("cost_usd") or attrs.get("cost.usd")
-                       or attrs.get("cost") or attrs.get("gen_ai.usage.cost_usd"))
+                _sc = _tile_projection["cost_usd"]
+                if _sc is None:
+                    _sc = _oi_first(attrs, resource_attrs, ("cost.usd", "cost"), numeric=True)
                 if _sc is not None and _live:
                     try:
                         _pending_tiles.append((_span_key, "cost", {
                             "timestamp": ts, "usd": float(_sc),
-                            "model": attrs.get("model", resource_attrs.get("model", "")),
+                            "model": _tile_projection["model"] or "",
                             "channel": attrs.get("channel", resource_attrs.get("channel", "")),
-                            "provider": attrs.get("provider", resource_attrs.get("provider", "")),
+                            "provider": _tile_projection["provider"] or "",
                         }))
                     except (TypeError, ValueError):
                         pass
-                _si = (attrs.get("gen_ai.usage.input_tokens")
-                       or attrs.get("input_tokens") or attrs.get("tokens.input")
-                       or attrs.get("prompt_tokens"))
-                _so = (attrs.get("gen_ai.usage.output_tokens")
-                       or attrs.get("output_tokens") or attrs.get("tokens.output")
-                       or attrs.get("completion_tokens"))
-                if (_si is not None or _so is not None) and _live:
+                _si = _tile_projection["tokens_input"]
+                if _si is None:
+                    _si = _oi_first(attrs, resource_attrs, ("tokens.input", "prompt_tokens"), numeric=True, count=True)
+                _so = _tile_projection["tokens_output"]
+                if _so is None:
+                    _so = _oi_first(attrs, resource_attrs, ("tokens.output", "completion_tokens"), numeric=True, count=True)
+                if _si is not None and _so is not None and _si + _so <= 2147483647 and _live:
                     try:
                         _i, _o = int(_si or 0), int(_so or 0)
                         _pending_tiles.append((_span_key, "tokens", {
                             "timestamp": ts, "input": _i, "output": _o, "total": _i + _o,
-                            "model": attrs.get("model", resource_attrs.get("model", "")),
+                            "model": _tile_projection["model"] or "",
                             "channel": attrs.get("channel", resource_attrs.get("channel", "")),
-                            "provider": attrs.get("provider", resource_attrs.get("provider", "")),
+                            "provider": _tile_projection["provider"] or "",
                         }))
                     except (TypeError, ValueError):
                         pass
@@ -5259,7 +5284,8 @@ def _process_otlp_traces(pb_data, content_encoding=None, content_type=None, runt
                         # The row is written with the rest of the export in
                         # ONE ingest_spans_batch call after this loop (keyword
                         # args only: the daemon proxy forwards **kwargs).
-                        _row = _otel_to_row(span, resource_attrs, classification=_classification)
+                        _row = _otel_to_row(span, resource_attrs, classification=_classification,
+                            source_metadata=_source_metadata)
                         if _operation is not None:
                             _row = project_span(_row, _operation)
                         if not _otlp_span_row_storable(_row):

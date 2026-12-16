@@ -47,14 +47,14 @@
     <!-- Split-pane: LEFT = tree/waterfall/graph (toggled by view), RIGHT = persistent span detail.
          The right pane is the MLflow Chat / Inputs / Outputs / Attributes / Events view that
          stays mounted while you click around the tree. Collapses on narrow viewports. -->
-    <div id="trace-split" style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,520px);gap:10px;align-items:stretch;">
-      <div class="card" id="trace-left" style="overflow:auto;min-height:340px;padding:0;">
+    <div id="trace-split">
+      <div class="card" id="trace-left" style="overflow:auto;padding:0;">
         <div class="card" id="trace-treegantt" style="border:none;border-radius:0;padding:14px 16px;display:block;"></div>
         <div class="card" id="trace-waterfall" style="border:none;border-radius:0;padding:14px 16px;display:none;overflow-x:auto;"></div>
         <div class="card" id="trace-graph"     style="border:none;border-radius:0;padding:14px 16px;display:none;"></div>
       </div>
       <div class="card" id="trace-span-pane"
-           style="padding:14px 16px;min-height:340px;overflow:auto;background:var(--bg-secondary);">
+           style="padding:14px 16px;overflow:auto;background:var(--bg-secondary);">
         <div style="color:var(--text-muted);font-size:12px;text-align:center;padding:32px 14px;">
           Select a span on the left to see its <b data-i18n="app.chat">Chat</b>, <b data-i18n="app.inputs">Inputs</b>, <b data-i18n="app.outputs">Outputs</b>, <b data-i18n="app.attributes">Attributes</b>, and <b data-i18n="app.events">Events</b>.
         </div>

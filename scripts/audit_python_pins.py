@@ -77,6 +77,7 @@ RANGE_FILES = (
     # transitive resolve is what reaches the tree underneath them.
     os.path.join("desktop", "requirements-dev.txt"),
     os.path.join("examples", "otel", "langgraph", "requirements.txt"),
+    os.path.join("examples", "otel", "support-bot", "requirements.txt"),
 )
 PINNED_GLOBS = (
     os.path.join(".github", "requirements", "*.txt"),
