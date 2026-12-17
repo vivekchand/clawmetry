@@ -19,6 +19,8 @@ SECURITY_STATUS_SETTING = "guard.security.status"
 
 
 def _number(value):
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
         return number if math.isfinite(number) and number > 0 else None
@@ -27,18 +29,22 @@ def _number(value):
 
 
 def _time_ms(value):
-    if isinstance(value, bool):
-        return None
     number = _number(value)
     if number:
         return int(number if number >= 100_000_000_000 else number * 1000)
     if not isinstance(value, str):
         return None
+    text = value.strip()
+    if not text:
+        return None
+    if text[-1] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(text)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp() * 1000)
+        ms = int(dt.timestamp() * 1000)
+        return ms if ms > 0 else None
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -48,14 +54,15 @@ def _recent(stamp, now_ms):
 
 
 def _strings(values, limit=12):
-    return [v[:80] for v in values[:limit] if isinstance(v, str)] \
-        if isinstance(values, list) else []
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [v.strip()[:80] for v in values[:limit] if isinstance(v, str) and v.strip()]
 
 
 def _configuration(runtime, hooks, now_ms):
     result = {"state": "unknown", "source": "runtime_hook_configuration",
               "checked_at": None, "events": [], "matchers": [], "supported": None}
-    if not isinstance(hooks, dict):
+    if not runtime or not isinstance(hooks, dict):
         return result
     checked = _number(hooks.get("checked_at"))
     checked = int(checked) if checked else None
@@ -75,6 +82,8 @@ def _configuration(runtime, hooks, now_ms):
 
 
 def _decision(session_id, runtime, approvals, now_ms):
+    if not session_id or not runtime:
+        return None
     selected = None
     for row in approvals[:500] if isinstance(approvals, list) else ():
         if not isinstance(row, dict) or row.get("requestor_session_id") != session_id:
@@ -163,18 +172,28 @@ def build(row, *, approvals=None, hooks=None, tool_policies=None, inspection=Non
     review result, never proof that the runtime applied it.
     """
     row = row if isinstance(row, dict) else {}
-    now = time.time() if now is None else now
-    now_ms = int((_number(now) or 0) * 1000)
-    runtime = str(row.get("runtime") or "")
-    session_id = str(row.get("session_id") or "")
+    now_val = _number(now) if now is not None else None
+    if now_val is None:
+        now_val = time.time()
+    now_ms = int(now_val * 1000)
+    runtime = str(row.get("runtime") or "").strip()
+    session_id = str(row.get("session_id") or "").strip()
     is_remote = isinstance(row.get("observation"), dict) and row["observation"].get("prevented") is False
     can_control = row.get("controllable")
+    raw_actions = row.get("control_actions")
+    actions = (
+        list(dict.fromkeys(
+            a for a in raw_actions
+            if isinstance(a, str) and a in ("pause", "resume", "stop", "kill")
+        ))
+        if isinstance(raw_actions, (list, tuple)) else []
+    )
     configuration = _configuration(runtime, None if is_remote else hooks, now_ms)
     return {
         "schema_version": 1, "generated_at": now_ms,
         "node_inspection": _inspection(inspection, now_ms),
         "observation": {
-            "state": "pending" if row.get("pending_ingest") else "recorded",
+            "state": "pending" if row.get("pending_ingest") is True else "recorded",
             "source": "exported_telemetry" if is_remote else "local_store",
             "execution_verified": False,
             "detail": "Recorded activity does not establish that an action was prevented.",
@@ -189,9 +208,8 @@ def build(row, *, approvals=None, hooks=None, tool_policies=None, inspection=Non
         },
         "containment": {
             "state": "available" if can_control is True else "unavailable" if can_control is False else "unknown",
-            "source": "session_control_capability" if can_control is not None else None,
-            "actions": [a for a in row.get("control_actions", []) if a in ("pause", "resume", "stop", "kill")]
-                       if isinstance(row.get("control_actions"), list) else [],
+            "source": "session_control_capability" if isinstance(can_control, bool) else None,
+            "actions": actions,
             "execution_verified": False,
             "detail": "Available controls do not establish that a process has been contained.",
         },
@@ -201,6 +219,24 @@ def build(row, *, approvals=None, hooks=None, tool_policies=None, inspection=Non
             "detail": "This view has no independent code scan evidence. Check code results before release.",
         },
     }
+
+
+def _parse_setting_json(raw, setting_name):
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            log.warning("Protection evidence setting %s is not valid UTF-8 (%s)", setting_name, type(exc).__name__)
+            return None
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        log.warning("Protection evidence setting %s has invalid JSON (%s)", setting_name, type(exc).__name__)
+        return None
 
 
 def load_context(call):
@@ -213,10 +249,11 @@ def load_context(call):
         try:
             value = call(method, **kwargs)
             if target == "hooks":
-                raw = value.get(HOOK_SETTING) if isinstance(value, dict) else None
-                context[target] = json.loads(raw) if isinstance(raw, str) else raw
-                raw_status = value.get(SECURITY_STATUS_SETTING) if isinstance(value, dict) else None
-                context["inspection"] = json.loads(raw_status) if isinstance(raw_status, str) else raw_status
+                if isinstance(value, dict):
+                    context[target] = _parse_setting_json(value.get(HOOK_SETTING), HOOK_SETTING)
+                    context["inspection"] = _parse_setting_json(
+                        value.get(SECURITY_STATUS_SETTING), SECURITY_STATUS_SETTING
+                    )
             elif isinstance(value, list):
                 context[target] = value
         except Exception as exc:
