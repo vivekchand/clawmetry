@@ -178,3 +178,104 @@ class TestApiBenchPublishedAndCurves:
         _patch(monkeypatch, lambda method, **kw: None)
         data = client.get("/api/bench/context-curves").get_json()
         assert data["store_available"] is False
+
+    def test_non_list_or_non_dict_store_responses_report_unavailable_and_skip_followups(self, client, monkeypatch):
+        calls = []
+
+        def fake_bench(method, **kw):
+            calls.append(method)
+            if method == "query_quality_sessions":
+                return {"error": "daemon busy"}
+            return []
+
+        _patch(monkeypatch, fake_bench)
+        bench_data = client.get("/api/bench").get_json()
+        assert bench_data["store_available"] is False
+        assert calls == ["query_quality_sessions", "query_quality_sessions"]
+
+        _patch(monkeypatch, lambda method, **kw: {"error": "not a list"})
+        flow_data = client.get("/api/bench/flow/openclaw:abc").get_json()
+        assert flow_data["store_available"] is False
+
+        _patch(monkeypatch, lambda method, **kw: ["not-a-dict"])
+        curve_data = client.get("/api/bench/context-curves").get_json()
+        assert curve_data["store_available"] is False
+
+    def test_flow_avoids_wildcard_subagent_like_and_blank_runtime_on_edge_session_ids(self, client, monkeypatch):
+        seen_sub_kwargs = []
+
+        def fake(method, **kw):
+            if method == "query_events":
+                return [{"session_id": kw["session_id"], "event_type": "message", "ts": 1, "data": "{}"}]
+            if method == "query_subagents_lite":
+                seen_sub_kwargs.append(kw)
+                return []
+            return None
+
+        _patch(monkeypatch, fake)
+        data_trailing = client.get("/api/bench/flow/openclaw:").get_json()
+        assert data_trailing["available"] is True
+        assert seen_sub_kwargs[-1]["parent_session_ids"] == ["openclaw:"]
+        assert seen_sub_kwargs[-1]["parent_like"] == []
+
+        data_leading = client.get("/api/bench/flow/:abc").get_json()
+        assert data_leading["runtime"] == "openclaw"
+
+    def test_context_curves_true_even_median_leading_colon_runtime_and_single_build(self, client, monkeypatch):
+        import clawmetry.harness_bench as hb
+
+        econ = {
+            "utilization": [
+                {"session_id": "codex:a", "ts": 1, "pct": 20},
+                {"session_id": "codex:b", "ts": 1, "pct": 80},
+                {"session_id": ":bare-colon", "ts": 1, "pct": 40},
+            ],
+            "compactions": [],
+            "overflow_sessions": [],
+        }
+        _patch(monkeypatch, lambda method, **kw: econ if method == "query_context_economics" else None)
+
+        orig = hb.build_context_curves
+        build_calls = []
+
+        def spy(payload, *, max_sessions=6):
+            build_calls.append(max_sessions)
+            return orig(payload, max_sessions=max_sessions)
+
+        monkeypatch.setattr(hb, "build_context_curves", spy)
+        data = client.get("/api/bench/context-curves").get_json()
+        assert data["byRuntime"]["codex"]["median_peak_pct"] == 50.0
+        assert "" not in data["byRuntime"]
+        assert data["byRuntime"]["openclaw"]["curves"] == 1
+        assert len(build_calls) == 1
+
+    def test_published_filters_non_string_and_blank_rollup_labels(self, client, monkeypatch):
+        _patch(
+            monkeypatch,
+            lambda method, **kw: [
+                {"model": "   ", "runtime": "   "},
+                {"model": True, "runtime": 123},
+                {"model": " claude-sonnet-4 ", "runtime": " codex "},
+            ],
+        )
+        data = client.get("/api/bench/published").get_json()
+        assert data["observed_models"] == ["claude-sonnet-4"]
+        assert data["observed_runtimes"] == ["codex"]
+
+        _patch(monkeypatch, lambda method, **kw: {"error": "bad"})
+        bad_data = client.get("/api/bench/published").get_json()
+        assert bad_data["observed_models"] == []
+        assert bad_data["observed_runtimes"] == []
+
+    def test_sessions_by_runtime_strips_blank_runtime_to_openclaw(self, client, monkeypatch):
+        rows = [_session("   ", i=0)]
+
+        def fake(method, **kw):
+            if method == "query_quality_sessions":
+                return rows
+            return [] if "rollup" in method else {}
+
+        _patch(monkeypatch, fake)
+        data = client.get("/api/bench").get_json()
+        assert "   " not in data["byRuntime"]
+        assert "openclaw" in data["byRuntime"]

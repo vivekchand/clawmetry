@@ -17,6 +17,7 @@ Honesty contracts enforced here rather than in the UI:
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, request
@@ -58,6 +59,21 @@ def _iso_cutoff(days: int) -> str:
         "%Y-%m-%dT%H:%M:%S")
 
 
+def _runtime_from_sid(sid: str) -> str:
+    prefix = sid.split(":", 1)[0].strip() if ":" in sid else ""
+    return prefix or "openclaw"
+
+
+def _finite_peak(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _sessions_by_runtime(days: int):
     """All quality-session rows in the window, grouped by runtime.
     Returns (grouped_or_None, store_available)."""
@@ -67,19 +83,20 @@ def _sessions_by_runtime(days: int):
     rows = _ls_call("query_quality_sessions", since=_iso_cutoff(days),
                     limit=_SESSION_LIMIT * 4,
                     per_runtime_limit=_SESSION_LIMIT)
-    if rows is None:
+    if not isinstance(rows, list):
         # A daemon older than per_runtime_limit rejects the kwarg; fall back
         # rather than report the store unavailable.
         rows = _ls_call("query_quality_sessions", since=_iso_cutoff(days),
                         limit=_SESSION_LIMIT)
-    if rows is None:
+    if not isinstance(rows, list):
         return None, False
     grouped: dict[str, list[dict]] = {}
     for r in rows:
         if not isinstance(r, dict):
             continue
-        rt = str(r.get("runtime") or "openclaw")
-        grouped.setdefault(rt, []).append(r)
+        raw_rt = r.get("runtime")
+        rt = raw_rt.strip() if isinstance(raw_rt, str) else ""
+        grouped.setdefault(rt or "openclaw", []).append(r)
     return grouped, True
 
 
@@ -97,11 +114,16 @@ def api_bench():
     days = _days_arg()
     grouped, store_available = _sessions_by_runtime(days)
 
-    eff_rows = _ls_call("query_efficiency_rollup", days=days) or []
-    eff = build_efficiency_slice(eff_rows, days=days)
-    sub_stats = _ls_call("query_subagent_stats_by_runtime", days=days)
-    if not isinstance(sub_stats, dict):
+    if store_available:
+        raw_eff = _ls_call("query_efficiency_rollup", days=days)
+        eff_rows = raw_eff if isinstance(raw_eff, list) else []
+        sub_stats = _ls_call("query_subagent_stats_by_runtime", days=days)
+        if not isinstance(sub_stats, dict):
+            sub_stats = {}
+    else:
+        eff_rows = []
         sub_stats = {}
+    eff = build_efficiency_slice(eff_rows, days=days)
 
     out = build_bench(
         grouped or {},
@@ -125,19 +147,22 @@ def api_bench_published():
     from clawmetry.published_benchmarks import published_pairs
 
     days = _days_arg()
-    eff_rows = _ls_call("query_efficiency_rollup", days=days) or []
-    observed_models = sorted({str(r.get("model") or "") for r in eff_rows
-                              if isinstance(r, dict) and r.get("model")})
-    observed_runtimes = sorted({str(r.get("runtime") or "") for r in eff_rows
-                                if isinstance(r, dict) and r.get("runtime")})
+    raw_eff = _ls_call("query_efficiency_rollup", days=days)
+    eff_rows = raw_eff if isinstance(raw_eff, list) else []
+    observed_models = sorted({
+        r["model"].strip() for r in eff_rows
+        if isinstance(r, dict) and isinstance(r.get("model"), str) and r["model"].strip()
+    })
+    observed_runtimes = sorted({
+        r["runtime"].strip() for r in eff_rows
+        if isinstance(r, dict) and isinstance(r.get("runtime"), str) and r["runtime"].strip()
+    })
     return jsonify({
         "pairs": published_pairs(),
         "observed_models": observed_models,
         "observed_runtimes": observed_runtimes,
         "_source": "static_catalog",
     })
-
-
 
 
 @bp_bench.route("/api/bench/flow/<path:session_id>")
@@ -148,17 +173,20 @@ def api_bench_flow(session_id: str):
     if not sid:
         return jsonify({"error": "session_id required"}), 400
     events = _ls_call("query_events", session_id=sid, limit=_EVENTS_PER_SESSION)
-    if events is None:
+    if not isinstance(events, list):
         return jsonify({"available": False, "store_available": False,
                         "session_id": sid})
-    bare = sid.split(":", 1)[1] if ":" in sid else sid
-    subs = _ls_call(
+    bare = sid.split(":", 1)[1].strip() if ":" in sid else sid
+    parent_ids = sorted({sid, bare}) if bare else [sid]
+    parent_like = ["%:" + bare, bare + "::%"] if bare else []
+    raw_subs = _ls_call(
         "query_subagents_lite",
-        parent_session_ids=sorted({sid, bare}),
-        parent_like=["%:" + bare, bare + "::%"],
+        parent_session_ids=parent_ids,
+        parent_like=parent_like,
         limit=500,
-    ) or []
-    runtime = sid.split(":", 1)[0] if ":" in sid else "openclaw"
+    )
+    subs = raw_subs if isinstance(raw_subs, list) else []
+    runtime = _runtime_from_sid(sid)
     last_ts = None
     for r in reversed(events):
         if isinstance(r, dict) and r.get("ts"):
@@ -187,36 +215,46 @@ def api_bench_context_curves():
     if runtime:
         kwargs["runtime"] = runtime
     econ = _ls_call("query_context_economics", **kwargs)
-    if econ is None:
+    if not isinstance(econ, dict):
         return jsonify({"available": False, "store_available": False,
                         "curves": [], "byRuntime": {}})
 
-    shaped = build_context_curves(econ, max_sessions=6)
+    shaped = build_context_curves(econ, max_sessions=6 if session_id else 60)
+    all_curves = shaped.get("curves") if isinstance(shaped.get("curves"), list) else []
     # Per-runtime grouping for the small-multiples strip: the runtime is the
     # session-id prefix (bare UUIDs are OpenClaw), same bucketing as the store.
     by_runtime: dict[str, dict] = {}
     if not session_id:
-        all_curves = build_context_curves(econ, max_sessions=60)["curves"]
         for c in all_curves:
-            sid = c.get("session_id") or ""
-            rt = sid.split(":", 1)[0] if ":" in sid else "openclaw"
+            if not isinstance(c, dict):
+                continue
+            sid = c.get("session_id") if isinstance(c.get("session_id"), str) else ""
+            rt = _runtime_from_sid(sid)
             slot = by_runtime.setdefault(rt, {"curves": 0, "peaks": [],
                                               "compactions": 0, "overflows": 0})
             slot["curves"] += 1
-            slot["peaks"].append(c.get("peak_pct") or 0)
-            slot["compactions"] += len(c.get("compactions") or [])
+            peak = _finite_peak(c.get("peak_pct"))
+            if peak is not None:
+                slot["peaks"].append(peak)
+            compactions = c.get("compactions")
+            slot["compactions"] += len(compactions) if isinstance(compactions, list) else 0
             if c.get("overflowed"):
                 slot["overflows"] += 1
         for slot in by_runtime.values():
             peaks = sorted(slot.pop("peaks"))
-            slot["median_peak_pct"] = (round(peaks[len(peaks) // 2], 1)
-                                       if peaks else None)
+            if peaks:
+                mid = len(peaks) // 2
+                median = (peaks[mid] if len(peaks) % 2 == 1
+                          else (peaks[mid - 1] + peaks[mid]) / 2.0)
+                slot["median_peak_pct"] = round(median, 1)
+            else:
+                slot["median_peak_pct"] = None
     return jsonify({
         "available": True,
         "store_available": True,
-        "curves": shaped["curves"],
+        "curves": all_curves[:6],
         "session_count": shaped["session_count"],
-        "summary": econ.get("summary") if isinstance(econ, dict) else None,
+        "summary": econ.get("summary"),
         "byRuntime": by_runtime,
         "_source": "local_store",
     })
