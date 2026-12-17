@@ -95,3 +95,50 @@ def test_pro_failure_falls_back_to_the_free_check(monkeypatch):
     monkeypatch.setattr(_w, "_pro", lambda: _Pro)
     assert _w.event_is_real_error(
         {"event_type": "tool_result", "data": {"is_error": True}}) is True
+
+
+def test_string_false_and_null_is_error_flags_do_not_misclassify(wf):
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"is_error": "false"}}) is False
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"isError": "0"}}) is False
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"is_error": "no", "status": 500}}) is False
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"is_error": "true"}}) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"is_error": None, "exit_code": 2}}) is True
+    assert wf.event_is_real_error(
+        {"event_type": "tool_result", "data": {"is_error": None, "message": {"is_error": True}}}
+    ) is True
+
+
+def test_empty_error_dict_does_not_mask_status_and_nested_message_error_counts(wf):
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"error": {}, "status": 503}}) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"error": {}, "exit_code": 1}}) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"error": {}}}) is False
+    assert wf.event_is_real_error(
+        {"event_type": "tool_result", "data": {"message": {"error": "rate limited"}}}
+    ) is True
+
+
+def test_exit_code_rejects_bool_handles_nonfinite_and_checks_nested_message(wf):
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"exit_code": True}}) is False
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"exit_code": False, "status": 500}}) is True
+    assert wf.event_is_real_error(
+        {"event_type": "tool_result", "data": {"exit_code": float("inf"), "status": 500}}
+    ) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"exit_code": 0, "status": 500}}) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"message": {"exit_code": 2}}}) is True
+
+
+def test_status_handles_nonfinite_and_rejects_fractional_floats(wf):
+    assert wf.event_is_real_error(
+        {"event_type": "tool_result", "data": {"status": float("inf"), "http_status": 503}}
+    ) is True
+    assert wf.event_is_real_error(
+        {"event_type": "tool_result", "data": {"status": float("nan"), "status_code": 502}}
+    ) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"status": 404.5}}) is False
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"status": 500.0}}) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": {"status": "503"}}) is True
+
+
+def test_memoryview_json_payload_is_decoded(wf):
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": memoryview(b'{"status": 503}')}) is True
+    assert wf.event_is_real_error({"event_type": "tool_result", "data": memoryview(b'{"status": 200}')}) is False

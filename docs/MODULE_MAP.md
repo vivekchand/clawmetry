@@ -407,7 +407,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/update_respawn.py` | medium | Windows out-of-process updater. |
 | `clawmetry/url_guard.py` | small | Scheme guard for outbound, user-configured URLs. |
 | `clawmetry/usage_snapshot.py` | small | Calendar-period usage for hosted runtime filters, from one rollup read. |
-| `clawmetry/waste_flags.py` | small | OSS delegating shim after the impl moved to clawmetry-pro. |
+| `clawmetry/waste_flags.py` | medium | OSS delegating shim after the impl moved to clawmetry-pro. |
 | `clawmetry/watchdog.py` | medium | macOS "app-vanished" watchdog. |
 | `clawmetry/winconsole.py` | small | clawmetry.winconsole — stop Windows console windows flashing. |
 | `clawmetry/workload_profiles.py` | small | Workload profiling for the Harness Engineering tab (REQ-HB-004). |
