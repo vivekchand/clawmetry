@@ -196,3 +196,131 @@ def test_multiple_envelopes_of_one_native_call_are_not_a_loop_or_failure_streak(
     steps = detectors.normalize_events(list(reversed(es)))
     assert len([s for s in steps if s['kind'] == 'tool_call']) == 1
     assert len([s for s in steps if s['kind'] == 'tool_result']) == 1
+
+
+def test_epoch_ms_handles_lowercase_z_whitespace_and_huge_ints():
+    from clawmetry.incident_store import epoch_ms
+
+    expected = epoch_ms("2026-12-17T01:02:03Z")
+    assert expected is not None
+    assert epoch_ms("  2026-12-17T01:02:03z  ") == expected
+    assert epoch_ms("  2026-12-17T01:02:03Z\n") == expected
+    assert epoch_ms(10 ** 400) is None
+    assert epoch_ms(float("nan")) is None
+
+
+def test_incident_store_row_and_limit_bounds_guard_corrupt_json_bool_and_inf():
+    from clawmetry.incident_store import IncidentStoreMixin, _row
+
+    corrupt = (
+        "inc_1", "n1", "codex", "s1", "stuck_loop", "active",
+        1000, 2000, 2000, 2000, None, None,
+        "{not-json", "[]", "[]",
+    )
+    parsed = _row(corrupt)
+    assert parsed["incident_id"] == "inc_1"
+    assert parsed["evidence_refs"] is None
+    assert parsed["recovery_ref"] is None
+    assert parsed["title"] is None
+
+    class _StubStore(IncidentStoreMixin):
+        def __init__(self):
+            self.limits = []
+
+        def _fetch(self, sql, params):
+            self.limits.append(params[-1])
+            return []
+
+    stub = _StubStore()
+    stub.query_incidents(limit=float("inf"))
+    stub.query_incidents(limit=True)
+    stub.query_incident_heads(limit=float("inf"))
+    stub.query_incident_heads(limit=True)
+    stub.query_incident_window(session_id="s1", node_id="n1", runtime="codex", limit=float("inf"))
+    stub.query_incident_window(session_id="s1", node_id="n1", runtime="codex", limit=True)
+    assert stub.limits == [100, 100, 600, 600, 200, 200]
+
+
+def test_call_id_and_enrich_steps_guard_blank_ids_and_binary_blobs():
+    from clawmetry.incident_evidence import call_id, enrich_steps
+
+    assert call_id({"tool_call_id": "   ", "call_id": "real-1"}) == "real-1"
+    assert call_id({"tool_call_id": "   "}) == ""
+
+    raw_call = {
+        "id": "ev-1", "event_type": "tool_call", "ts": 1790935201000,
+        "data": memoryview(b'{"span_id": "sp-1", "trace_id": "tr-1", "tool_call_id": "cid-1"}'),
+    }
+    raw_res = {
+        "id": "ev-2", "event_type": "tool_result", "ts": 1790935202000,
+        "data": b'{"span_id": "sp-2", "trace_id": "tr-1", "tool_call_id": "cid-1"}',
+    }
+    steps = [
+        {"i": 0, "kind": "tool_call", "tool": "Read", "args_hash": "h1", "tool_call_id": "cid-1"},
+        {"i": 1, "kind": "tool_result", "tool": "", "is_error": False, "outcome_known": True},
+    ]
+    enriched = enrich_steps(steps, [raw_call, raw_res])
+    assert enriched[0]["span_id"] == "sp-1"
+    assert enriched[0]["trace_id"] == "tr-1"
+    assert enriched[1]["span_id"] == "sp-2"
+    assert enriched[1]["tool_call_id"] == "cid-1"
+    assert enriched[1]["relationship"] == "native"
+    assert enriched[1]["tool"] == "Read"
+
+
+def test_attach_evidence_rejects_bool_step_and_handles_missing_evidence_dict():
+    from clawmetry.incident_evidence import attach_evidence
+
+    steps = detectors.normalize_events([
+        event(0, tool="Read", args={"path": "a"}, call_id="c1"),
+        event(1, tool="Read", args={"path": "a"}, call_id="c2"),
+    ])
+    bool_inc = {"kind": "stuck_loop", "first_bad_step": True, "evidence": {}}
+    attach_evidence(bool_inc, steps)
+    assert "evidence_refs" not in bool_inc
+
+    no_ev_inc = {"kind": "stuck_loop", "first_bad_step": 0}
+    attach_evidence(no_ev_inc, steps)
+    assert isinstance(no_ev_inc.get("evidence"), dict)
+    assert no_ev_inc["evidence"]["call_signatures"]
+    assert no_ev_inc["evidence_refs"]
+
+
+def test_positive_recovery_and_reconcile_guard_bool_timestamps_and_malformed_signatures():
+    from clawmetry.incident_evidence import positive_recovery, reconcile_ended_sessions
+
+    steps = detectors.normalize_events([
+        event(10, "tool_result", tool="Bash", is_error=False),
+    ])
+    bool_ep = {"kind": "repeated_tool_failure", "last_evidence_at": True, "evidence": {"tool": "Bash"}}
+    assert positive_recovery(bool_ep, steps) is None
+
+    bad_sig_ep = {
+        "kind": "stuck_loop",
+        "last_evidence_at": 1790935200000,
+        "evidence": {"call_signatures": [["Bash", {"unhashable": 1}]]},
+    }
+    assert positive_recovery(bad_sig_ep, steps) is None
+
+    bad_ev_ep = {"kind": "stuck_loop", "last_evidence_at": 1790935200000, "evidence": "not-a-dict"}
+    assert positive_recovery(bad_ev_ep, steps, before_index=True) is None
+
+    class _StubHeadsStore:
+        def query_incident_heads(self):
+            return [{
+                "incident_id": "inc_x",
+                "kind": "repeated_tool_failure",
+                "session_id": "s1",
+                "runtime": "codex",
+                "node_id": "n1",
+                "last_evidence_at": 1790935200000,
+                "evidence": {"tool": "Bash"},
+            }]
+
+        def query_incident_window(self, **kwargs):
+            return []
+
+        def recover_incident(self, **kwargs):
+            raise AssertionError("should not recover on empty window")
+
+    reconcile_ended_sessions(_StubHeadsStore(), None)

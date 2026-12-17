@@ -6,8 +6,15 @@ existing store handle; it never reads a transcript or changes a policy latch.
 from __future__ import annotations
 
 import json
+import math
 
 from clawmetry.incident_store import DURABLE_KINDS, LIFECYCLE_KINDS, clean_refs, epoch_ms
+
+
+def _finite_ts(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def call_id(data, *, include_id=False, _depth=0):
@@ -17,7 +24,7 @@ def call_id(data, *, include_id=False, _depth=0):
             "gen_ai.tool.call.id", "tool.call.id") + (("id",) if include_id else ())
     for key in keys:
         value = data.get(key)
-        if isinstance(value, str) and value and len(value) <= 1024:
+        if isinstance(value, str) and value.strip() and len(value) <= 1024:
             return value
     for key in ("message", "extra"):
         value = call_id(data.get(key), include_id=include_id, _depth=_depth + 1)
@@ -37,11 +44,19 @@ def enrich_steps(steps, events):
     last_tool_failed = False
     progress_context_at = None
     for step in steps:
-        ev = events[step["i"]]
+        if not isinstance(step, dict):
+            continue
+        idx = step.get("i")
+        if type(idx) is not int or not 0 <= idx < len(events):
+            continue
+        ev = events[idx]
+        if not isinstance(ev, dict):
+            ev = {}
         data = ev.get("data")
-        if isinstance(data, str):
+        if isinstance(data, (bytes, bytearray, memoryview, str)):
             try:
-                data = json.loads(data)
+                raw = data if isinstance(data, str) else bytes(data).decode("utf-8", "replace")
+                data = json.loads(raw)
             except (TypeError, ValueError):
                 data = {}
         if not isinstance(data, dict):
@@ -49,8 +64,10 @@ def enrich_steps(steps, events):
         step["event_id"] = ev.get("id") or ""
         step["ts"] = epoch_ms(ev.get("ts"))
         step["event_type"] = ev.get("event_type") or ""
-        step["span_id"] = data.get("span_id") or ""
-        step["trace_id"] = data.get("trace_id") or ""
+        span_id = data.get("span_id")
+        trace_id = data.get("trace_id")
+        step["span_id"] = span_id if isinstance(span_id, str) else ""
+        step["trace_id"] = trace_id if isinstance(trace_id, str) else ""
         # A retry explanation after a failed tool is narration, not proof
         # that the loop made progress. Preserve that uncertainty until a
         # known tool outcome or a new user turn provides another fact.
@@ -101,10 +118,10 @@ def reference(step):
 
 def attach_evidence(incident, steps):
     """Resolve window-relative localization before that window moves."""
-    if incident.get("kind") not in DURABLE_KINDS:
+    if not isinstance(incident, dict) or incident.get("kind") not in DURABLE_KINDS:
         return incident
     first = incident.get("first_bad_step")
-    if not isinstance(first, int):
+    if type(first) is not int or first < 0:
         return incident
     if incident.get("kind") in LIFECYCLE_KINDS:
         selected = [s for s in steps if s["i"] >= first]
@@ -113,11 +130,14 @@ def attach_evidence(incident, steps):
         indices = {i for i in indices if type(i) is int and i >= 0} if isinstance(indices, (list, tuple, set)) else set()
         selected = [s for s in steps if s.get("i") in indices]
     if incident["kind"] == "repeated_tool_failure":
-        tool = (incident.get("evidence") or {}).get("tool")
+        ev_map = incident.get("evidence")
+        tool = ev_map.get("tool") if isinstance(ev_map, dict) else None
         selected = [s for s in selected if s["kind"] == "tool_result"
                     and s["is_error"] and (s["tool"] or "tool") == tool]
     elif incident["kind"] == "stuck_loop":
         selected = [s for s in selected if s["kind"] == "tool_call"]
+        if not isinstance(incident.get("evidence"), dict):
+            incident["evidence"] = {}
         incident["evidence"]["call_signatures"] = list(dict.fromkeys(
             (s["tool"], s["args_hash"]) for s in selected))[:16]
     incident["evidence_refs"] = clean_refs([reference(s) for s in selected])
@@ -128,30 +148,43 @@ def attach_evidence(incident, steps):
 
 def positive_recovery(episode, steps, *, before_index=None):
     """Find later positive progress; absence of a detector is never proof."""
-    last = episode.get("last_evidence_at")
+    if not isinstance(episode, dict):
+        return None
+    last = _finite_ts(episode.get("last_evidence_at"))
     if last is None:
         return None
-    evidence = episode.get("evidence") or {}
-    signatures = {tuple(s) for s in evidence.get("call_signatures", [])
-                  if isinstance(s, (list, tuple)) and len(s) == 2}
+    before_i = before_index if type(before_index) is int else None
+    raw_evidence = episode.get("evidence")
+    evidence = raw_evidence if isinstance(raw_evidence, dict) else {}
+    raw_sigs = evidence.get("call_signatures")
+    signatures = set()
+    if isinstance(raw_sigs, (list, tuple)):
+        for s in raw_sigs:
+            if isinstance(s, (list, tuple)) and len(s) == 2:
+                if (s[0] is None or isinstance(s[0], str)) and (s[1] is None or isinstance(s[1], str)):
+                    signatures.add((s[0], s[1]))
     for step in steps:
-        if (not step.get("event_id") or step.get("ts") is None or step["ts"] <= last
-                or (before_index is not None and step["i"] >= before_index)):
+        if not isinstance(step, dict):
             continue
-        success = (step["kind"] == "tool_result" and not step["is_error"]
+        step_ts = _finite_ts(step.get("ts"))
+        step_i = step.get("i")
+        if (not step.get("event_id") or step_ts is None or step_ts <= last
+                or (before_i is not None and type(step_i) is int and step_i >= before_i)):
+            continue
+        success = (step.get("kind") == "tool_result" and not step.get("is_error")
                    and step.get("outcome_known"))
-        if episode["kind"] == "repeated_tool_failure":
-            if success and step["tool"] and step["tool"] == evidence.get("tool"):
+        if episode.get("kind") == "repeated_tool_failure":
+            if success and step.get("tool") and step.get("tool") == evidence.get("tool"):
                 return dict(reference(step), reason="tool_succeeded")
-        elif episode["kind"] == "stuck_loop":
+        elif episode.get("kind") == "stuck_loop":
             # A bounded window may start after the implicated failure.
             # Text alone cannot establish that the missing context changed.
-            context_at = step.get("progress_context_at")
+            context_at = _finite_ts(step.get("progress_context_at"))
             progressed = bool(step.get("progress_text") and context_at is not None
                               and context_at > last)
             progressed = progressed or step.get("event_type") == "session.completed"
             if success and step.get("call_event_id"):
-                changed = signatures and (step["tool"], step.get("call_args_hash")) not in signatures
+                changed = signatures and (step.get("tool"), step.get("call_args_hash")) not in signatures
                 progressed = progressed or step.get("call_mutates") or changed
             if progressed:
                 return dict(reference(step), reason="progress_observed")
@@ -167,16 +200,20 @@ def reconcile_session(store, incidents, events, steps, *, session_id, runtime,
     """
     if not completed or not events or not steps or not node_id:
         return {}
-    enabled = DURABLE_KINDS.difference(disabled)
-    current = {inc["kind"]: inc for inc in incidents if inc.get("kind") in enabled}
+    enabled = DURABLE_KINDS.difference(disabled or ())
+    current = {
+        inc["kind"]: inc for inc in (incidents or ())
+        if isinstance(inc, dict) and inc.get("kind") in enabled
+    }
     previous = store.query_incident_heads(session_id=session_id, runtime=runtime,
                                           node_id=node_id)
     for episode in previous:
         kind = episode["kind"]
         if kind not in enabled.intersection(LIFECYCLE_KINDS) or episode["state"] == "recovered":
             continue
+        raw_before = current.get(kind, {}).get("first_bad_step")
         proof = positive_recovery(episode, steps,
-                                  before_index=current.get(kind, {}).get("first_bad_step"))
+                                  before_index=raw_before if type(raw_before) is int else None)
         if proof:
             store.recover_incident(incident_id=episode["incident_id"], recovery_ref=proof,
                                    observed_at=observed_at)
@@ -199,11 +236,13 @@ def reconcile_ended_sessions(store, active_session_ids, *, disabled=(), observed
     session is read once even if it has two open kinds.
     """
     from clawmetry import detectors
+    active = active_session_ids or ()
+    disabled_set = disabled or ()
     windows = {}
     for episode in store.query_incident_heads():
         if episode["kind"] not in LIFECYCLE_KINDS:
             continue
-        if episode["session_id"] in active_session_ids or episode["kind"] in disabled:
+        if episode["session_id"] in active or episode["kind"] in disabled_set:
             continue
         key = (episode["session_id"], episode["runtime"], episode["node_id"])
         if key not in windows:
