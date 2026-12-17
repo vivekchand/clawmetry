@@ -318,3 +318,100 @@ def test_priority_inspection_rejects_malformed_progress(pending, count):
         "backfill_pending": pending, "priority_processed": count}, now=1000)["node_inspection"]
     assert value["backfill_pending"] is None
     assert value["priority_processed"] is None
+
+
+def test_bool_timestamps_and_invalid_now_are_rejected():
+    from clawmetry.protection_evidence import build
+
+    openclaw_row = {"session_id": "openclaw:s1", "runtime": "openclaw", "agent_id": "main"}
+    evidence = build(
+        openclaw_row,
+        hooks={"checked_at": True, "runtimes": {"openclaw": {"state": "configured"}}},
+        tool_policies=[{"agent_id": "main", "sandbox_mode": "all", "observed_at": True}],
+        inspection={"status": "inspected", "last_pass_ms": True},
+        now=1000,
+    )
+    assert evidence["pre_tool"]["configuration"]["state"] == "unknown"
+    assert evidence["pre_tool"]["configuration"]["checked_at"] is None
+    assert evidence["isolation"]["state"] == "unknown"
+    assert evidence["isolation"]["observed_at"] is None
+    assert evidence["node_inspection"]["state"] == "unknown"
+    assert evidence["node_inspection"]["last_pass_ms"] is None
+
+    assert build(_row(), now=True)["generated_at"] > 1_000_000_000_000
+    assert build(_row(), now="invalid")["generated_at"] > 1_000_000_000_000
+
+
+def test_time_ms_handles_lowercase_z_whitespace_and_rejects_pre_epoch():
+    from clawmetry.protection_evidence import _time_ms
+
+    expected = _time_ms("2026-10-26T12:00:02Z")
+    assert expected is not None
+    assert _time_ms("  2026-10-26T12:00:02z  ") == expected
+    assert _time_ms("1960-01-01T00:00:00Z") is None
+
+
+def test_empty_session_or_runtime_cannot_match_unscoped_records_and_strings_drop_blanks():
+    from clawmetry.protection_evidence import _strings, build
+
+    now = datetime(2026, 10, 26, 12, 0, 5, tzinfo=timezone.utc).timestamp()
+    blank_sid = build(
+        {"session_id": "", "runtime": "claude_code"},
+        approvals=[_approval(sid="", runtime="claude_code")],
+        now=now,
+    )
+    assert blank_sid["pre_tool"]["last_decision"] is None
+
+    blank_rt = build(
+        {"session_id": "s1", "runtime": ""},
+        hooks={"checked_at": 1000000, "runtimes": {"": {"state": "configured"}}},
+        now=1000,
+    )
+    assert blank_rt["pre_tool"]["configuration"]["state"] == "unknown"
+    assert _strings(["PreToolUse", "   ", "", "PostToolUse"]) == ["PreToolUse", "PostToolUse"]
+
+
+def test_containment_source_pending_ingest_and_actions_require_strict_types():
+    from clawmetry.protection_evidence import build
+
+    evidence = build(
+        {
+            **_row(),
+            "controllable": "yes",
+            "pending_ingest": "false",
+            "control_actions": ["pause", "pause", "stop"],
+        },
+        now=1000,
+    )
+    assert evidence["containment"]["state"] == "unknown"
+    assert evidence["containment"]["source"] is None
+    assert evidence["containment"]["actions"] == ["pause", "stop"]
+    assert evidence["observation"]["state"] == "recorded"
+
+
+def test_load_context_isolates_corrupt_hooks_json_from_valid_inspection_setting():
+    from clawmetry.protection_evidence import HOOK_SETTING, SECURITY_STATUS_SETTING, load_context
+
+    def call(method, **kwargs):
+        if method == "list_node_settings":
+            return {
+                HOOK_SETTING: "{corrupt",
+                SECURITY_STATUS_SETTING: json.dumps({"status": "partial", "last_pass_ms": 1000000}),
+            }
+        return []
+
+    ctx = load_context(call)
+    assert ctx["hooks"] is None
+    assert ctx["inspection"] == {"status": "partial", "last_pass_ms": 1000000}
+
+    def call_blob(method, **kwargs):
+        if method == "list_node_settings":
+            return {
+                HOOK_SETTING: memoryview(b'{"checked_at": 1000000, "runtimes": {}}'),
+                SECURITY_STATUS_SETTING: "{bad-status",
+            }
+        return []
+
+    ctx_blob = load_context(call_blob)
+    assert ctx_blob["hooks"] == {"checked_at": 1000000, "runtimes": {}}
+    assert ctx_blob["inspection"] is None
