@@ -203,3 +203,78 @@ def test_empty_result_is_a_valid_envelope(grace, monkeypatch):
         r = c.get("/api/otel/export?shape=sessions")
         assert r.status_code == 200
         assert r.get_json()["resourceLogs"][0]["scopeLogs"][0]["logRecords"] == []
+
+
+# ── regression: five fixes from issue #7109 ─────────────────────────────────
+
+
+def test_duration_handles_mixed_timezone_timestamps():
+    """A naive started_at with an aware ended_at must produce a valid duration.
+
+    Before the fix, datetime subtraction raised TypeError: can't subtract
+    offset-naive and offset-aware datetimes.
+    """
+    rec = O._session_to_log_record({
+        "session_id": "s1",
+        "outcome": "success",
+        "started_at": "2026-08-24T10:00:00",    # naive UTC
+        "ended_at": "2026-08-24T10:05:30Z",      # timezone-aware
+    })
+    assert _attrs(rec)["duration_sec"] == 330.0
+
+
+def test_corrupt_last_active_at_falls_back_to_ended_at():
+    """A corrupt last_active_at must not block ended_at from becoming timeUnixNano."""
+    rec = O._session_to_log_record({
+        "session_id": "s1",
+        "outcome": "success",
+        "last_active_at": "not-a-date",
+        "ended_at": "2026-08-24T10:05:00Z",
+    })
+    assert rec["timeUnixNano"] != "0"
+    assert "clawmetry.time_unknown" not in _attrs(rec)
+
+
+def test_non_finite_floats_are_omitted():
+    """NaN and inf must not appear in OTLP attributes — they are invalid OTLP."""
+    rec = O._session_to_log_record({
+        "session_id": "s1",
+        "outcome": "success",
+        "outcome_confidence": float("nan"),
+        "cost_usd": float("inf"),
+    })
+    a = _attrs(rec)
+    assert "outcome_confidence" not in a
+    assert "cost_usd" not in a
+
+
+def test_non_dict_rows_are_skipped_not_raised(grace, monkeypatch):
+    """Malformed (non-dict) rows from the store must not cause HTTP 500."""
+    monkeypatch.setattr(
+        O, "_fetch_sessions",
+        lambda *a, **k: [None, {"session_id": "s1", "outcome": "success"}, "bad"],
+    )
+    with _app().test_client() as c:
+        r = c.get("/api/otel/export?shape=sessions")
+    assert r.status_code == 200
+    records = r.get_json()["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+    assert len(records) == 1
+    assert records[0]["body"]["stringValue"] == "session.success"
+
+
+def test_runtime_all_is_treated_as_no_filter(grace, monkeypatch):
+    """?runtime=all (and ?runtime=ALL) must pass runtime=None to _fetch_sessions."""
+    seen: dict = {}
+
+    def _fake(limit, window, runtime):
+        seen["runtime"] = runtime
+        return []
+
+    monkeypatch.setattr(O, "_fetch_sessions", _fake)
+    with _app().test_client() as c:
+        c.get("/api/otel/export?shape=sessions&runtime=all")
+    assert seen.get("runtime") is None
+
+    with _app().test_client() as c:
+        c.get("/api/otel/export?shape=sessions&runtime=ALL")
+    assert seen.get("runtime") is None

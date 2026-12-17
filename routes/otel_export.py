@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import logging
 
+import math
+
 from flask import Blueprint, jsonify, request
 
 from clawmetry._gate import gate
@@ -54,7 +56,7 @@ def _event_to_log_record(ev: dict) -> dict:
     """Map a ClawMetry event row to an OTLP LogRecord (JSON)."""
     nanos = to_unix_nano(ev.get("ts")) or to_unix_nano(ev.get("timestamp"))
     ts_ns = str(nanos) if nanos else "0"
-    event_type = str(ev.get("event_type") or ev.get("type") or "event")
+    event_type = (str(ev.get("event_type") or ev.get("type") or "")).strip() or "event"
     body = event_type
     role = ev.get("role") or ev.get("data", {}).get("role") if isinstance(ev.get("data"), dict) else ev.get("role")
 
@@ -64,10 +66,11 @@ def _event_to_log_record(ev: dict) -> dict:
             return
         if isinstance(v, bool):
             attrs.append({"key": k, "value": {"boolValue": v}})
-        elif isinstance(v, (int,)):
+        elif isinstance(v, int):
             attrs.append({"key": k, "value": {"intValue": str(v)}})
         elif isinstance(v, float):
-            attrs.append({"key": k, "value": {"doubleValue": v}})
+            if math.isfinite(v):
+                attrs.append({"key": k, "value": {"doubleValue": v}})
         else:
             attrs.append({"key": k, "value": {"stringValue": str(v)[:512]}})
 
@@ -125,23 +128,21 @@ _OUTCOME_SEVERITY: dict[str, tuple[int, str]] = {
 
 
 def _duration_sec(row: dict):
-    """Wall-clock seconds between started_at and the last activity, or None."""
-    from datetime import datetime
+    """Wall-clock seconds between started_at and the last activity, or None.
 
-    def _parse(v):
-        t = str(v or "").strip().replace("Z", "+00:00")
-        if not t:
-            return None
-        try:
-            return datetime.fromisoformat(t)
-        except ValueError:
-            return None
-
-    start = _parse(row.get("started_at"))
-    end = _parse(row.get("ended_at") or row.get("last_active_at"))
-    if start is None or end is None:
+    Uses to_unix_nano() for both endpoints so mixed timezone-aware and naive
+    UTC timestamps never raise TypeError, and epoch integers work consistently.
+    """
+    start_ns = to_unix_nano(row.get("started_at"))
+    if start_ns is None:
         return None
-    delta = (end - start).total_seconds()
+    end_ns = (
+        to_unix_nano(row.get("ended_at"))
+        or to_unix_nano(row.get("last_active_at"))
+    )
+    if end_ns is None:
+        return None
+    delta = (end_ns - start_ns) / 1_000_000_000
     return round(delta, 3) if delta >= 0 else None
 
 
@@ -154,11 +155,14 @@ def _session_to_log_record(row: dict) -> dict:
     buyer who already runs one of those than a competing view inside
     ClawMetry would be.
     """
-    ts = row.get("last_active_at") or row.get("ended_at") or row.get("started_at")
-    nanos = to_unix_nano(ts)
+    nanos = (
+        to_unix_nano(row.get("last_active_at"))
+        or to_unix_nano(row.get("ended_at"))
+        or to_unix_nano(row.get("started_at"))
+    )
     ts_ns = str(nanos) if nanos else "0"
 
-    outcome = str(row.get("outcome") or "") or "unknown"
+    outcome = (str(row.get("outcome") or "")).strip() or "unknown"
     sev_num, sev_text = _OUTCOME_SEVERITY.get(outcome, (9, "INFO"))
 
     attrs: list[dict] = []
@@ -171,7 +175,8 @@ def _session_to_log_record(row: dict) -> dict:
         elif isinstance(v, int):
             attrs.append({"key": k, "value": {"intValue": str(v)}})
         elif isinstance(v, float):
-            attrs.append({"key": k, "value": {"doubleValue": v}})
+            if math.isfinite(v):
+                attrs.append({"key": k, "value": {"doubleValue": v}})
         else:
             attrs.append({"key": k, "value": {"stringValue": str(v)[:512]}})
 
@@ -183,22 +188,26 @@ def _session_to_log_record(row: dict) -> dict:
     _add("outcome", outcome)
     _add("status", row.get("status"))
     conf = row.get("outcome_confidence")
-    if conf is not None:
+    if conf is not None and not isinstance(conf, bool):
         try:
-            _add("outcome_confidence", float(conf))
+            f = float(conf)
+            if math.isfinite(f):
+                _add("outcome_confidence", f)
         except (TypeError, ValueError):
             pass
     cost = row.get("cost_usd")
-    if cost is not None:
+    if cost is not None and not isinstance(cost, bool):
         try:
-            _add("cost_usd", float(cost))
+            f = float(cost)
+            if math.isfinite(f):
+                _add("cost_usd", f)
         except (TypeError, ValueError):
             pass
     tokens = row.get("total_tokens")
-    if tokens is not None:
+    if tokens is not None and not isinstance(tokens, bool):
         try:
             _add("total_tokens", int(tokens))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     dur = _duration_sec(row)
     if dur is not None:
@@ -234,7 +243,7 @@ def _build_otlp_envelope(
     log_records = (
         records
         if records is not None
-        else [_event_to_log_record(e) for e in events]
+        else [_event_to_log_record(e) for e in events if isinstance(e, dict)]
     )
     return {
         "resourceLogs": [
@@ -335,13 +344,14 @@ def api_otel_export():
     shape = (request.args.get("shape") or "events").strip().lower()
     if shape in ("sessions", "session"):
         window = (request.args.get("window") or "7d").strip().lower()
-        runtime = (request.args.get("runtime") or "").strip() or None
+        runtime_raw = (request.args.get("runtime") or "").strip()
+        runtime = None if not runtime_raw or runtime_raw.lower() == "all" else runtime_raw
         rows = _fetch_sessions(limit, window, runtime)
         return jsonify(
             _build_otlp_envelope(
                 [],
                 scope="clawmetry.sessions",
-                records=[_session_to_log_record(r) for r in rows],
+                records=[_session_to_log_record(r) for r in rows if isinstance(r, dict)],
             )
         )
     events = _fetch_events(limit)
