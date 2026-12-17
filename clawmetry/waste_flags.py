@@ -18,8 +18,10 @@ it is a wrong one.
 """
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Iterable
+import math
+from typing import Any, Iterable, Optional
 
 logger = logging.getLogger("clawmetry.waste_flags")
 
@@ -98,6 +100,36 @@ _ERROR_EVENT_TYPES = frozenset({
     "exception", "guardrail.blocked", "budget_blocked",
 })
 _STATUS_KEYS = ("status", "status_code", "statusCode", "http_status")
+_EXIT_KEYS = ("exit_code", "exitCode", "returncode", "exit_status")
+
+
+def _parse_bool_flag(v: Any) -> Optional[bool]:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return (v != 0) if math.isfinite(v) else None
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _parse_int(v: Any) -> Optional[int]:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return int(v) if math.isfinite(v) and v.is_integer() else None
+    if isinstance(v, str):
+        try:
+            return int(v.strip())
+        except ValueError:
+            return None
+    return None
 
 
 def _free_event_is_real_error(event: Any) -> bool:
@@ -115,51 +147,35 @@ def _free_event_is_real_error(event: Any) -> bool:
         if et in _ERROR_EVENT_TYPES or et.endswith(".error") or et.endswith("_error"):
             return True
         data = event.get("data")
-        if isinstance(data, (bytes, bytearray)):
+        if isinstance(data, (bytes, bytearray, memoryview, str)):
             try:
-                import json as _json
-                data = _json.loads(bytes(data).decode("utf-8", "replace"))
-            except Exception:
-                data = None
-        if isinstance(data, str):
-            try:
-                import json as _json
-                data = _json.loads(data)
+                raw = data if isinstance(data, str) else bytes(data).decode("utf-8", "replace")
+                data = json.loads(raw)
             except Exception:
                 data = None
         if not isinstance(data, dict):
             return False
-        holders = [data]
         msg = data.get("message")
-        if isinstance(msg, dict):
-            holders.append(msg)
+        holders = [data, msg] if isinstance(msg, dict) else [data]
         for h in holders:
             for k in ("is_error", "isError"):
                 if k in h:
-                    return bool(h.get(k))
-        err = data.get("error")
-        if isinstance(err, dict):
-            return bool(err)
-        if isinstance(err, str) and err.strip():
-            return True
-        if err is True:
-            return True
-        for k in ("exit_code", "exitCode", "returncode", "exit_status"):
-            if k in data:
-                try:
-                    return int(data.get(k)) != 0
-                except (TypeError, ValueError):
-                    continue
+                    flag = _parse_bool_flag(h.get(k))
+                    if flag is not None:
+                        return flag
+        for h in holders:
+            err = h.get("error")
+            if (isinstance(err, dict) and err) or (isinstance(err, str) and err.strip()) or err is True:
+                return True
+        for h in holders:
+            for k in _EXIT_KEYS:
+                code = _parse_int(h.get(k))
+                if code is not None and code != 0:
+                    return True
         for h in holders:
             for k in _STATUS_KEYS:
-                v = h.get(k)
-                if isinstance(v, bool):
-                    continue
-                try:
-                    n = int(v)
-                except (TypeError, ValueError):
-                    continue
-                if 400 <= n <= 599:
+                n = _parse_int(h.get(k))
+                if n is not None and 400 <= n <= 599:
                     return True
         return False
     except Exception:
