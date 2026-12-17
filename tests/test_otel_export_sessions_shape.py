@@ -203,3 +203,105 @@ def test_empty_result_is_a_valid_envelope(grace, monkeypatch):
         r = c.get("/api/otel/export?shape=sessions")
         assert r.status_code == 200
         assert r.get_json()["resourceLogs"][0]["scopeLogs"][0]["logRecords"] == []
+
+
+def test_duration_sec_handles_mixed_tz_naive_epoch_and_corrupt_ended_at():
+    rec_mixed = O._session_to_log_record({
+        "session_id": "claude_code:s1",
+        "outcome": "success",
+        "started_at": "2026-08-24T10:00:00Z",
+        "last_active_at": "2026-08-24T10:05:30",
+    })
+    assert _attrs(rec_mixed)["duration_sec"] == 330.0
+
+    rec_epoch = O._session_to_log_record({
+        "session_id": "claude_code:s2",
+        "outcome": "success",
+        "started_at": 1797152400,
+        "ended_at": "not-a-timestamp",
+        "last_active_at": 1797152490,
+    })
+    assert _attrs(rec_epoch)["duration_sec"] == 90.0
+
+
+def test_session_time_falls_back_past_corrupt_last_active_at():
+    rec = O._session_to_log_record({
+        "session_id": "codex:s1",
+        "outcome": "success",
+        "last_active_at": "not-a-date",
+        "ended_at": "2026-12-13T09:13:56.870000+00:00",
+        "started_at": "2026-12-13T09:10:00Z",
+    })
+    assert rec["timeUnixNano"] == "1797153236870000000"
+    assert "clawmetry.time_unknown" not in _attrs(rec)
+
+
+def test_nonfinite_and_bool_numeric_attributes_are_omitted_without_crashing():
+    import json
+
+    rec = O._session_to_log_record({
+        "session_id": "codex:s1",
+        "outcome": "success",
+        "outcome_confidence": True,
+        "cost_usd": float("nan"),
+        "total_tokens": float("inf"),
+    })
+    a = _attrs(rec)
+    assert "outcome_confidence" not in a
+    assert "cost_usd" not in a
+    assert "total_tokens" not in a
+    json.dumps(rec, allow_nan=False)
+
+    rec_bool = O._session_to_log_record({
+        "session_id": "codex:s2",
+        "outcome": "success",
+        "cost_usd": True,
+        "total_tokens": True,
+    })
+    a_bool = _attrs(rec_bool)
+    assert "cost_usd" not in a_bool
+    assert "total_tokens" not in a_bool
+
+    ev_rec = O._event_to_log_record({"ts": 1797152400, "event_type": "tool", "model": float("nan")})
+    assert "model" not in _attrs(ev_rec)
+    json.dumps(ev_rec, allow_nan=False)
+
+
+def test_non_dict_rows_are_skipped_by_envelope_and_route(grace, monkeypatch):
+    monkeypatch.setattr(
+        O, "_fetch_sessions",
+        lambda limit, window, runtime: [None, "corrupt", {"session_id": "codex:s1", "outcome": "failed"}],
+    )
+    with _app().test_client() as c:
+        r = c.get("/api/otel/export?shape=sessions")
+        assert r.status_code == 200
+        recs = r.get_json()["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+        assert len(recs) == 1
+        assert _attrs(recs[0])["session_id"] == "codex:s1"
+
+    env = O._build_otlp_envelope([None, 123, {"session_id": "s1", "event_type": "tool_call"}])
+    ev_recs = env["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+    assert len(ev_recs) == 1
+    assert _attrs(ev_recs[0])["session_id"] == "s1"
+
+
+def test_whitespace_event_outcome_and_all_runtime_are_normalized(grace, monkeypatch):
+    seen = {}
+
+    def _fake(limit, window, runtime):
+        seen.update(limit=limit, window=window, runtime=runtime)
+        return []
+
+    monkeypatch.setattr(O, "_fetch_sessions", _fake)
+    with _app().test_client() as c:
+        r = c.get("/api/otel/export?shape=sessions&runtime=ALL")
+        assert r.status_code == 200
+    assert seen["runtime"] is None
+
+    ev_rec = O._event_to_log_record({"session_id": "s1", "event_type": "   "})
+    assert ev_rec["body"]["stringValue"] == "event"
+    assert _attrs(ev_rec)["event_type"] == "event"
+
+    sess_rec = O._session_to_log_record({"session_id": "s1", "outcome": "   "})
+    assert sess_rec["body"]["stringValue"] == "session.unknown"
+    assert _attrs(sess_rec)["outcome"] == "unknown"
