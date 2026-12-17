@@ -74,9 +74,14 @@ def epoch_ms(value):
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         try:
-            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            text = str(value).strip()
+            if not text:
+                return None
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            dt = datetime.fromisoformat(text)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             num = dt.timestamp() * 1000
@@ -88,6 +93,16 @@ def epoch_ms(value):
     if not math.isfinite(num) or not 0 < num < 253_402_300_800_000:
         return None
     return int(num)
+
+
+def _bound_limit(limit, default, maximum):
+    if isinstance(limit, bool) or limit is None:
+        return default
+    try:
+        value = int(limit)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return max(1, min(value, maximum))
 
 
 def clean_refs(refs):
@@ -120,8 +135,20 @@ def _row(row):
         return None
     result = dict(zip(_COLS, row))
     for field in ("details", "evidence_refs", "recovery_ref"):
-        result[field] = json.loads(result[field]) if result[field] else None
-    details = result.pop("details") or {}
+        raw = result[field]
+        if raw:
+            try:
+                result[field] = json.loads(raw)
+            except (TypeError, ValueError):
+                result[field] = None
+        else:
+            result[field] = None
+    if not isinstance(result["evidence_refs"], list):
+        result["evidence_refs"] = None
+    if not isinstance(result["recovery_ref"], dict):
+        result["recovery_ref"] = None
+    raw_details = result.pop("details")
+    details = raw_details if isinstance(raw_details, dict) else {}
     result.update({key: details.get(key) for key in _DETAIL_KEYS})
     result["schema_version"] = 1
     result["cost_provenance"] = (
@@ -377,10 +404,7 @@ class IncidentStoreMixin:
             if val not in (None, ""):
                 clauses.append(key + " = ?")
                 args.append(str(val))
-        try:
-            lim = max(1, min(int(limit), 500))
-        except (ValueError, TypeError):
-            lim = 100
+        lim = _bound_limit(limit, 100, 500)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return [_row(r) for r in self._fetch(
             f"SELECT {_SELECT} FROM incident_episodes{where} "
@@ -398,7 +422,7 @@ class IncidentStoreMixin:
             "SELECT " + ", ".join("i." + k for k in _COLS) +  # nosec B608 - _COLS is a module constant column list
             " FROM incident_heads h JOIN incident_episodes i USING (incident_id) WHERE " +
             " AND ".join(clauses) + " ORDER BY i.updated_at DESC LIMIT ?",
-            args + [max(1, min(int(limit), 1000))])]
+            args + [_bound_limit(limit, 600, 1000)])]
 
     def query_incident_window(self, *, session_id, node_id, runtime, limit=200):
         """An exact session/node window with runtime checked before the limit."""
@@ -417,4 +441,4 @@ class IncidentStoreMixin:
             "SELECT " + ",".join(_EVENT_COLS) + " FROM events "
             f"WHERE session_id=? AND node_id=? AND ({runtime_expr})=? "
             "ORDER BY ts DESC, id DESC LIMIT ?",
-            [session_id, node_id, *prefixes, runtime, max(1, min(int(limit), 200))])]
+            [session_id, node_id, *prefixes, runtime, _bound_limit(limit, 200, 200)])]
