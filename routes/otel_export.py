@@ -34,6 +34,7 @@ shape here.
 from __future__ import annotations
 
 import logging
+import math
 
 from flask import Blueprint, jsonify, request
 
@@ -50,37 +51,67 @@ _WINDOW_SECS = {"1h": 3600, "1d": 86400, "24h": 86400,
                 "7d": 7 * 86400, "30d": 30 * 86400}
 
 
+def _add_attr(attrs: list[dict], k: str, v) -> None:
+    if v is None or v == "":
+        return
+    if isinstance(v, bool):
+        attrs.append({"key": k, "value": {"boolValue": v}})
+    elif isinstance(v, int):
+        attrs.append({"key": k, "value": {"intValue": str(v)}})
+    elif isinstance(v, float):
+        if math.isfinite(v):
+            attrs.append({"key": k, "value": {"doubleValue": v}})
+    else:
+        attrs.append({"key": k, "value": {"stringValue": str(v)[:512]}})
+
+
+def _finite_float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _safe_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _event_to_log_record(ev: dict) -> dict:
     """Map a ClawMetry event row to an OTLP LogRecord (JSON)."""
+    ev = ev if isinstance(ev, dict) else {}
     nanos = to_unix_nano(ev.get("ts")) or to_unix_nano(ev.get("timestamp"))
     ts_ns = str(nanos) if nanos else "0"
-    event_type = str(ev.get("event_type") or ev.get("type") or "event")
+    raw_type = ev.get("event_type") or ev.get("type")
+    event_type = str(raw_type).strip() if raw_type is not None else ""
+    if not event_type:
+        event_type = "event"
     body = event_type
     role = ev.get("role") or ev.get("data", {}).get("role") if isinstance(ev.get("data"), dict) else ev.get("role")
 
     attrs: list[dict] = []
-    def _add(k: str, v):
-        if v is None or v == "":
-            return
-        if isinstance(v, bool):
-            attrs.append({"key": k, "value": {"boolValue": v}})
-        elif isinstance(v, (int,)):
-            attrs.append({"key": k, "value": {"intValue": str(v)}})
-        elif isinstance(v, float):
-            attrs.append({"key": k, "value": {"doubleValue": v}})
-        else:
-            attrs.append({"key": k, "value": {"stringValue": str(v)[:512]}})
-
-    _add("session_id", ev.get("session_id"))
-    _add("event_type", event_type)
-    _add("role", role)
-    _add("tool_name", ev.get("tool_name") or ev.get("toolName"))
-    _add("model", ev.get("model"))
-    _add("agent_type", _runtime_of(ev.get("agent_type"), ev.get("session_id")))
-    _add("runtime", _runtime_of(ev.get("agent_type"), ev.get("session_id")))
+    runtime = _runtime_of(ev.get("agent_type"), ev.get("session_id"))
+    _add_attr(attrs, "session_id", ev.get("session_id"))
+    _add_attr(attrs, "event_type", event_type)
+    _add_attr(attrs, "role", role)
+    _add_attr(attrs, "tool_name", ev.get("tool_name") or ev.get("toolName"))
+    _add_attr(attrs, "model", ev.get("model"))
+    _add_attr(attrs, "agent_type", runtime)
+    _add_attr(attrs, "runtime", runtime)
     if not nanos:
         # OTLP reads 0 as "unknown"; say so, or the record looks dated 1970.
-        _add("clawmetry.time_unknown", True)
+        _add_attr(attrs, "clawmetry.time_unknown", True)
 
     return {
         "timeUnixNano": ts_ns,
@@ -126,23 +157,14 @@ _OUTCOME_SEVERITY: dict[str, tuple[int, str]] = {
 
 def _duration_sec(row: dict):
     """Wall-clock seconds between started_at and the last activity, or None."""
-    from datetime import datetime
-
-    def _parse(v):
-        t = str(v or "").strip().replace("Z", "+00:00")
-        if not t:
-            return None
-        try:
-            return datetime.fromisoformat(t)
-        except ValueError:
-            return None
-
-    start = _parse(row.get("started_at"))
-    end = _parse(row.get("ended_at") or row.get("last_active_at"))
-    if start is None or end is None:
+    if not isinstance(row, dict):
         return None
-    delta = (end - start).total_seconds()
-    return round(delta, 3) if delta >= 0 else None
+    start_ns = to_unix_nano(row.get("started_at"))
+    end_ns = to_unix_nano(row.get("ended_at")) or to_unix_nano(row.get("last_active_at"))
+    if not start_ns or not end_ns:
+        return None
+    delta_ns = end_ns - start_ns
+    return round(delta_ns / 1_000_000_000, 3) if delta_ns >= 0 else None
 
 
 def _session_to_log_record(row: dict) -> dict:
@@ -154,59 +176,44 @@ def _session_to_log_record(row: dict) -> dict:
     buyer who already runs one of those than a competing view inside
     ClawMetry would be.
     """
-    ts = row.get("last_active_at") or row.get("ended_at") or row.get("started_at")
-    nanos = to_unix_nano(ts)
+    row = row if isinstance(row, dict) else {}
+    nanos = (
+        to_unix_nano(row.get("last_active_at"))
+        or to_unix_nano(row.get("ended_at"))
+        or to_unix_nano(row.get("started_at"))
+    )
     ts_ns = str(nanos) if nanos else "0"
 
-    outcome = str(row.get("outcome") or "") or "unknown"
+    raw_outcome = row.get("outcome")
+    outcome = str(raw_outcome).strip() if raw_outcome is not None else ""
+    if not outcome:
+        outcome = "unknown"
     sev_num, sev_text = _OUTCOME_SEVERITY.get(outcome, (9, "INFO"))
 
     attrs: list[dict] = []
-
-    def _add(k: str, v):
-        if v is None or v == "":
-            return
-        if isinstance(v, bool):
-            attrs.append({"key": k, "value": {"boolValue": v}})
-        elif isinstance(v, int):
-            attrs.append({"key": k, "value": {"intValue": str(v)}})
-        elif isinstance(v, float):
-            attrs.append({"key": k, "value": {"doubleValue": v}})
-        else:
-            attrs.append({"key": k, "value": {"stringValue": str(v)[:512]}})
-
     runtime = _runtime_of(row.get("agent_type"), row.get("session_id"))
-    _add("session_id", row.get("session_id"))
-    _add("runtime", runtime)
-    _add("agent_type", runtime)
-    _add("session_title", row.get("title"))
-    _add("outcome", outcome)
-    _add("status", row.get("status"))
-    conf = row.get("outcome_confidence")
+    _add_attr(attrs, "session_id", row.get("session_id"))
+    _add_attr(attrs, "runtime", runtime)
+    _add_attr(attrs, "agent_type", runtime)
+    _add_attr(attrs, "session_title", row.get("title"))
+    _add_attr(attrs, "outcome", outcome)
+    _add_attr(attrs, "status", row.get("status"))
+    conf = _finite_float(row.get("outcome_confidence"))
     if conf is not None:
-        try:
-            _add("outcome_confidence", float(conf))
-        except (TypeError, ValueError):
-            pass
-    cost = row.get("cost_usd")
+        _add_attr(attrs, "outcome_confidence", conf)
+    cost = _finite_float(row.get("cost_usd"))
     if cost is not None:
-        try:
-            _add("cost_usd", float(cost))
-        except (TypeError, ValueError):
-            pass
-    tokens = row.get("total_tokens")
+        _add_attr(attrs, "cost_usd", cost)
+    tokens = _safe_int(row.get("total_tokens"))
     if tokens is not None:
-        try:
-            _add("total_tokens", int(tokens))
-        except (TypeError, ValueError):
-            pass
+        _add_attr(attrs, "total_tokens", tokens)
     dur = _duration_sec(row)
     if dur is not None:
-        _add("duration_sec", dur)
-    _add("started_at", row.get("started_at"))
-    _add("ended_at", row.get("ended_at") or row.get("last_active_at"))
+        _add_attr(attrs, "duration_sec", dur)
+    _add_attr(attrs, "started_at", row.get("started_at"))
+    _add_attr(attrs, "ended_at", row.get("ended_at") or row.get("last_active_at"))
     if not nanos:
-        _add("clawmetry.time_unknown", True)
+        _add_attr(attrs, "clawmetry.time_unknown", True)
 
     return {
         "timeUnixNano": ts_ns,
@@ -226,15 +233,15 @@ def _build_otlp_envelope(
     """Wrap LogRecords in the OTLP/JSON resourceLogs/scopeLogs envelope.
 
     ``events`` keeps the original positional contract (event rows, mapped
-    here). ``records`` lets a caller pass already-built LogRecords — the
-    session shape below builds its own — and ``scope`` names which stream
+    here). ``records`` lets a caller pass already-built LogRecords (the
+    session shape below builds its own), and ``scope`` names which stream
     the receiver is looking at, so a collector can route sessions and events
     to different destinations.
     """
     log_records = (
         records
         if records is not None
-        else [_event_to_log_record(e) for e in events]
+        else [_event_to_log_record(e) for e in events if isinstance(e, dict)]
     )
     return {
         "resourceLogs": [
@@ -335,13 +342,14 @@ def api_otel_export():
     shape = (request.args.get("shape") or "events").strip().lower()
     if shape in ("sessions", "session"):
         window = (request.args.get("window") or "7d").strip().lower()
-        runtime = (request.args.get("runtime") or "").strip() or None
+        raw_runtime = (request.args.get("runtime") or "").strip()
+        runtime = None if not raw_runtime or raw_runtime.lower() == "all" else raw_runtime
         rows = _fetch_sessions(limit, window, runtime)
         return jsonify(
             _build_otlp_envelope(
                 [],
                 scope="clawmetry.sessions",
-                records=[_session_to_log_record(r) for r in rows],
+                records=[_session_to_log_record(r) for r in rows if isinstance(r, dict)],
             )
         )
     events = _fetch_events(limit)
