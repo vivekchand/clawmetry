@@ -120,3 +120,194 @@ def test_entry_category_valid(entry, idx):
         f"Entry {idx} unknown category {entry['category']!r}; "
         f"valid: {sorted(_KNOWN_CATEGORIES)}"
     )
+
+
+# Route and persistence regression guards (routes/dives.py)
+
+
+def _dives_client(monkeypatch, tmp_path):
+    import flask as _flask
+    if not isinstance(getattr(_flask, "Flask", None), type):
+        pytest.skip("Flask not installed")
+    import routes.dives as rd
+
+    dives_dir = tmp_path / "dives"
+    dives_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(rd, "_dives_dir", lambda: str(dives_dir))
+    app = _flask.Flask(__name__)
+    app.config["TESTING"] = True
+    app.register_blueprint(rd.bp_dives)
+    return app.test_client(), rd, dives_dir
+
+
+def test_dives_query_and_save_reject_non_dict_payloads_and_non_string_fields(monkeypatch, tmp_path):
+    client, _rd, _dives_dir = _dives_client(monkeypatch, tmp_path)
+
+    r_list_q = client.post("/api/dives/query", json=[1, 2])
+    assert r_list_q.status_code == 400
+    r_int_q = client.post("/api/dives/query", json={"question": 123})
+    assert r_int_q.status_code == 400
+
+    r_list_s = client.post("/api/dives/save", json=[1, 2])
+    assert r_list_s.status_code == 400
+    r_int_s = client.post("/api/dives/save", json={"question": 123, "sql": "SELECT 1", "name": "ok"})
+    assert r_int_s.status_code == 400
+    r_int_name = client.post("/api/dives/save", json={"question": "q", "sql": "SELECT 1", "name": 99})
+    assert r_int_name.status_code == 400
+    r_bad_spec = client.post(
+        "/api/dives/save",
+        json={"question": "Daily cost", "sql": "SELECT 1", "name": "Daily", "chart_spec": "bad"},
+    )
+    assert r_bad_spec.status_code == 400
+
+
+def test_dives_query_filters_malformed_history_and_guards_non_list_store_rows(monkeypatch, tmp_path):
+    client, rd, _dives_dir = _dives_client(monkeypatch, tmp_path)
+    seen_history = []
+
+    class _FakeStore:
+        def __init__(self, result):
+            self._result = result
+
+        def dives_table_columns(self, table):
+            return [{"name": "cost_usd", "ctype": "DOUBLE"}]
+
+        def raw_select_safe(self, sql):
+            return self._result
+
+    def fake_llm(question, store, history=None):
+        seen_history.append(history)
+        from clawmetry.dives_prompt import build_dives_prompt
+        build_dives_prompt(question, store, history=history)
+        return {
+            "sql": "SELECT 1 AS total",
+            "chart_type": "number",
+            "x": "total",
+            "y": "total",
+            "title": "Total sessions",
+            "description": "Total recorded sessions.",
+        }
+
+    monkeypatch.setattr(rd, "_call_llm_for_sql", fake_llm)
+    monkeypatch.setattr(rd, "_get_store", lambda: _FakeStore([{"total": 5}]))
+
+    r_ok = client.post(
+        "/api/dives/query",
+        json={
+            "question": "Show total sessions",
+            "history": [
+                "not-a-dict",
+                {"question": 123, "sql": "SELECT 1"},
+                {"question": "Prior question", "sql": "SELECT 1"},
+            ],
+        },
+    )
+    assert r_ok.status_code == 200
+    assert seen_history[-1] == [{"question": "Prior question", "sql": "SELECT 1"}]
+    assert len(rd._read_history()) == 1
+
+    monkeypatch.setattr(rd, "_get_store", lambda: _FakeStore({"error": "store busy"}))
+    r_bad_rows = client.post("/api/dives/query", json={"question": "Show total sessions again"})
+    assert r_bad_rows.status_code == 200
+    body = r_bad_rows.get_json()
+    assert body["rows"] == []
+    assert body.get("error")
+    assert len(rd._read_history()) == 1
+
+
+def test_dives_call_llm_guards_malformed_responses_uppercase_fence_and_blank_sql(monkeypatch, tmp_path):
+    _client, rd, _dives_dir = _dives_client(monkeypatch, tmp_path)
+    import routes.advisor as adv
+
+    monkeypatch.setattr(adv, "_load_anthropic_auth", lambda: ("api_key", "sk-test"))
+
+    monkeypatch.setattr(adv, "_call_anthropic_api", lambda *a, **kw: None)
+    with pytest.raises(ValueError, match="^upstream_error:"):
+        rd._call_llm_for_sql("Show cost", store=None)
+
+    monkeypatch.setattr(adv, "_call_anthropic_api", lambda *a, **kw: {"_error": True, "body": None})
+    with pytest.raises(ValueError, match="^upstream_error:"):
+        rd._call_llm_for_sql("Show cost", store=None)
+
+    monkeypatch.setattr(
+        adv,
+        "_call_anthropic_api",
+        lambda *a, **kw: {
+            "content": [{
+                "type": "text",
+                "text": '```JSON\n{"sql": " SELECT 1 AS n ", "chart_type": "bar", "x": "n", "y": "n", "title": "Session count"}\n```',
+            }]
+        },
+    )
+    spec = rd._call_llm_for_sql("Show cost", store=None)
+    assert spec["sql"] == "SELECT 1 AS n"
+    assert spec["chart_type"] == "bar"
+
+    monkeypatch.setattr(
+        adv,
+        "_call_anthropic_api",
+        lambda *a, **kw: {
+            "content": [{
+                "type": "text",
+                "text": '{"sql": "   ", "chart_type": "bar", "x": "a", "y": "b", "title": "Cost"}',
+            }]
+        },
+    )
+    with pytest.raises(ValueError, match="^incomplete_response:"):
+        rd._call_llm_for_sql("Show cost", store=None)
+
+
+def test_dives_list_read_get_delete_guard_empty_slug_history_and_corrupt_files(monkeypatch, tmp_path):
+    client, _rd, dives_dir = _dives_client(monkeypatch, tmp_path)
+
+    (dives_dir / ".json").write_text('{"name": "hidden-dot"}', encoding="utf-8")
+    (dives_dir / "_history.json").write_text('[{"question": "q", "sql": "SELECT 1"}]', encoding="utf-8")
+    (dives_dir / ".tmp-orphan.json").write_text('{"name": "tmp"}', encoding="utf-8")
+    (dives_dir / "corrupt-list.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (dives_dir / "bad-spec.json").write_text(
+        '{"slug": "bad-spec", "name": "Recovered", "question": "q", "sql": 123, "chart_spec": "bad"}',
+        encoding="utf-8",
+    )
+
+    r_list = client.get("/api/dives")
+    assert r_list.status_code == 200
+    dives = r_list.get_json()["dives"]
+    assert [d["slug"] for d in dives] == ["bad-spec"]
+    assert dives[0]["chart_type"] is None
+
+    assert client.get("/api/dives/!!!").status_code == 404
+    assert client.delete("/api/dives/!!!").status_code == 404
+    assert (dives_dir / ".json").is_file()
+
+    assert client.get("/api/dives/corrupt-list").status_code == 404
+
+    r_get = client.get("/api/dives/bad-spec")
+    assert r_get.status_code == 200
+    assert r_get.get_json()["rows"] == []
+
+
+def test_dives_save_and_history_roundtrip_utf8_and_atomic_write(monkeypatch, tmp_path):
+    client, rd, dives_dir = _dives_client(monkeypatch, tmp_path)
+
+    r_save = client.post(
+        "/api/dives/save",
+        json={
+            "question": "Show Café spend in € for 日本語 sessions",
+            "sql": "SELECT 1 AS cost",
+            "name": "Café € Spend",
+            "chart_spec": {"chart_type": "bar", "x": "day", "y": "cost"},
+        },
+    )
+    assert r_save.status_code == 201
+    slug = r_save.get_json()["slug"]
+    assert not any(p.name.startswith(".tmp-") for p in dives_dir.iterdir())
+
+    monkeypatch.setattr(rd, "_get_store", lambda: type("S", (), {"raw_select_safe": lambda self, sql: [{"cost": 1}]})())
+    r_get = client.get(f"/api/dives/{slug}")
+    assert r_get.status_code == 200
+    assert r_get.get_json()["name"] == "Café € Spend"
+
+    (dives_dir / "_history.json").write_text('["bad", {"question": "Café €", "sql": "SELECT 1"}]', encoding="utf-8")
+    r_hist = client.get("/api/dives/history")
+    assert r_hist.status_code == 200
+    assert r_hist.get_json()["history"] == [{"question": "Café €", "sql": "SELECT 1"}]
