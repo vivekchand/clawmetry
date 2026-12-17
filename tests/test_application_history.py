@@ -399,3 +399,148 @@ def test_text_fallback_does_not_accept_corrupt_structured_metadata(store, value)
         store._conn.execute('UPDATE spans SET '+field+"=? WHERE span_id='content'", [value])
     detail = query(store, view='span_detail', trace_id='text-request', span_id='content')['span']
     assert all(detail[field] is None for field in ('attributes', 'events', 'links', 'source_metadata'))
+
+
+def test_validate_args_guards_bool_nonfinite_limit_nonstring_view_and_blank_ids():
+    from clawmetry.application_history import validate_args
+
+    base = {"agent_type": "app", "since_ms": 0, "until_ms": 1000}
+    assert validate_args({**base, "limit": float("inf")})["limit"] == 50
+    assert validate_args({**base, "limit": float("-inf")})["limit"] == 50
+    assert validate_args({**base, "limit": True})["limit"] == 50
+    assert validate_args({**base, "limit": "0"})["limit"] == 1
+    assert validate_args({**base, "view": ""})["view"] == "traces"
+
+    for bad in (
+        {"view": False},
+        {"view": 0},
+        {"view": []},
+        {"view": "trace_detail", "trace_id": "   "},
+        {"view": "span_detail", "trace_id": "t1", "span_id": " \t "},
+    ):
+        with pytest.raises(ValueError):
+            validate_args({**base, **bad})
+
+
+def test_explicit_conversation_guards_malformed_containers_and_redacted_placeholders():
+    assert explicit_conversation(None) == (None, None)
+    assert explicit_conversation({"attributes": {}}, resource="not-a-dict") == (None, None)
+    assert explicit_conversation(
+        {"conversation_id": "[REDACTED]", "conversation_source": "span:session.id"}
+    ) == (None, None)
+    assert explicit_conversation(
+        {
+            "conversation_id": "user-[email]",
+            "conversation_source": "span:session.id",
+            "attributes": {"conversation.id": "real-thread"},
+        }
+    ) == ("real-thread", "span:conversation.id")
+    assert explicit_conversation(
+        {"conversation_id": "t-1", "conversation_source": "   "}
+    ) == (None, None)
+
+
+def test_decode_memoryview_and_reject_tampered_non_base64_cursor(store):
+    from clawmetry.application_history import decode_span_content
+
+    assert decode_span_content(memoryview(b'{"k": 1}')) == {"k": 1}
+    assert decode_span_content(memoryview(b"plain text"), allow_text=True) == "plain text"
+
+    store.ingest_spans_batch([span(str(n), "t" + str(n), 110 + n) for n in range(3)])
+    first = query(store, limit=1)
+    assert first["next_cursor"]
+    tampered = query(store, limit=1, cursor=first["next_cursor"] + "!!!!")
+    assert tampered["refresh_required"] is True
+
+
+def test_nonfinite_trace_metrics_timestamps_and_malformed_session_rows(store):
+    from clawmetry.application_history import _sessions, format_trace_detail
+
+    store.ingest_span(span("s1", "t-nan", 110, cid="conv-1", cost_usd=1.25))
+    store._conn.execute(
+        "UPDATE application_history_traces "
+        "SET end_ts = CAST('NaN' AS DOUBLE), cost_usd = CAST('Infinity' AS DOUBLE) "
+        "WHERE trace_id = 't-nan'"
+    )
+    listed = query(store)["items"]
+    assert len(listed) == 1
+    assert listed[0]["duration_ms"] is None
+    assert listed[0]["cost_usd"] is None
+
+    detail = query(store, view="trace_detail", trace_id="t-nan")
+    assert detail["summary"]["duration_ms"] is None
+    assert detail["summary"]["total_cost_usd"] is None
+
+    rendered = format_trace_detail(
+        [],
+        {
+            "agent_type": "app",
+            "title": "bad",
+            "start_ts": float("nan"),
+            "end_ts": float("inf"),
+            "span_count": 1,
+            "token_count": 0,
+            "cost_usd": float("nan"),
+            "tokens_recorded_spans": 0,
+            "cost_recorded_spans": 0,
+            "model": None,
+            "model_count": 0,
+            "error_count": 0,
+        },
+        "t-bad",
+        coverage={},
+        now=float("nan"),
+    )
+    assert rendered["summary"]["duration_ms"] is None
+    assert rendered["summary"]["total_cost_usd"] is None
+
+    grouped = _sessions([
+        {
+            "conversation_id": "c1",
+            "title": "Later title",
+            "start_ms": 2000,
+            "span_count": None,
+            "error_count": True,
+            "cost_usd": float("nan"),
+            "token_count": 10,
+        },
+        {
+            "conversation_id": "c1",
+            "title": "",
+            "start_ms": 3000,
+            "span_count": 2,
+            "error_count": 1,
+            "cost_usd": 0.5,
+            "token_count": None,
+        },
+    ])
+    assert len(grouped) == 1
+    assert grouped[0]["start_ms"] == 2000
+    assert grouped[0]["last_ms"] == 3000
+    assert grouped[0]["title"] == "Later title"
+    assert grouped[0]["span_count"] == 2
+    assert grouped[0]["error_count"] == 1
+    assert grouped[0]["cost_usd"] == pytest.approx(0.5)
+    assert grouped[0]["token_count"] == 10
+
+
+def test_snapshot_cache_does_not_reuse_future_entry_after_clock_step_back(store, monkeypatch):
+    import clawmetry.application_history as history
+
+    clock = [1000.0]
+    monkeypatch.setattr(history.time, "time", lambda: clock[0])
+    store.ingest_span(span("s1", "t1", 110))
+    first = query(store)
+    assert len(first["items"]) == 1
+
+    store.ingest_span(span("s2", "t2", 120))
+    clock[0] = 900.0
+    refreshed = query(store)
+    assert len(refreshed["items"]) == 2
+
+    clock[0] = 900.0006
+    cached_a = query(store)
+    store.ingest_span(span("s3", "t3", 130))
+    cached_b = query(store)
+    assert cached_b["as_of_ms"] == cached_a["as_of_ms"]
+    assert len(cached_b["items"]) == 2

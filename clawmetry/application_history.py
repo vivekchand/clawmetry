@@ -27,8 +27,18 @@ _CONVERSATION_KEYS = (
     "gen_ai.conversation.id", "traceloop.association.properties.thread_id",
     "session.id", "conversation.id", "openclaw.session_id", "session_id",
 )
+_REDACTED_CONVERSATION_RE = re.compile(
+    r"\[(?:email|phone|card|iban|national_id|REDACTED[^\]]*|WITHHELD[^\]]*)\]", re.I
+)
+_CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 _caches = weakref.WeakKeyDictionary()
 _caches_lock = threading.Lock()
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def decode_span_content(value, *, allow_text=False):
@@ -41,7 +51,12 @@ def decode_span_content(value, *, allow_text=False):
     """
     if value is None:
         return None
-    raw = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else value
+    if isinstance(value, memoryview):
+        raw = value.tobytes().decode("utf-8")
+    elif isinstance(value, (bytes, bytearray)):
+        raw = value.decode("utf-8")
+    else:
+        raw = value
     def finite_float(token):
         number = float(token)
         if not math.isfinite(number):
@@ -59,19 +74,24 @@ def decode_span_content(value, *, allow_text=False):
 
 def explicit_conversation(span, resource=None):
     """Return evidence, never the generated compatibility session fallback."""
+    if not isinstance(span, dict):
+        return None, None
     value = span.get("conversation_id")
     source = span.get("conversation_source")
-    if isinstance(value, str) and value.strip() and len(value) <= 1024 and isinstance(source, str) and source:
+    if (isinstance(value, str) and value.strip() and len(value) <= 1024
+            and not _REDACTED_CONVERSATION_RE.search(value)
+            and isinstance(source, str) and source.strip()):
         return value, source[:128]
     attrs = span.get("attributes")
     attrs = attrs if isinstance(attrs, dict) else {}
+    res = resource if isinstance(resource, dict) else {}
     for key in _CONVERSATION_KEYS:
-        for level, values in (("span", attrs), ("resource", resource or {})):
+        for level, values in (("span", attrs), ("resource", res)):
             value = values.get(key)
             if isinstance(value, str) and value.strip() and len(value) <= 1024:
                 # Legacy attributes may already have lost identity to redaction.
                 # A shared placeholder cannot be used as a conversation key.
-                if re.search(r"\[(?:email|phone|card|iban|national_id|REDACTED[^\]]*|WITHHELD[^\]]*)\]", value, re.I):
+                if _REDACTED_CONVERSATION_RE.search(value):
                     continue
                 return value, level + ":" + key
     return None, None
@@ -84,8 +104,9 @@ def validate_args(raw):
     app = raw.get("agent_type")
     if not isinstance(app, str) or not app.strip() or len(app) > 256:
         raise ValueError("Choose an application to view its history.")
-    view = raw.get("view") or "traces"
-    if view not in ("traces", "sessions", "trace_detail", "span_detail", "costs"):
+    raw_view = raw.get("view")
+    view = "traces" if raw_view is None or raw_view == "" else raw_view
+    if not isinstance(view, str) or view not in ("traces", "sessions", "trace_detail", "span_detail", "costs"):
         raise ValueError("Choose Sessions or Traces.")
     bounds = []
     for key in ("since_ms", "until_ms"):
@@ -104,7 +125,7 @@ def validate_args(raw):
         raise ValueError("The end of the range must follow the start.")
     trace_id, span_id = raw.get("trace_id"), raw.get("span_id")
     for value in (trace_id, span_id):
-        if value is not None and (not isinstance(value, str) or not value or len(value) > 256):
+        if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 256):
             raise ValueError("Choose a recorded request.")
     if view in ("trace_detail", "span_detail") and not trace_id:
         raise ValueError("Choose a recorded request.")
@@ -115,10 +136,14 @@ def validate_args(raw):
     for value, cap in ((cid, 1024), (cursor, 2048)):
         if value is not None and (not isinstance(value, str) or len(value) > cap):
             raise ValueError("Refresh this history view.")
-    try:
-        limit = int(raw.get("limit") or 50)
-    except (ValueError, TypeError):
+    raw_limit = raw.get("limit")
+    if raw_limit is None or raw_limit == "" or isinstance(raw_limit, bool) or raw_limit == 0:
         limit = 50
+    else:
+        try:
+            limit = int(raw_limit)
+        except (ValueError, TypeError, OverflowError):
+            limit = 50
     result = dict(agent_type=app, view=view, since_ms=bounds[0], until_ms=bounds[1],
                 conversation_id=cid or None, trace_id=trace_id, span_id=span_id, cursor=cursor or None, limit=max(1, min(100, limit)))
     if view == "costs":
@@ -143,7 +168,12 @@ class _Snapshots:
 
     def read_cursor(self, token, fingerprint):
         try:
-            data = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+            if not isinstance(token, str) or not _CURSOR_RE.fullmatch(token):
+                return None
+            padded = (token + "=" * (-len(token) % 4)).encode("ascii")
+            data = base64.b64decode(padded, altchars=b"-_", validate=True)
+            if len(data) < 32:
+                return None
             body, mac = data[:-32], data[-32:]
             if not hmac.compare_digest(mac, hmac.new(self.secret, body, hashlib.sha256).digest()):
                 return None
@@ -199,28 +229,46 @@ def _read_traces(store, args):
     capped = len(rows) > MAX_ROWS
     traces = [dict(zip(columns, r)) for r in rows[:MAX_ROWS]]
     for trace in traces:
-        trace["start_ms"] = round(trace.pop("start_ts") * 1000)
-        end = trace.pop("end_ts")
-        trace["duration_ms"] = max(0, round(end * 1000) - trace["start_ms"]) if end is not None else None
+        start = _finite_number(trace.pop("start_ts"))
+        end = _finite_number(trace.pop("end_ts"))
+        trace["start_ms"] = round(start * 1000) if start is not None else 0
+        trace["duration_ms"] = (
+            max(0, round(end * 1000) - trace["start_ms"])
+            if start is not None and end is not None else None
+        )
+        for key, val in trace.items():
+            if isinstance(val, float) and not math.isfinite(val):
+                trace[key] = None
     return traces, capped
 
 
 def _sessions(traces):
     sessions = {}
     for trace in reversed(traces):
-        cid = trace["conversation_id"]
+        if not isinstance(trace, dict):
+            continue
+        cid = trace.get("conversation_id")
         if not cid:
             continue
-        row = sessions.setdefault(cid, dict(conversation_id=cid, title=trace["title"],
-            start_ms=trace["start_ms"], last_ms=trace["start_ms"], trace_count=0,
+        raw_start = _finite_number(trace.get("start_ms"))
+        start_ms = round(raw_start) if raw_start is not None else 0
+        title = trace.get("title")
+        row = sessions.setdefault(cid, dict(conversation_id=cid, title=title,
+            start_ms=start_ms, last_ms=start_ms, trace_count=0,
             span_count=0, error_count=0, cost_usd=None, token_count=None))
-        row["last_ms"] = max(row["last_ms"], trace["start_ms"])
+        row["start_ms"] = min(row["start_ms"], start_ms)
+        row["last_ms"] = max(row["last_ms"], start_ms)
+        if (not isinstance(row["title"], str) or not row["title"].strip()) and isinstance(title, str) and title.strip():
+            row["title"] = title
         for field in ("span_count", "error_count"):
-            row[field] += trace[field]
+            val = trace.get(field)
+            if isinstance(val, int) and not isinstance(val, bool):
+                row[field] += val
         row["trace_count"] += 1
         for field in ("cost_usd", "token_count"):
-            if trace[field] is not None:
-                row[field] = (row[field] or 0) + trace[field]
+            val = _finite_number(trace.get(field))
+            if val is not None:
+                row[field] = (row[field] or 0) + val
     return sorted(sessions.values(), key=lambda r: (r["last_ms"], r["conversation_id"]), reverse=True)
 
 
@@ -250,7 +298,7 @@ def query_history(store, **raw):
         else:
             # Repeated active-view fetches share a 15-second immutable result.
             found = next(((k, v) for k, v in reversed(cache.entries.items())
-                          if v["fingerprint"] == fingerprint and now - v["as_of_ms"] / 1000 < 15), None)
+                          if v["fingerprint"] == fingerprint and 0 <= now - v["created_at"] < 15), None)
             if found:
                 identity, entry = found
             else:
@@ -263,7 +311,7 @@ def query_history(store, **raw):
                 used = 0
                 bounded = []
                 for item in items:
-                    used += len(json.dumps(item, ensure_ascii=True).encode())
+                    used += len(json.dumps(item, ensure_ascii=True, allow_nan=False).encode())
                     if used > MAX_BYTES:
                         byte_capped = True
                         break
@@ -271,7 +319,7 @@ def query_history(store, **raw):
                 identity = secrets.token_urlsafe(18)
                 entry = dict(history_index_complete=prepared.get("trace_index_complete") == "1",
                              conversation_backfill_complete=prepared.get("conversation_backfill_complete") == "1",
-                             items=bounded, as_of_ms=round(now * 1000), expires_at=now + SNAPSHOT_TTL,
+                             items=bounded, created_at=now, as_of_ms=round(now * 1000), expires_at=now + SNAPSHOT_TTL,
                              fingerprint=fingerprint, truncated=capped or byte_capped,
                              ungrouped_traces=sum(not t["conversation_id"] for t in traces))
                 cache.entries[identity] = entry
@@ -346,18 +394,21 @@ def format_trace_detail(rows, full, trace_id, *, coverage, now=None):
     spans, roots = _build_spans_from_store(rows)
     summary = _summarize_spans(trace_id, spans)
     if full:
-        start = full["start_ts"]
-        end = full.get("end_ts")
+        start = _finite_number(full.get("start_ts"))
+        end = _finite_number(full.get("end_ts"))
+        cost_usd = _finite_number(full.get("cost_usd"))
         summary.update(title=full["title"], agent_type=full["agent_type"], span_count=full["span_count"],
-                       total_tokens=full["token_count"], total_cost_usd=full["cost_usd"],
+                       total_tokens=full["token_count"], total_cost_usd=cost_usd,
                        tokens_recorded=bool(full["tokens_recorded_spans"]), cost_recorded=bool(full["cost_recorded_spans"]),
                        model=full["model"], model_count=full["model_count"], error_count=full["error_count"],
-                       start_ms=round(start*1000),
-                       duration_ms=max(0, round((end-start)*1000)) if end is not None else None,
+                       start_ms=round(start * 1000) if start is not None else summary.get("start_ms", 0),
+                       duration_ms=max(0, round((end - start) * 1000)) if start is not None and end is not None else None,
                        status="error" if full["error_count"] else "ok")
+    ts_now = _finite_number(now)
+    ts_now = time.time() if ts_now is None else ts_now
     return dict(protocol=PROTOCOL, available=bool(rows), trace_id=trace_id, summary=summary,
                 spans=spans, root_span_ids=roots, agent_graph=_build_agent_graph(spans), source="spans",
-                coverage=dict(coverage), as_of_ms=round((time.time() if now is None else now)*1000))
+                coverage=dict(coverage), as_of_ms=round(ts_now * 1000))
 
 
 def invalidate_history(store):
