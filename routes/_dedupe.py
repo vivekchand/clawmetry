@@ -22,31 +22,29 @@ Usage::
 
 from __future__ import annotations
 
-from datetime import datetime
+from clawmetry.otlp_time import to_unix_nano
 
 # ``assistant``/``message`` outrank ``model.completed`` inside one bucket.
 _RICHER = {"assistant": 2, "message": 2, "model.completed": 1}
 
 
-def _ts_sec(ts_str) -> int:
-    """ISO-8601 string → integer epoch second. Returns 0 on any failure."""
-    if not ts_str or not isinstance(ts_str, str):
-        return 0
-    try:
-        return int(datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp())
-    except Exception:
-        return 0
+def _ts_sec(ts) -> int | None:
+    """Use UTC for naive times and keep unknown times out of sibling buckets."""
+    nanos = to_unix_nano(ts)
+    return None if nanos is None else nanos // 1_000_000_000
 
 
 def build_sibling_bucket_max(rows) -> dict:
-    """Pass 1: scan rows once, return ``{(sid, sec±1): max_rank}``."""
+    """Index rich envelopes. A slim row cannot suppress another row."""
     bucket_max: dict = {}
     for r in rows:
         et = (r.get("event_type") or "").strip()
-        if et not in _RICHER:
+        if et not in _RICHER or et == "model.completed":
             continue
         sid = r.get("session_id") or ""
-        sec = _ts_sec(r.get("ts") or "")
+        sec = _ts_sec(r.get("ts"))
+        if sec is None:
+            continue
         rank = _RICHER[et]
         for key in ((sid, sec - 1), (sid, sec), (sid, sec + 1)):
             if bucket_max.get(key, 0) < rank:
@@ -59,8 +57,10 @@ def is_sibling_dup(row, bucket_max: dict) -> bool:
     envelope already in its ``(sid, sec)`` bucket. Non-sibling event types
     always return False (they don't have a paired writer)."""
     et = (row.get("event_type") or "").strip()
-    if et not in _RICHER:
+    if et != "model.completed" or not bucket_max:
         return False
     sid = row.get("session_id") or ""
-    sec = _ts_sec(row.get("ts") or "")
+    sec = _ts_sec(row.get("ts"))
+    if sec is None:
+        return False
     return bucket_max.get((sid, sec), 0) > _RICHER[et]
