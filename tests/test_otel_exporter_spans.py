@@ -205,6 +205,31 @@ def test_iso_to_nano_treats_naive_iso_as_utc_supports_epoch_ms_and_clamps_span_e
     assert int(span["endTimeUnixNano"]) == int(span["startTimeUnixNano"])
 
 
+def test_session_span_preserves_submicrosecond_duration():
+    span = oe._session_to_span(dict(
+        SESSION,
+        started_at="2026-12-13T09:13:56.123456123Z",
+        updated_at="2026-12-13T10:13:56.123456789+01:00",
+    ))
+    assert span["startTimeUnixNano"] == "1797153236123456123"
+    assert span["endTimeUnixNano"] == "1797153236123456789"
+
+
+@pytest.mark.parametrize("timestamp, expected", [
+    ("2026-12-13T09:13:56.342000", "1797153236342000000"),
+    (1797153236123456789, "1797153236123456789"),
+    ("1797153236.123456789", "1797153236123456789"),
+])
+def test_tool_span_preserves_exact_timestamp(timestamp, expected):
+    span, = oe._tool_event_to_span(dict(TOOL_EVENT, ts=timestamp))
+    assert span["startTimeUnixNano"] == span["endTimeUnixNano"] == expected
+
+
+@pytest.mark.parametrize("value", ["2026-07-30", "1.7853696e9"])
+def test_legacy_span_timestamp_forms(value):
+    assert oe._iso_to_nano(value) == 1785369600000000000
+
+
 def test_session_to_span_guards_nonfinite_bool_bad_metrics_and_strict_json():
     assert oe._session_to_span("not-a-dict") is None
     assert oe._session_to_span({"session_id": "   "}) is None
