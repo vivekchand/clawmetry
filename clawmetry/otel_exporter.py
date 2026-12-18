@@ -77,8 +77,8 @@ _stats: dict[str, Any] = {
     "last_rejection": None,
 }
 _stats_lock = threading.Lock()
-# Last accepted (created_at, id) per destination, mirrored to disk by
-# clawmetry/otel_export_cursor.py so a restart continues from it.
+# Read position per destination. The initial backfill boundary stays in
+# memory until a page advances the durable cursor.
 _positions: dict[str, tuple] = {}
 # Consecutive permanent refusals of the page at the cursor, per destination.
 _refusals: dict[str, int] = {}
@@ -477,6 +477,10 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
         position = _positions.get(cursor_key)
     if position is None:
         position = _cursor.load(cursor_key) or _first_position()
+        # An empty poll or a failed first POST must retry from the same
+        # boundary. With zero backfill, a moving cutoff skips every settled row.
+        with _watermark_lock:
+            position = _positions.setdefault(cursor_key, position)
 
     # Use get_store() — in the dashboard process this returns _ProxyStore which
     # forwards the read to the daemon's local_server via HTTP, so we never
