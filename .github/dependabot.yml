@@ -176,24 +176,31 @@ updates:
       #
       # tornado is pinned in exactly one set under this directory,
       # windows-enterprise-tls.txt, where it arrives only as mitmproxy's
-      # dependency for mitmweb. mitmproxy==12.3.1 -- the newest release,
-      # re-measured against PyPI 2026-12-07 -- declares
-      # `tornado<=6.5.10,>=6.5.0`, so 6.5.10 is the exact ceiling and the file
-      # already carries the newest tornado the cap admits. Every release above
-      # it (6.6, 6.6.1, 6.6.2) is outside mitmproxy's own requirement and
-      # cannot resolve beside it.
+      # dependency for mitmweb. mitmproxy==12.3.2 -- the newest release,
+      # re-measured against PyPI 2026-12-18 -- declares
+      # `tornado<=6.6.1,>=6.5.0`, so 6.6.1 is the exact ceiling and the file
+      # already carries the newest tornado the cap admits. 6.6.2, the current
+      # release, is outside mitmproxy's own requirement and cannot resolve
+      # beside it.
+      #
+      # This entry used to hold the ceiling at <=6.5.10, mitmproxy 12.3.1's
+      # cap, and the four tornado advisories behind it were declared in
+      # .github/requirements/audit-acceptance.json because every fix for them
+      # (6.6 and 6.6.1) sat above that cap. The 12.3.1 -> 12.3.2 bump widened
+      # the requirement to <=6.6.1, the re-resolve took the pin to 6.6.1, and
+      # that acceptance is gone: OSV names no advisory against any of the 53
+      # pins in that file today. What is left is the ordinary shape of this
+      # rule -- one release above the cap, held so the group bump cannot
+      # propose an install that fails to resolve.
       #
       # Without this rule the group bump proposes one anyway, and two things
       # break at once. The install is unresolvable, and
       # tests/test_python_pin_audit_coverage.py fails
-      # test_every_accepted_advisory_matches_the_version_still_pinned, because
-      # audit-acceptance.json holds this file's four accepted tornado
-      # advisories to ==6.5.10 exactly -- by design, so that a bump voids the
+      # test_every_accepted_advisory_matches_the_version_still_pinned whenever
+      # a bump moves a pin out from under a declaration in
+      # audit-acceptance.json -- by design, so that a bump voids the
       # acceptance and forces a re-measure. That takes "Syntax & Lint", a gate
-      # on every PR, red. It is happening now: #6913 rewrites the pin to
-      # 6.6.1 (and the header line beside it, to the self-contradictory
-      # "tornado==6.6.1 at the <=6.5.10 ceiling") and is red on exactly that
-      # assertion.
+      # on every PR, red.
       #
       # Why this is a security change and not tidying: while an un-mergeable
       # group PR is open, Dependabot answers
@@ -214,47 +221,48 @@ updates:
       #
       # Nothing rots silently behind it. scripts/audit_python_pins.py audits
       # every set under .github/requirements/ and this one is not exempt, so an
-      # advisory naming tornado fails "Python dependency audit" out loud; the
-      # four already accepted are declared, with their exposure analysed, in
-      # .github/requirements/audit-acceptance.json and the pin file's header.
-      # What is given up is an automatic PR that could not install, not the
-      # verdict.
+      # advisory naming tornado fails "Python dependency audit" out loud rather
+      # than passing unnoticed. The held version is clean today: OSV reports 0
+      # advisories for tornado==6.6.1 (2026-12-18). What is given up is an
+      # automatic PR that could not install, not the verdict.
       #
-      # Lift this when the CAP moves -- when a mitmproxy release widens its
-      # tornado requirement. At that point the bump is a mitmproxy bump and a
-      # re-resolve, which is what the pin file's header already requires and
-      # what clears the four advisories, every fix for which is above the cap.
-      - dependency-name: "tornado"       # mitmproxy 12.3.1 caps it at <=6.5.10
-        versions: [">=6.6"]
+      # Move this when the CAP moves -- when a mitmproxy release widens its
+      # tornado requirement again. At that point the bump is a mitmproxy bump
+      # and a re-resolve (scripts/resolve_windows_pins.py --write), which is
+      # what the pin file's header already requires, never a hand-edit of the
+      # tornado line on its own.
+      - dependency-name: "tornado"       # mitmproxy 12.3.2 caps it at <=6.6.1
+        versions: [">6.6.1"]
       # aioquic -- the second DEPENDENCY cap in this block, same shape as
       # tornado above and spelled out for the same reason.
       #
       # aioquic is pinned in exactly one set under this directory,
-      # windows-enterprise-tls.txt, and it brings pylsqpack with it. That file
-      # pins pylsqpack==0.3.24, and aioquic's requirement on it moves at
-      # 1.5.0: 1.2.0 through 1.4.0 declare `pylsqpack<0.4.0,>=0.3.3`, and
-      # every release from 1.5.0 up declares `pylsqpack<2.0.0,>=1.0.0` (1.8.0
-      # and above raise the floor again, to >=1.1.1). Measured against PyPI
-      # 2026-12-07. So 1.4.0 is the newest aioquic that can resolve beside the
-      # pinned pylsqpack, and anything from 1.5.0 up cannot -- this is not a
-      # Requires-Python wall: the job that installs this set runs 3.13, which
-      # every one of those releases accepts.
+      # windows-enterprise-tls.txt, and it brings pylsqpack with it.
+      # mitmproxy==12.3.2 declares `aioquic<=1.9.3,>=1.9.3` -- an exact pin,
+      # not a range -- so 1.9.3 is the only aioquic that can resolve beside
+      # it, and anything above it cannot. Measured against PyPI 2026-12-18.
+      # This is not a Requires-Python wall: the job that installs this set
+      # runs 3.13, which every one of those releases accepts.
       #
-      # Without this rule the group bump proposes one anyway. It is happening
-      # now: #6917 moves aioquic 1.2.0 -> 1.9.2 while pylsqpack stays at
-      # 0.3.24, and the install ends `ResolutionImpossible` -- "Cannot install
-      # -r .github/requirements/windows-enterprise-tls.txt and aioquic==1.9.2
-      # because these package versions have conflicting dependencies". That
-      # takes the `e2e` leg red.
+      # This entry used to read `>=1.5`, which tracked a different blocker:
+      # the file pinned pylsqpack==0.3.24, aioquic 1.2.0 through 1.4.0
+      # declare `pylsqpack<0.4.0,>=0.3.3`, and 1.5.0 up declare
+      # `pylsqpack<2.0.0,>=1.0.0`, so the pair had to move together or not at
+      # all. The mitmproxy 12.3.2 re-resolve moved them together
+      # (aioquic 1.2.0 -> 1.9.3, pylsqpack 0.3.24 -> 1.1.3), which is exactly
+      # what that entry said lifting it required. The coupling is satisfied;
+      # mitmproxy's own cap is what the ceiling tracks now.
+      #
+      # Without this rule the group bump proposes one anyway. That is what
+      # #6917 did -- aioquic 1.2.0 -> 1.9.2 while pylsqpack stayed at 0.3.24,
+      # ending in `ResolutionImpossible` and taking the `e2e` leg red.
       #
       # Why this is a security change and not tidying: the mechanic recorded
       # three times above (py39, otel-recipe-langgraph, tornado). While an
       # un-mergeable group PR is open, Dependabot answers
       # `pull_request_exists_for_security_update` for this whole directory and
       # opens NO security updates for ANY of its sets -- the ones that install
-      # bandit, pip-audit and zizmor included. #6917 is that PR today, and it
-      # is red on this name and on `expression` above; both have to be held for
-      # the directory's advisory auto-fix path to open again.
+      # bandit, pip-audit and zizmor included.
       #
       # Ceilinged rather than excluded, for the reason the tornado entry gives:
       # `ignore` is scoped to an entry rather than a file, and that is a cost
@@ -266,15 +274,17 @@ updates:
       # every set under .github/requirements/ and this one is not exempt, so an
       # advisory naming aioquic fails "Python dependency audit" out loud rather
       # than passing unnoticed. The held version is clean today: OSV reports 0
-      # advisories for aioquic==1.2.0 and 0 for pylsqpack==0.3.24 (2026-12-07).
+      # advisories for aioquic==1.9.3 and 0 for pylsqpack==1.1.3 (2026-12-18).
       # What is given up is an automatic PR that could not install, not the
       # verdict.
       #
-      # Lift this when pylsqpack moves. The bump is an aioquic + pylsqpack pair
-      # re-resolved together, not a bare version change on either, because the
-      # requirement that couples them is what the ceiling tracks.
-      - dependency-name: "aioquic"       # pylsqpack==0.3.24 caps it at <1.5
-        versions: [">=1.5"]
+      # Move this when the CAP moves -- when a mitmproxy release names a newer
+      # aioquic. The bump is a mitmproxy bump and a re-resolve
+      # (scripts/resolve_windows_pins.py --write), not a bare version change on
+      # aioquic or pylsqpack, because the requirements that couple them are
+      # what the ceiling tracks.
+      - dependency-name: "aioquic"       # mitmproxy 12.3.2 pins it at ==1.9.3
+        versions: [">1.9.3"]
     cooldown:
       default-days: 7
 
