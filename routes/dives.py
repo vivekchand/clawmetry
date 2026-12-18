@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 
 from flask import Blueprint, jsonify, request
@@ -46,14 +47,63 @@ def _history_path() -> str:
     return os.path.join(_dives_dir(), "_history.json")
 
 
+def _write_json_atomic(path: str, payload) -> None:
+    """Write UTF-8 JSON to a sibling temp file and atomically replace *path*."""
+    parent = os.path.dirname(path) or "."
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=".tmp-",
+            suffix=".json",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(payload, tmp)
+            tmp.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _json_object_body() -> tuple[dict | None, tuple | None]:
+    """Return ``(payload, None)`` for a JSON object body or missing body, else ``(None, 400 response)``."""
+    raw = request.get_json(silent=True)
+    if raw is None:
+        return {}, None
+    if not isinstance(raw, dict):
+        return None, (jsonify({"error": "Request body must be a JSON object."}), 400)
+    return raw, None
+
+
+def _valid_history_turns(items) -> list[dict]:
+    """Keep only dict turns with non-empty string question and sql."""
+    if not isinstance(items, list):
+        return []
+    valid = [
+        t for t in items
+        if isinstance(t, dict)
+        and isinstance(t.get("question"), str) and t["question"].strip()
+        and isinstance(t.get("sql"), str) and t["sql"].strip()
+    ]
+    return valid[-_HISTORY_CONTEXT_TURNS:]
+
+
 def _read_history() -> list:
     path = _history_path()
     if not os.path.isfile(path):
         return []
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
+        return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
     except Exception:
         return []
 
@@ -64,8 +114,7 @@ def _append_history(entry: dict) -> None:
     if len(history) > _MAX_HISTORY_ENTRIES:
         history = history[-_MAX_HISTORY_ENTRIES:]
     try:
-        with open(_history_path(), "w") as f:
-            json.dump(history, f)
+        _write_json_atomic(_history_path(), history)
     except OSError:
         pass
 
@@ -91,12 +140,16 @@ def _unique_slug(name: str) -> str:
 
 
 def _read_dive(slug: str) -> dict | None:
-    path = os.path.join(_dives_dir(), _safe_slug(slug) + ".json")
+    safe = _safe_slug(slug) if isinstance(slug, str) else ""
+    if not safe:
+        return None
+    path = os.path.join(_dives_dir(), safe + ".json")
     if not os.path.isfile(path):
         return None
     try:
-        with open(path) as f:
-            return json.load(f)
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
 
@@ -105,17 +158,20 @@ def _list_dives() -> list[dict]:
     d = _dives_dir()
     out = []
     for fname in sorted(os.listdir(d)):
-        if not fname.endswith(".json"):
+        if fname.startswith(("_", ".")) or not fname.endswith(".json"):
             continue
         try:
-            with open(os.path.join(d, fname)) as f:
+            with open(os.path.join(d, fname), encoding="utf-8") as f:
                 obj = json.load(f)
+            if not isinstance(obj, dict):
+                continue
+            cs = obj.get("chart_spec")
             out.append({
                 "slug":       fname[:-5],
                 "name":       obj.get("name", ""),
                 "question":   obj.get("question", ""),
                 "saved_at":   obj.get("saved_at"),
-                "chart_type": (obj.get("chart_spec") or {}).get("chart_type"),
+                "chart_type": cs.get("chart_type") if isinstance(cs, dict) else None,
             })
         except Exception:
             pass
@@ -160,17 +216,23 @@ def _call_llm_for_sql(question: str, store, history: list | None = None) -> dict
             timeout=_QUERY_TIMEOUT_SEC,
         )
 
-    if raw.get("_error"):
-        raise ValueError(f"upstream_error: {raw.get('body', '')[:200]}")
+    if not isinstance(raw, dict):
+        raise ValueError("upstream_error: LLM returned invalid response")
 
+    if raw.get("_error"):
+        err_body = str(raw.get("body") or "")[:200]
+        raise ValueError(f"upstream_error: {err_body}")
+
+    raw_content = raw.get("content")
+    content_blocks = raw_content if isinstance(raw_content, list) else []
     text = "".join(
         b.get("text", "")
-        for b in (raw.get("content") or [])
+        for b in content_blocks
         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
     ).strip()
 
     # Strip optional markdown fences the model sometimes adds.
-    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s*```\s*$", "", text)
 
     try:
@@ -181,10 +243,20 @@ def _call_llm_for_sql(question: str, store, history: list | None = None) -> dict
     if not isinstance(spec, dict):
         raise ValueError("parse_error: LLM response must be a JSON object")
 
-    for key in ("sql", "chart_type", "x", "y", "title"):
-        if not spec.get(key):
+    for key in ("sql", "chart_type", "title"):
+        val = spec.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"incomplete_response: LLM response missing '{key}'")
+    for key in ("x", "y"):
+        val = spec.get(key)
+        if isinstance(val, str):
+            if not val.strip():
+                raise ValueError(f"incomplete_response: LLM response missing '{key}'")
+        elif not val:
             raise ValueError(f"incomplete_response: LLM response missing '{key}'")
 
+    spec["sql"] = spec["sql"].strip()
+    spec["chart_type"] = spec["chart_type"].strip()
     spec["title"] = explanation_or_fallback(spec["title"], "chart_title", max_chars=200, max_sentences=1)
     if "description" in spec:
         spec["description"] = explanation_or_fallback(
@@ -203,14 +275,19 @@ def _get_store():
 
 def _execute(sql: str, store) -> tuple[list[dict], str | None]:
     """Validate then run *sql*. Returns (rows, error_or_None)."""
+    if not isinstance(sql, str) or not sql.strip():
+        return [], "Empty SQL query."
     from clawmetry.dives_sql_safety import validate_sql
     ok, reason = validate_sql(sql)
     if not ok:
         return [], reason
     try:
-        return store.raw_select_safe(sql=sql), None
+        rows = store.raw_select_safe(sql=sql)
     except Exception as e:
         return [], str(e)[:200]
+    if not isinstance(rows, list):
+        return [], "Store returned an invalid query result."
+    return rows, None
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
@@ -231,8 +308,11 @@ def api_dives_history():
 @bp_dives.route("/api/dives/query", methods=["POST"])
 def api_dives_query():
     """POST {question, history?} → {sql, chart_spec, rows, ms, error?}"""
-    payload = request.get_json(silent=True) or {}
-    question = (payload.get("question") or "").strip()
+    payload, err_resp = _json_object_body()
+    if err_resp is not None:
+        return err_resp
+    raw_question = payload.get("question")
+    question = raw_question.strip() if isinstance(raw_question, str) else ""
     if not question:
         return jsonify({"error": "Provide a non-empty 'question' field."}), 400
     if len(question) > _MAX_QUESTION_LEN:
@@ -258,9 +338,9 @@ def api_dives_query():
     # Client may pass explicit history; fall back to last N turns from disk.
     client_history = payload.get("history")
     if isinstance(client_history, list):
-        ctx_history = client_history[-_HISTORY_CONTEXT_TURNS:]
+        ctx_history = _valid_history_turns(client_history)
     else:
-        ctx_history = _read_history()[-_HISTORY_CONTEXT_TURNS:]
+        ctx_history = _valid_history_turns(_read_history())
 
     t0 = time.monotonic()
     try:
@@ -315,11 +395,29 @@ def api_dives_query():
 @bp_dives.route("/api/dives/save", methods=["POST"])
 def api_dives_save():
     """POST {question, sql, chart_spec, name} → {slug}"""
-    payload = request.get_json(silent=True) or {}
-    question = (payload.get("question") or "").strip()
-    sql = (payload.get("sql") or "").strip()
-    name = (payload.get("name") or question[:60]).strip()
-    chart_spec = payload.get("chart_spec") or {}
+    payload, err_resp = _json_object_body()
+    if err_resp is not None:
+        return err_resp
+    raw_question = payload.get("question")
+    raw_sql = payload.get("sql")
+    raw_name = payload.get("name")
+    raw_chart_spec = payload.get("chart_spec")
+
+    question = raw_question.strip() if isinstance(raw_question, str) else ""
+    sql = raw_sql.strip() if isinstance(raw_sql, str) else ""
+    if raw_name is None:
+        name = question[:60].strip()
+    elif isinstance(raw_name, str):
+        name = raw_name.strip() or question[:60].strip()
+    else:
+        return jsonify({"error": "Provide 'question', 'sql', and 'name'."}), 400
+
+    if raw_chart_spec is None:
+        chart_spec = {}
+    elif isinstance(raw_chart_spec, dict):
+        chart_spec = raw_chart_spec
+    else:
+        return jsonify({"error": "Field 'chart_spec' must be a JSON object."}), 400
 
     if not question or not sql or not name:
         return jsonify({"error": "Provide 'question', 'sql', and 'name'."}), 400
@@ -342,8 +440,7 @@ def api_dives_save():
     }
     try:
         path = os.path.join(_dives_dir(), slug + ".json")
-        with open(path, "w") as f:
-            json.dump(record, f)
+        _write_json_atomic(path, record)
     except OSError as e:
         return jsonify({"error": f"Save failed: {e}"}), 500
     return jsonify({"slug": slug}), 201
@@ -417,7 +514,8 @@ def api_dives_get(slug: str):
     if record is None:
         return jsonify({"error": "Not found."}), 404
 
-    sql = record.get("sql", "")
+    raw_sql = record.get("sql")
+    sql = raw_sql.strip() if isinstance(raw_sql, str) else ""
     rows: list[dict] = []
     run_error: str | None = None
     if sql:
@@ -437,7 +535,9 @@ def api_dives_get(slug: str):
 @bp_dives.route("/api/dives/<slug>", methods=["DELETE"])
 def api_dives_delete(slug: str):
     """DELETE → {deleted: slug}"""
-    safe = _safe_slug(slug)
+    safe = _safe_slug(slug) if isinstance(slug, str) else ""
+    if not safe:
+        return jsonify({"error": "Not found."}), 404
     path = os.path.join(_dives_dir(), safe + ".json")
     if not os.path.isfile(path):
         return jsonify({"error": "Not found."}), 404
