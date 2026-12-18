@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -99,15 +100,80 @@ def _dbl_attr(key: str, value: float) -> dict:
 
 # ── Timestamp helpers ───────────────────────────────────────────────────────
 
-def _iso_to_nano(ts: str | None) -> int:
-    """Convert ISO-8601 string to Unix nanoseconds; 0 on failure."""
-    if not ts:
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _sanitize_headers(headers: Any) -> dict[str, str]:
+    if not isinstance(headers, dict):
+        return {}
+    clean: dict[str, str] = {}
+    for k, v in headers.items():
+        if not isinstance(k, str) or v is None:
+            continue
+        key = k.strip()
+        if not key or "\r" in key or "\n" in key:
+            continue
+        val = str(v).strip()
+        if "\r" in val or "\n" in val:
+            continue
+        clean[key] = val
+    return clean
+
+
+def _iso_to_nano(ts: Any) -> int:
+    """Convert ISO-8601 string or numeric epoch to Unix nanoseconds; 0 on failure."""
+    if ts is None or isinstance(ts, bool):
+        return 0
+    if isinstance(ts, (int, float)):
+        num = float(ts)
+        if not math.isfinite(num) or num <= 0:
+            return 0
+        if num >= 1e17:
+            return int(num)
+        if num >= 1e14:
+            return int(num * 1_000)
+        if num >= 1e11:
+            return int(num * 1_000_000)
+        return int(num * 1_000_000_000)
+    if not isinstance(ts, str):
+        return 0
+    raw = ts.strip()
+    if not raw:
         return 0
     try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        return int(dt.timestamp() * 1_000_000_000)
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ns = int(dt.timestamp() * 1_000_000_000)
+        return ns if ns > 0 else 0
     except Exception:
+        pass
+    try:
+        num = float(raw)
+    except (TypeError, ValueError, OverflowError):
         return 0
+    return _iso_to_nano(num)
 
 
 # ── Span builder ───────────────────────────────────────────────────────────
@@ -124,11 +190,15 @@ def _span_id(seed: str) -> str:
 
 def _session_to_span(session: dict[str, Any]) -> dict | None:
     """Build one OTLP span dict from a DuckDB session row."""
-    sid = session.get("session_id") or ""
+    if not isinstance(session, dict):
+        return None
+    raw_sid = session.get("session_id")
+    sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
     if not sid:
         return None
 
-    system = str(session.get("agent_type") or "openclaw")
+    raw_sys = session.get("agent_type")
+    system = raw_sys.strip() if isinstance(raw_sys, str) and raw_sys.strip() else "openclaw"
     attrs = [
         _str_attr("gen_ai.system", system),
         _str_attr("gen_ai.operation.name", "invoke_agent"),
@@ -139,13 +209,13 @@ def _session_to_span(session: dict[str, Any]) -> dict | None:
         attrs.append(_str_attr("agent.id", str(session["agent_id"])))
     if session.get("model"):
         attrs.append(_str_attr("gen_ai.request.model", str(session["model"])))
-    token_count = int(session.get("token_count") or 0)
+    token_count = _safe_int(session.get("token_count"))
     if token_count:
         attrs.append(_int_attr("gen_ai.usage.input_tokens", token_count))
-    cost = session.get("cost_usd")
+    cost = _safe_float(session.get("cost_usd"))
     if cost:
-        attrs.append(_dbl_attr("clawmetry.cost_usd", float(cost)))
-    event_count = int(session.get("event_count") or 0)
+        attrs.append(_dbl_attr("clawmetry.cost_usd", cost))
+    event_count = _safe_int(session.get("event_count"))
     if event_count:
         attrs.append(_int_attr("clawmetry.event_count", event_count))
 
@@ -156,6 +226,8 @@ def _session_to_span(session: dict[str, Any]) -> dict | None:
         start_ns = end_ns or now_ns
     if not end_ns:
         end_ns = now_ns
+    if end_ns < start_ns:
+        end_ns = start_ns
 
     return {
         "traceId": _trace_id(sid),
@@ -177,11 +249,21 @@ def _tool_event_to_span(event: dict[str, Any]) -> list[dict]:
     wild (top-level, family data.tool_calls[], v3 toolMetas[], content
     blocks) map correctly.
     """
-    sid = str(event.get("session_id") or "")
+    if not isinstance(event, dict):
+        return []
+    raw_sid = event.get("session_id")
+    sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
     if not sid:
         return []
     data = event.get("data")
-    if isinstance(data, (bytes, str)):
+    if isinstance(data, memoryview):
+        data = data.tobytes()
+    if isinstance(data, (bytes, bytearray)):
+        try:
+            data = json.loads(data.decode("utf-8", errors="replace"))
+        except Exception:
+            data = {}
+    elif isinstance(data, str):
         try:
             data = json.loads(data)
         except Exception:
@@ -197,7 +279,8 @@ def _tool_event_to_span(event: dict[str, Any]) -> list[dict]:
         return []
 
     ts_ns = _iso_to_nano(event.get("ts")) or int(time.time() * 1_000_000_000)
-    system = str(event.get("agent_type") or "openclaw")
+    raw_sys = event.get("agent_type")
+    system = raw_sys.strip() if isinstance(raw_sys, str) and raw_sys.strip() else "openclaw"
     spans = []
     for idx, call in enumerate(calls):
         name = ""
@@ -248,7 +331,7 @@ def _build_payload(spans: list[dict]) -> bytes:
             }
         ]
     }
-    return json.dumps(payload).encode()
+    return json.dumps(payload, allow_nan=False).encode()
 
 
 # ── Flush logic ─────────────────────────────────────────────────────────────
@@ -324,12 +407,18 @@ def _post(endpoint: str, headers: dict, spans: list[dict]) -> None:
 
 def _page_spans(store, events: list[dict]) -> list[dict]:
     """Spans for one page: each touched session in full, then its tool calls."""
-    session_ids = sorted({str(e.get("session_id")) for e in events if e.get("session_id")})
+    valid_events = [e for e in events if isinstance(e, dict)]
+    session_ids = sorted({
+        e["session_id"].strip()
+        for e in valid_events
+        if isinstance(e.get("session_id"), str) and e["session_id"].strip()
+    })
     spans: list[dict] = []
     if session_ids:
         # Whole-session rows: a ``since`` window here made the span carry only
         # the tokens and cost of the events after the watermark.
-        rows = store.query_sessions(session_ids=session_ids, limit=len(session_ids)) or []
+        raw_rows = store.query_sessions(session_ids=session_ids, limit=len(session_ids))
+        rows = [r for r in raw_rows if isinstance(r, dict)] if isinstance(raw_rows, list) else []
         if not rows:
             # Events exist for these sessions, so an empty answer is a failed
             # read (the dashboard's proxy turns a daemon timeout into []).
@@ -338,12 +427,24 @@ def _page_spans(store, events: list[dict]) -> list[dict]:
             raise RuntimeError("session rows unavailable for an export page")
         # The session row carries no agent type; take it from the session's
         # own events so the span is not labelled with the default system.
-        systems = {str(e.get("session_id")): e.get("agent_type") for e in events if e.get("agent_type")}
+        systems = {
+            e["session_id"].strip(): e["agent_type"].strip()
+            for e in valid_events
+            if isinstance(e.get("session_id"), str) and e["session_id"].strip()
+            and isinstance(e.get("agent_type"), str) and e["agent_type"].strip()
+        }
         for row in rows:
-            if not row.get("agent_type") and systems.get(str(row.get("session_id"))):
-                row["agent_type"] = systems[str(row.get("session_id"))]
-        spans.extend(s for s in (_session_to_span(r) for r in rows) if s is not None)
-    for ev in events:
+            raw_sid = row.get("session_id")
+            sid_key = raw_sid.strip() if isinstance(raw_sid, str) else ""
+            raw_rt = row.get("agent_type")
+            has_rt = isinstance(raw_rt, str) and bool(raw_rt.strip())
+            if not has_rt and sid_key and systems.get(sid_key):
+                row = dict(row)
+                row["agent_type"] = systems[sid_key]
+            span = _session_to_span(row)
+            if span is not None:
+                spans.append(span)
+    for ev in valid_events:
         try:
             spans.extend(_tool_event_to_span(ev))
         except Exception:
@@ -396,20 +497,31 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
     pending = False
     budget = _max_pages()
     for page_no in range(budget):
-        events = store.query_events_ingest_page(
+        raw_events = store.query_events_ingest_page(
             after_created_at=position[0], after_id=position[1],
             limit=_PAGE_SIZE, settle_ms=_SETTLE_MS,
-        ) or []
+        )
+        if raw_events is None:
+            events = []
+        elif isinstance(raw_events, list):
+            events = raw_events
+        else:
+            raise RuntimeError("store returned an invalid export page")
         if not events:
             break
         last = events[-1]
-        try:
-            following = (int(last["created_at"]), str(last["id"]))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("store returned an export page without a cursor") from exc
+        if not isinstance(last, dict):
+            raise RuntimeError("store returned an export page without a cursor")
+        created_at = _safe_int(last.get("created_at"))
+        raw_id = last.get("id")
+        ev_id = str(raw_id) if raw_id is not None else ""
+        if created_at is None or not ev_id:
+            raise RuntimeError("store returned an export page without a cursor")
+        following = (created_at, ev_id)
         if following <= position:
             raise RuntimeError("store returned an export page that does not advance")
         spans = _page_spans(store, events)
+        rejected = False
         if spans:
             try:
                 _post(endpoint, headers, spans)
@@ -429,6 +541,7 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
                     _stats["events_rejected"] += len(events)
                     _stats["last_rejection"] = str(exc)
                 spans = []
+                rejected = True
             except Exception:
                 with _stats_lock:
                     _stats["backlog_pending"] = True
@@ -441,7 +554,8 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
             _positions[cursor_key] = position
         saved = _cursor.save(cursor_key, position)
         with _stats_lock:
-            _stats["events_exported"] += len(events)
+            if not rejected:
+                _stats["events_exported"] += len(events)
             _stats["cursor_created_at"] = position[0]
             _stats["cursor_saved"] = saved
         if len(events) < _PAGE_SIZE:
@@ -484,18 +598,15 @@ def start_exporter(scope: str = "env") -> bool:
                      ``otlp_export_interval`` keys in ~/.clawmetry/config.json
     """
     if scope == "config":
-        endpoint = str(_config_get("otlp_endpoint") or "").strip()
-        headers = _config_get("otlp_headers") or {}
-        if not isinstance(headers, dict):
-            headers = {}
+        raw_ep = _config_get("otlp_endpoint")
+        endpoint = raw_ep.strip() if isinstance(raw_ep, str) else ""
+        headers = _sanitize_headers(_config_get("otlp_headers"))
         raw_interval = _config_get("otlp_export_interval", _DEFAULT_INTERVAL_S)
     else:
         endpoint = os.environ.get(_EXPORT_ENDPOINT_ENV, "").strip()
         raw_headers = os.environ.get(_EXPORT_HEADERS_ENV, "").strip()
         try:
-            headers = json.loads(raw_headers) if raw_headers else {}
-            if not isinstance(headers, dict):
-                headers = {}
+            headers = _sanitize_headers(json.loads(raw_headers) if raw_headers else {})
         except Exception:
             headers = {}
         raw_interval = os.environ.get(_EXPORT_INTERVAL_ENV, _DEFAULT_INTERVAL_S)
@@ -503,10 +614,8 @@ def start_exporter(scope: str = "env") -> bool:
     if not endpoint:
         return False
 
-    try:
-        interval_s = max(5, int(raw_interval))
-    except (ValueError, TypeError):
-        interval_s = _DEFAULT_INTERVAL_S
+    parsed_interval = _safe_int(raw_interval)
+    interval_s = max(5, parsed_interval) if parsed_interval is not None else _DEFAULT_INTERVAL_S
 
     with _stats_lock:
         _stats["endpoint"] = endpoint

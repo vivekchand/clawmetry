@@ -186,3 +186,150 @@ def test_start_exporter_scopes(monkeypatch, tmp_path):
     monkeypatch.setenv("CLAWMETRY_OTEL_EXPORT_ENDPOINT", "http://127.0.0.1:9/v1/traces")
     monkeypatch.setenv("CLAWMETRY_OTEL_EXPORT_INTERVAL", "3600")
     assert oe.start_exporter() is True
+
+
+def test_iso_to_nano_treats_naive_iso_as_utc_supports_epoch_ms_and_clamps_span_end():
+    utc_ns = oe._iso_to_nano("2026-07-30T10:00:00+00:00")
+    assert oe._iso_to_nano("2026-07-30T10:00:00") == utc_ns
+    assert oe._iso_to_nano(1785405600000) == utc_ns
+    assert oe._iso_to_nano(True) == 0
+    assert oe._iso_to_nano(float("inf")) == 0
+
+    span = oe._session_to_span({
+        "session_id": "sess-epoch",
+        "started_at": "2026-07-30T10:05:00+00:00",
+        "updated_at": 1785405600000,
+    })
+    assert span is not None
+    assert int(span["startTimeUnixNano"]) == oe._iso_to_nano("2026-07-30T10:05:00+00:00")
+    assert int(span["endTimeUnixNano"]) == int(span["startTimeUnixNano"])
+
+
+def test_session_to_span_guards_nonfinite_bool_bad_metrics_and_strict_json():
+    assert oe._session_to_span("not-a-dict") is None
+    assert oe._session_to_span({"session_id": "   "}) is None
+    span = oe._session_to_span({
+        "session_id": "sess-metrics",
+        "agent_type": "   ",
+        "token_count": True,
+        "cost_usd": float("nan"),
+        "event_count": "not-an-int",
+        "started_at": "2026-07-30T10:00:00+00:00",
+        "updated_at": "2026-07-30T10:01:00+00:00",
+    })
+    assert span is not None
+    attrs = _attrs(span)
+    assert attrs["gen_ai.system"] == {"stringValue": "openclaw"}
+    assert "gen_ai.usage.input_tokens" not in attrs
+    assert "clawmetry.cost_usd" not in attrs
+    assert "clawmetry.event_count" not in attrs
+    payload_bytes = oe._build_payload([span])
+    decoded = json.loads(payload_bytes.decode("utf-8"))
+    assert len(decoded["resourceSpans"][0]["scopeSpans"][0]["spans"]) == 1
+
+
+def test_tool_event_decodes_memoryview_bytearray_blobs_and_page_spans_preserves_rows():
+    raw_blob = json.dumps({"tool_calls": [{"name": "Read", "args": {}}]}).encode("utf-8")
+    ev_mv = {
+        "id": "ev-mv",
+        "session_id": "sess-blob",
+        "agent_type": "claude_code",
+        "event_type": "tool_call",
+        "ts": "2026-07-30T10:01:00+00:00",
+        "data": memoryview(raw_blob),
+    }
+    ev_ba = dict(ev_mv, id="ev-ba", data=bytearray(raw_blob))
+    assert len(oe._tool_event_to_span(ev_mv)) == 1
+    assert len(oe._tool_event_to_span(ev_ba)) == 1
+
+    original_row = {"session_id": "sess-blob", "started_at": "2026-07-30T10:00:00+00:00"}
+
+    class _BlobStore:
+        def query_sessions(self, **kw):
+            return [original_row, "bad-row"]
+
+    spans = oe._page_spans(_BlobStore(), [ev_mv, "bad-event"])
+    assert len(spans) == 2
+    assert "agent_type" not in original_row
+
+
+def test_flush_once_rejects_non_list_page_bool_cursor_and_does_not_count_rejected_as_exported(
+    monkeypatch, tmp_path
+):
+    import clawmetry.local_store as ls
+
+    monkeypatch.setenv("CLAWMETRY_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS", "all")
+    monkeypatch.setattr(oe, "_positions", {})
+    monkeypatch.setattr(oe, "_refusals", {})
+    for key in ("events_exported", "pages_rejected", "events_rejected"):
+        monkeypatch.setitem(oe._stats, key, 0)
+
+    class _BadPageStore:
+        def __init__(self, page):
+            self._page = page
+
+        def query_events_ingest_page(self, **kw):
+            return self._page
+
+    monkeypatch.setattr(ls, "get_store", lambda **kw: _BadPageStore({"error": "daemon busy"}))
+    with pytest.raises(RuntimeError, match="invalid export page"):
+        oe._flush_once("http://127.0.0.1:9/v1/traces", {})
+
+    monkeypatch.setattr(
+        ls,
+        "get_store",
+        lambda **kw: _BadPageStore([{"id": "ev-1", "created_at": True, "session_id": "s1"}]),
+    )
+    with pytest.raises(RuntimeError, match="without a cursor"):
+        oe._flush_once("http://127.0.0.1:9/v1/traces", {})
+
+    store = _FakeStore([SESSION], [TOOL_EVENT])
+    monkeypatch.setattr(ls, "get_store", lambda **kw: store)
+    monkeypatch.setattr(
+        oe,
+        "_post",
+        lambda *a, **kw: (_ for _ in ()).throw(oe._PageRefused("OTLP HTTP 400: Bad Request")),
+    )
+    for _ in range(oe._REJECT_AFTER - 1):
+        with pytest.raises(oe._PageRefused):
+            oe._flush_once("http://127.0.0.1:9/v1/traces", {})
+    sent = oe._flush_once("http://127.0.0.1:9/v1/traces", {})
+    assert sent == 0
+    stats = oe.get_stats()
+    assert stats["pages_rejected"] == 1
+    assert stats["events_rejected"] == 1
+    assert stats["events_exported"] == 0
+
+
+def test_start_exporter_rejects_bool_interval_and_sanitizes_headers(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_loop(endpoint, headers, interval_s, scope):
+        captured["endpoint"] = endpoint
+        captured["headers"] = headers
+        captured["interval_s"] = interval_s
+
+    monkeypatch.setattr(oe, "_export_loop", fake_loop)
+    monkeypatch.setattr(oe, "_CONFIG_PATH", str(tmp_path / "config.json"))
+    (tmp_path / "config.json").write_text(
+        json.dumps({
+            "otlp_endpoint": "http://127.0.0.1:9/v1/traces",
+            "otlp_headers": {"X-Valid": 123, "X-Skip": None, "  ": "blank"},
+            "otlp_export_interval": True,
+        }),
+        encoding="utf-8",
+    )
+
+    class _SyncThread:
+        def __init__(self, target, args, **kw):
+            self._target = target
+            self._args = args
+
+        def start(self):
+            self._target(*self._args)
+
+    monkeypatch.setattr(oe.threading, "Thread", _SyncThread)
+    assert oe.start_exporter(scope="config") is True
+    assert captured["interval_s"] == oe._DEFAULT_INTERVAL_S
+    assert captured["headers"] == {"X-Valid": "123"}
