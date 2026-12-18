@@ -9,6 +9,8 @@ import http.server
 import importlib
 import json
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -218,6 +220,37 @@ def _age(rig, ids, hours):
         rig.store._conn.execute(
             f"UPDATE events SET created_at = created_at - ? WHERE id IN ({marks})",
             [int(hours * 3600 * 1000)] + list(ids))
+
+
+def test_zero_backfill_delivers_events_after_an_empty_first_poll(rig, monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_OTEL_EXPORT_BACKFILL_HOURS", "0")
+    rig.add(["old"])
+    _age(rig, ["old"], 3)
+    # Advance only the exporter's clock. The store still uses real ingest times.
+    now = time.time() - 2 * 3600
+    monkeypatch.setattr(rig.oe, "time", SimpleNamespace(time=lambda: now))
+    assert rig.oe._flush_once(rig.endpoint, {}) == 0
+    assert rig.oe._cursor.load(rig.oe._cursor_key("env", rig.endpoint)) is None
+
+    rig.add(["new"])
+    _age(rig, ["new"], 1)
+    now += 2 * 3600
+    rig.drain()
+    assert [s["spanId"] for s in rig.collector.spans()] == [rig.oe._span_id("new:0")]
+
+
+def test_retry_keeps_the_first_page_when_it_ages_out_of_backfill(rig, monkeypatch):
+    rig.add(["first"])
+    _age(rig, ["first"], 23)
+    rig.collector.fail = True
+    with pytest.raises(RuntimeError, match="503"):
+        rig.oe._flush_once(rig.endpoint, {})
+    assert rig.oe._cursor.load(rig.oe._cursor_key("env", rig.endpoint)) is None
+
+    rig.collector.fail = False
+    monkeypatch.setattr(rig.oe, "time", SimpleNamespace(time=lambda: time.time() + 2 * 3600))
+    rig.drain()
+    assert [s["spanId"] for s in rig.collector.spans()] == [rig.oe._span_id("first:0")]
 
 
 def test_a_first_run_sends_the_last_day_not_the_whole_store(rig, monkeypatch):
