@@ -11925,7 +11925,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         ids = sorted({str(s) for s in (session_ids or []) if s})
         if not ids:
             return 0
-        envs = environments if isinstance(environments, dict) else {}
+        envs = environments.copy() if isinstance(environments, dict) else {}
 
         rollups: list[tuple] = []
         owned_elsewhere: set[str] = set()
@@ -11974,8 +11974,12 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                         src = meta.get("source")
                 except Exception:
                     src = None
+                sid = str(row[0])
                 if src != "otlp_spans":
-                    owned_elsewhere.add(str(row[0]))
+                    owned_elsewhere.add(sid)
+                elif not envs.get(sid) and meta.get("deployment_environment"):
+                    # A late span or retry may omit the resource attribute.
+                    envs[sid] = meta["deployment_environment"]
 
         now = time.time()
         batch: list[dict[str, Any]] = []
