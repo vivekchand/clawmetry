@@ -132,9 +132,10 @@ def _agentcore_batch(session_id, *, service="payments-agent-prod",
         scope_spans=[_trace_pb2.ScopeSpans(spans=spans)])
     resource.resource.attributes.extend([
         _kv("service.name", s=service),
-        _kv("deployment.environment", s=environment),
         _kv("host.name", s="agentcore-runtime-1"),
     ])
+    if environment is not None:
+        resource.resource.attributes.append(_kv("deployment.environment", s=environment))
     return _ts_pb2.ExportTraceServiceRequest(resource_spans=[resource])
 
 
@@ -204,6 +205,40 @@ def test_otlp_retry_does_not_double_totals(app):
     second = _session_row(ls, sid)
     assert second["total_tokens"] == 3700, "retry doubled the token rollup"
     assert abs(second["cost_usd"] - first["cost_usd"]) < 1e-9
+
+
+def test_late_unlabelled_spans_keep_the_session_environment_on_retry(app):
+    a, ls = app
+    sid = "agentcore-sess-late"
+    early = _agentcore_batch(sid, environment=None)
+    late = _agentcore_batch(sid, environment="prod")
+    del early.resource_spans[0].scope_spans[0].spans[2:]
+    del late.resource_spans[0].scope_spans[0].spans[:2]
+
+    # The second half of the trace arrives first, with the environment.
+    _post(a, late)
+    assert _session_row(ls, sid)["total_tokens"] == 2500
+    for _ in range(2):
+        _post(a, early)
+        row = _session_row(ls, sid)
+        assert row["total_tokens"] == 3700
+        assert row["metadata"]["span_count"] == 4
+        assert row["metadata"].get("deployment_environment") == "prod"
+
+
+def test_an_explicit_environment_can_replace_the_previous_one(app):
+    a, ls = app
+    sid = "agentcore-sess-env"
+    req = _agentcore_batch(sid, environment=None)
+    _post(a, req)
+    assert "deployment_environment" not in _session_row(ls, sid)["metadata"]
+
+    # Replay the same spans, first adding the label and then correcting it.
+    attr = req.resource_spans[0].resource.attributes.add(key="deployment.environment")
+    for env in ("tst", "prod"):
+        attr.value.string_value = env
+        _post(a, req)
+        assert _session_row(ls, sid)["metadata"]["deployment_environment"] == env
 
 
 def test_openclaw_spans_never_mint_a_session(app):
