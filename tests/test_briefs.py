@@ -437,3 +437,199 @@ def test_brief_routes_report_503_when_store_is_unavailable(monkeypatch):
     assert r_save.status_code == 503
     assert r_save.get_json()["error"] == "store unavailable"
     assert "upsert_brief" not in called
+
+
+def test_env_int_and_start_scheduler_guard_malformed_values(monkeypatch):
+    import importlib
+    import threading
+
+    try:
+        monkeypatch.setenv("CLAWMETRY_BRIEFS_MAX", "")
+        monkeypatch.setenv("CLAWMETRY_BRIEFS_INTERVAL", "not-an-int")
+        reloaded = importlib.reload(br)
+        assert reloaded.BRIEFS_MAX == 10
+        assert reloaded.SCHEDULER_INTERVAL_SEC == 30
+
+        monkeypatch.setenv("CLAWMETRY_BRIEFS_MAX", "-4")
+        monkeypatch.setenv("CLAWMETRY_BRIEFS_INTERVAL", "0")
+        reloaded = importlib.reload(br)
+        assert reloaded.BRIEFS_MAX == 1
+        assert reloaded.SCHEDULER_INTERVAL_SEC == 5
+    finally:
+        monkeypatch.delenv("CLAWMETRY_BRIEFS_MAX", raising=False)
+        monkeypatch.delenv("CLAWMETRY_BRIEFS_INTERVAL", raising=False)
+        reloaded = importlib.reload(br)
+    assert reloaded.BRIEFS_MAX == 10
+    assert reloaded.SCHEDULER_INTERVAL_SEC == 30
+
+    monkeypatch.setenv("CLAWMETRY_BRIEFS", " false ")
+    monkeypatch.setattr(br, "_scheduler_started", False)
+    assert br.start_scheduler(lambda: None) is False
+    assert br._scheduler_started is False
+
+    started_threads = []
+
+    class _FakeThread:
+        def __init__(self, target=None, name=None, daemon=None):
+            self.target = target
+            self.name = name
+            self.daemon = daemon
+
+        def start(self):
+            started_threads.append(self)
+
+    monkeypatch.setenv("CLAWMETRY_BRIEFS", "1")
+    monkeypatch.setattr(threading, "Thread", _FakeThread)
+    monkeypatch.setattr(br, "_scheduler_started", False)
+    assert br.start_scheduler(lambda: None, interval="bad") is True
+    assert len(started_threads) == 1
+
+
+def test_validate_brief_cron_step_and_is_due_guard_types_tz_and_float_last_run():
+    assert br.parse_cron("10/1 * * * *")[0] == set(range(10, 60))
+
+    ok_false, err = br.validate_brief({
+        "title": "Costs", "question": "what cost more?",
+        "cron_expr": "0 9 * * 1", "enabled": "false", "tz": "UTC",
+    })
+    assert err is None and ok_false["enabled"] is False and ok_false["tz"] == "UTC"
+
+    ok_zero, err = br.validate_brief({
+        "title": "Costs", "question": "what cost more?",
+        "cron_expr": "0 9 * * 1", "enabled": "0",
+    })
+    assert err is None and ok_zero["enabled"] is False
+
+    for bad, word in (
+        ({"title": ["Costs"], "question": "q", "cron_expr": "0 9 * * *"}, "title"),
+        ({"title": "Costs", "question": {"q": 1}, "cron_expr": "0 9 * * *"}, "question"),
+        ({"title": "Costs", "question": "q", "cron_expr": 123}, "schedule"),
+        ({"title": "Costs", "question": "q", "cron_expr": "0 9 * * *", "id": True}, "id"),
+        ({"title": "Costs", "question": "q", "cron_expr": "0 9 * * *", "tz": 42}, "timezone"),
+        ({"title": "Costs", "question": "q", "cron_expr": "0 9 * * *", "enabled": ["yes"]}, "enabled"),
+    ):
+        _, err = br.validate_brief(bad)
+        assert err and word in err, (bad, err)
+
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo("UTC")
+        has_tzdata = True
+    except Exception:
+        has_tzdata = False
+    if has_tzdata:
+        _, err = br.validate_brief({
+            "title": "Costs", "question": "q",
+            "cron_expr": "0 9 * * *", "tz": "Mars/Olympus",
+        })
+        assert err and "timezone" in err
+
+    now = dt.datetime(2026, 9, 7, 9, 0, 20, tzinfo=UTC)
+    same_min_ms = f"{int(now.replace(second=5).timestamp() * 1000)}.0"
+    assert br.is_due({"enabled": True, "cron_expr": "0 9 * * 1", "last_run_at": same_min_ms}, now) is False
+    assert br.is_due({"enabled": "false", "cron_expr": "0 9 * * 1"}, now) is False
+
+
+def test_run_brief_guards_store_outage_malformed_sql_and_blank_narration():
+    from clawmetry.english import EXPLANATION_MESSAGES
+
+    posts, poster = _capture()
+
+    class _NoneStore:
+        def raw_select_safe(self, *, sql, params=None):
+            return None
+
+    class _DictErrorStore:
+        def raw_select_safe(self, *, sql, params=None):
+            return {"error": "query timed out"}
+
+    digest = dict(br.BUILTIN_DAILY_DIGEST, channel_ref="slack", enabled=True)
+    res_none = br.run_brief(digest, _NoneStore(), narrate=lambda *a, **k: None,
+                            poster=poster, channel_config=CFG)
+    assert res_none["status"] == "failed" and "unavailable" in (res_none["error"] or "")
+    assert res_none["posted"] is True
+
+    res_dict = br.run_brief(digest, _DictErrorStore(), narrate=lambda *a, **k: None,
+                            poster=poster, channel_config=CFG)
+    assert res_dict["status"] == "failed" and "query timed out" in (res_dict["error"] or "")
+
+    custom = {"id": "b1", "title": "Costs", "question": "q", "cron_expr": "0 9 * * 1",
+              "channel_ref": "slack", "enabled": True}
+    for bad_sql in ("   ", 123, ["SELECT 1 FROM sessions"]):
+        res_sql = br.run_brief(custom, _Store(), llm_sql=lambda q, s, v=bad_sql: {"sql": v},
+                               narrate=lambda *a, **k: None, poster=poster, channel_config=CFG)
+        assert res_sql["status"] == "failed" and "no SQL" in (res_sql["error"] or "")
+
+    for bad_nar in ("   \n  ", {"text": "wrong type"}, 99):
+        posts.clear()
+        res_nar = br.run_brief(digest, _Store(), narrate=lambda *a, **k: bad_nar,
+                               poster=poster, channel_config=CFG)
+        assert res_nar["status"] == "ok" and res_nar["narrated"] is False
+        assert EXPLANATION_MESSAGES["brief"] in posts[0][1]["text"]
+        assert "cursor" in posts[0][1]["text"]
+
+    fallback_text = br.compose_post({"title": "Costs"}, rows=[{"runtime": "cursor"}],
+                                    narrative="   ", error=None, link="https://example.com")
+    assert EXPLANATION_MESSAGES["brief"] in fallback_text and "cursor" in fallback_text
+
+
+def test_post_to_channel_reports_false_poster_guards_config_and_telegram_token():
+    ok, err = br.post_to_channel(
+        "webhook", "Digest", "hello",
+        config={"webhook_url": "https://hooks.example/generic"},
+        poster=lambda u, p: False,
+    )
+    assert ok is False and err and "webhook" in err
+
+    ok_cfg, err_cfg = br.post_to_channel("webhook", "Digest", "hello", config=["bad"])
+    assert ok_cfg is False and err_cfg and "no generic webhook" in err_cfg
+
+    called = []
+    ok_tg, err_tg = br.post_to_channel(
+        "telegram", "Digest", "hello",
+        config={"telegram_bot_token": "123:abc/evil?x=1", "telegram_chat_id": "42"},
+        poster=lambda u, p: called.append(u) or True,
+    )
+    assert ok_tg is False and err_tg and "Telegram" in err_tg
+    assert called == []
+
+    with pytest.raises(ValueError):
+        br._http_post_json("https://hooks.example/generic", {"bad": float("nan")})
+
+
+def test_tick_due_briefs_and_snapshot_slice_never_raise_on_malformed_inputs(store):
+    now = dt.datetime(2026, 9, 7, 9, 0, 10, tzinfo=UTC)
+    briefs_list = [_brief(1), _brief(2), _brief(3)]
+    assert len(br.due_briefs(briefs_list, now, cap=True)) == 3
+    assert br.due_briefs({"not": "a-list"}, now) == []
+    assert br.due_briefs([{"id": "off", "enabled": "false", "cron_expr": "* * * * *"}], now) == []
+
+    class _WeirdStore:
+        def __init__(self, payload):
+            self.payload = payload
+            self.marked = []
+
+        def list_briefs(self, **kw):
+            return self.payload
+
+        def mark_brief_run(self, **kw):
+            self.marked.append(kw)
+
+    assert br.tick(_WeirdStore({"not": "a-list"}), now=now) == []
+
+    ws = _WeirdStore([
+        {"title": "Missing ID", "enabled": True, "cron_expr": "0 9 * * 1"},
+        _brief(1),
+    ])
+    state = {"briefs": {"runs": "corrupt", "narrations": True}}
+    ran = br.tick(ws, now=now, runner=lambda b, s, now=None: None, state=state)
+    assert len(ran) == 1 and ran[0]["id"] == "b1" and ran[0]["status"] == "failed"
+    assert state["briefs"]["runs"] == 1 and state["briefs"]["narrations"] == 0
+
+    for i in range(1, 5):
+        store.upsert_brief(brief=_brief(i))
+    sl_zero = br.build_snapshot_slice(store, limit=0)
+    assert sl_zero["count"] == 1 and len(sl_zero["briefs"]) == 1
+    sl_bool = br.build_snapshot_slice(store, limit=True)
+    assert sl_bool["count"] == 4 and len(sl_bool["briefs"]) == 4
+    assert br.build_snapshot_slice(_WeirdStore({"not": "a-list"})) == {}

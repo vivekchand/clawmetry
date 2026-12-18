@@ -34,7 +34,9 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import logging
+import math
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -46,8 +48,57 @@ from clawmetry import url_guard as _url_guard
 
 log = logging.getLogger("clawmetry.briefs")
 
-BRIEFS_MAX = int(os.environ.get("CLAWMETRY_BRIEFS_MAX", "10"))
-SCHEDULER_INTERVAL_SEC = int(os.environ.get("CLAWMETRY_BRIEFS_INTERVAL", "30"))
+_UTC_ALIASES = frozenset({"UTC", "ETC/UTC", "Z", "GMT", "ETC/GMT"})
+_TELEGRAM_TOKEN_RE = re.compile(r"^[A-Za-z0-9:_-]+$")
+
+
+def _safe_int(value: Any, default: int, *, minimum: int | None = None) -> int:
+    fallback = default if minimum is None else max(minimum, default)
+    if value is None or isinstance(value, bool):
+        return fallback
+    if isinstance(value, float) and not math.isfinite(value):
+        return fallback
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return parsed if minimum is None else max(minimum, parsed)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return max(minimum, default)
+    return _safe_int(raw.strip(), default, minimum=minimum)
+
+
+def _coerce_bool(value: Any, default: bool | None = False) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+        return None
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+        return None
+    return None
+
+
+def _is_enabled(value: Any) -> bool:
+    return _coerce_bool(value, default=False) is True
+
+
+BRIEFS_MAX = _env_int("CLAWMETRY_BRIEFS_MAX", 10, minimum=1)
+SCHEDULER_INTERVAL_SEC = _env_int("CLAWMETRY_BRIEFS_INTERVAL", 30, minimum=5)
 CHANNELS = ("dashboard", "webhook", "slack", "discord", "telegram")
 _ALERTS_CONFIG_FILE = os.path.expanduser("~/.openclaw/clawmetry-alerts.json")
 _POST_TIMEOUT_SEC = 10
@@ -90,7 +141,8 @@ def _parse_field(field: str, lo: int, hi: int, *, step_hi: int | None = None) ->
         if not part:
             raise ValueError("empty cron field")
         step = 1
-        if "/" in part:
+        has_step = "/" in part
+        if has_step:
             part, step_s = part.split("/", 1)
             step = int(step_s)
             if step <= 0:
@@ -102,7 +154,7 @@ def _parse_field(field: str, lo: int, hi: int, *, step_hi: int | None = None) ->
             a, b = int(a_s), int(b_s)
         else:
             a = b = int(part)
-            if step > 1:
+            if has_step:
                 if step_hi is not None and a == hi:
                     a = lo
                 b = upper_step
@@ -151,12 +203,15 @@ def cron_matches(expr: str, when: _dt.datetime) -> bool:
 def _now_in_tz(now: _dt.datetime, tz: str | None) -> _dt.datetime:
     """``now`` in the brief's timezone; falls back to the given clock when
     zoneinfo is missing or the name is unknown (never raises)."""
-    if not tz:
+    if not isinstance(tz, str) or not tz.strip():
         return now
+    tz_name = tz.strip()
     try:
-        from zoneinfo import ZoneInfo
         base = now if now.tzinfo else now.astimezone()
-        return base.astimezone(ZoneInfo(str(tz)))
+        if tz_name.upper() in _UTC_ALIASES:
+            return base.astimezone(_dt.timezone.utc)
+        from zoneinfo import ZoneInfo
+        return base.astimezone(ZoneInfo(tz_name))
     except Exception:  # noqa: BLE001
         return now
 
@@ -164,7 +219,7 @@ def _now_in_tz(now: _dt.datetime, tz: str | None) -> _dt.datetime:
 def is_due(brief: dict, now: _dt.datetime) -> bool:
     """Due when the cron matches this minute and the brief has not already
     run inside this minute. Disabled briefs are never due."""
-    if not isinstance(brief, dict) or not brief.get("enabled"):
+    if not isinstance(brief, dict) or not _is_enabled(brief.get("enabled")):
         return False
     local = _now_in_tz(now, brief.get("tz"))
     try:
@@ -173,12 +228,14 @@ def is_due(brief: dict, now: _dt.datetime) -> bool:
     except ValueError:
         return False
     last = brief.get("last_run_at")
-    if last and not isinstance(last, bool):
+    if last is not None and last != "" and not isinstance(last, bool):
         try:
-            last_dt = _dt.datetime.fromtimestamp(int(last) / 1000, tz=_dt.timezone.utc)
-            now_utc = (now if now.tzinfo else now.astimezone()).astimezone(_dt.timezone.utc)
-            if last_dt.replace(second=0, microsecond=0) == now_utc.replace(second=0, microsecond=0):
-                return False
+            last_ms = float(last)
+            if math.isfinite(last_ms):
+                last_dt = _dt.datetime.fromtimestamp(last_ms / 1000.0, tz=_dt.timezone.utc)
+                now_utc = (now if now.tzinfo else now.astimezone()).astimezone(_dt.timezone.utc)
+                if last_dt.replace(second=0, microsecond=0) == now_utc.replace(second=0, microsecond=0):
+                    return False
         except (TypeError, ValueError, OverflowError, OSError):
             pass
     return True
@@ -191,9 +248,28 @@ def validate_brief(raw: dict) -> tuple[dict | None, str | None]:
     ``(None, reason)``."""
     if not isinstance(raw, dict):
         return None, "body must be an object"
-    title = str(raw.get("title") or "").strip()[:200]
-    question = str(raw.get("question") or "").strip()[:2000]
-    cron_expr = " ".join(str(raw.get("cron_expr") or "").split())[:64]
+    raw_title = raw.get("title")
+    if raw_title is not None and not isinstance(raw_title, str):
+        return None, "title must be a string"
+    raw_question = raw.get("question")
+    if raw_question is not None and not isinstance(raw_question, str):
+        return None, "question must be a string"
+    raw_cron = raw.get("cron_expr")
+    if raw_cron is not None and not isinstance(raw_cron, str):
+        return None, "schedule: cron expression must be a string"
+    raw_channel = raw.get("channel_ref")
+    if raw_channel is not None and not isinstance(raw_channel, str):
+        return None, "channel must be a string"
+    raw_tz = raw.get("tz")
+    if raw_tz is not None and not isinstance(raw_tz, str):
+        return None, "timezone must be a string"
+    raw_id = raw.get("id")
+    if raw_id is not None and not isinstance(raw_id, str):
+        return None, "id must be a string"
+
+    title = (raw_title or "").strip()[:200]
+    question = (raw_question or "").strip()[:2000]
+    cron_expr = " ".join((raw_cron or "").split())[:64]
     if not title:
         return None, "title is required"
     if not question:
@@ -202,18 +278,32 @@ def validate_brief(raw: dict) -> tuple[dict | None, str | None]:
         parse_cron(cron_expr)
     except ValueError as e:
         return None, f"schedule: {e}"
-    channel = str(raw.get("channel_ref") or "dashboard").strip().lower()[:64]
+    channel = (raw_channel or "dashboard").strip().lower()[:64]
     if channel not in CHANNELS:
         return None, f"channel must be one of {', '.join(CHANNELS)}"
-    tz = str(raw.get("tz") or "").strip()[:64]
-    bid = str(raw.get("id") or "").strip()[:64]
+    tz = (raw_tz or "").strip()[:64]
+    if tz and tz.upper() not in _UTC_ALIASES:
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo("UTC")
+        except Exception:  # noqa: BLE001
+            pass
+        else:
+            try:
+                ZoneInfo(tz)
+            except Exception:  # noqa: BLE001
+                return None, f"timezone {tz!r} is not recognized"
+    bid = (raw_id or "").strip()[:64]
     if not bid:
         bid = "brief_" + uuid.uuid4().hex[:12]
     if not all(c.isalnum() or c in "_-" for c in bid):
         return None, "id may only contain letters, digits, _ and -"
+    enabled = _coerce_bool(raw.get("enabled", False), default=False)
+    if enabled is None:
+        return None, "enabled must be a boolean"
     return {
         "id": bid, "title": title, "question": question, "cron_expr": cron_expr,
-        "tz": tz, "channel_ref": channel, "enabled": bool(raw.get("enabled", False)),
+        "tz": tz, "channel_ref": channel, "enabled": enabled,
     }, None
 
 
@@ -248,9 +338,9 @@ def _sql_for(brief: dict, store, now: _dt.datetime, llm_sql: Callable | None) ->
     except Exception as e:  # noqa: BLE001
         return None, f"question-to-query failed: {str(e)[:200]}"
     sql = spec.get("sql") if isinstance(spec, dict) else None
-    if not sql:
+    if not isinstance(sql, str) or not sql.strip():
         return None, "question-to-query returned no SQL"
-    return str(sql), None
+    return sql.strip(), None
 
 
 def _execute(sql: str, store) -> tuple[list[dict], str | None]:
@@ -263,7 +353,16 @@ def _execute(sql: str, store) -> tuple[list[dict], str | None]:
         return [], f"query safety check unavailable: {e}"
     try:
         rows = store.raw_select_safe(sql=sql)
-        return list(rows or []), None
+        if rows is None:
+            return [], "store unavailable"
+        if isinstance(rows, dict):
+            err_msg = rows.get("error")
+            if isinstance(err_msg, str) and err_msg.strip():
+                return [], err_msg.strip()[:200]
+            return [], "query returned malformed result"
+        if not isinstance(rows, (list, tuple)):
+            return [], "query returned malformed result"
+        return [r for r in rows if isinstance(r, dict)], None
     except Exception as e:  # noqa: BLE001
         return [], str(e)[:200]
 
@@ -297,11 +396,14 @@ def _narrate(brief: dict, rows: list[dict], narrate: Callable | None) -> str | N
         except Exception:  # noqa: BLE001
             return None
     try:
-        return narrate("brief", {
+        res = narrate("brief", {
             "brief_id": brief.get("id"), "title": brief.get("title"),
             "question": brief.get("question"), "rows": rows[:_MAX_ROWS_IN_POST],
             "row_count": len(rows),
         }, timeout_secs=20.0)
+        if isinstance(res, str) and res.strip():
+            return res.strip()
+        return None
     except Exception as e:  # noqa: BLE001
         log.debug("briefs: narration failed: %s", e)
         return None
@@ -316,7 +418,7 @@ def compose_post(brief: dict, *, rows: list[dict] | None, narrative: str | None,
         return (f"{title}: this brief could not run.\n{error}\n"
                 f"Fix it on the Signals tab: {link}")
     rows = rows or []
-    if narrative:
+    if isinstance(narrative, str) and narrative.strip():
         body = narrative.strip()
     else:
         from clawmetry.english import EXPLANATION_MESSAGES
@@ -341,11 +443,15 @@ def _http_post_json(url: str, payload: dict) -> bool:
         log.warning("briefs: webhook URL rejected (scheme must be http/https)")
         return False
     req = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"),
+        url, data=json.dumps(payload, allow_nan=False).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": "clawmetry-briefs"},
         method="POST")
     with urllib.request.urlopen(req, timeout=_POST_TIMEOUT_SEC) as resp:  # nosec B310 - url_guard.is_http_url
-        status = getattr(resp, "status", None) or 200
+        status = getattr(resp, "status", None)
+        if status is None:
+            status = 200
+        if isinstance(status, bool):
+            return False
         return 200 <= int(status) < 300
 
 
@@ -358,30 +464,48 @@ def post_to_channel(channel_ref: str, title: str, text: str, *,
     if ch == "dashboard":
         return True, None
     cfg = config if config is not None else _load_channel_config()
+    if not isinstance(cfg, dict):
+        cfg = {}
     poster = poster or _http_post_json
     try:
         if ch == "webhook":
-            url = str(cfg.get("webhook_url") or "").strip()
+            raw_url = cfg.get("webhook_url")
+            url = raw_url.strip() if isinstance(raw_url, str) else ""
             if not url:
                 return False, "no generic webhook configured on the Alerts tab"
-            return poster(url, {"source": "clawmetry-brief", "title": title, "text": text}), None
+            delivered = bool(poster(url, {"source": "clawmetry-brief", "title": title, "text": text}))
+            return (True, None) if delivered else (False, "webhook: delivery failed")
         if ch == "slack":
-            url = str(cfg.get("slack_webhook_url") or "").strip()
+            raw_url = cfg.get("slack_webhook_url")
+            url = raw_url.strip() if isinstance(raw_url, str) else ""
             if not url:
                 return False, "no Slack webhook configured on the Alerts tab"
-            return poster(url, {"text": f"*{title}*\n{text}"[:3500]}), None
+            delivered = bool(poster(url, {"text": f"*{title}*\n{text}"[:3500]}))
+            return (True, None) if delivered else (False, "slack: delivery failed")
         if ch == "discord":
-            url = str(cfg.get("discord_webhook_url") or "").strip()
+            raw_url = cfg.get("discord_webhook_url")
+            url = raw_url.strip() if isinstance(raw_url, str) else ""
             if not url:
                 return False, "no Discord webhook configured on the Alerts tab"
-            return poster(url, {"content": f"**{title}**\n{text}"[:1900]}), None
+            delivered = bool(poster(url, {"content": f"**{title}**\n{text}"[:1900]}))
+            return (True, None) if delivered else (False, "discord: delivery failed")
         if ch == "telegram":
-            token = str(cfg.get("telegram_bot_token") or "").strip()
-            chat_id = str(cfg.get("telegram_chat_id") or "").strip()
+            raw_token = cfg.get("telegram_bot_token")
+            token = raw_token.strip() if isinstance(raw_token, str) else ""
+            raw_chat = cfg.get("telegram_chat_id")
+            if isinstance(raw_chat, str):
+                chat_id = raw_chat.strip()
+            elif isinstance(raw_chat, int) and not isinstance(raw_chat, bool):
+                chat_id = str(raw_chat)
+            else:
+                chat_id = ""
             if not token or not chat_id:
                 return False, "no Telegram bot configured on the Alerts tab"
-            return poster(f"https://api.telegram.org/bot{token}/sendMessage",
-                          {"chat_id": chat_id, "text": f"{title}\n{text}"[:3500]}), None
+            if not _TELEGRAM_TOKEN_RE.match(token):
+                return False, "invalid Telegram bot token on the Alerts tab"
+            delivered = bool(poster(f"https://api.telegram.org/bot{token}/sendMessage",
+                                    {"chat_id": chat_id, "text": f"{title}\n{text}"[:3500]}))
+            return (True, None) if delivered else (False, "telegram: delivery failed")
     except Exception as e:  # noqa: BLE001
         return False, f"{ch}: {str(e)[:200]}"
     return False, f"unknown channel {ch}"
@@ -439,8 +563,12 @@ def build_snapshot_slice(store, *, limit: int = SNAPSHOT_MAX) -> dict:
     ``generated_at``, capped at ``limit`` rows so a node cannot inflate the
     snapshot. ``{}`` on any failure, so the snapshot never breaks here."""
     try:
-        cap = max(1, min(int(limit or SNAPSHOT_MAX), SNAPSHOT_MAX))
-        rows = store.list_briefs(limit=cap) or []
+        cap = min(_safe_int(limit, SNAPSHOT_MAX, minimum=1), SNAPSHOT_MAX)
+        rows = store.list_briefs(limit=cap)
+        if rows is None:
+            rows = []
+        elif not isinstance(rows, (list, tuple)):
+            return {}
         out = []
         for b in rows[:cap]:
             if not isinstance(b, dict) or not b.get("id"):
@@ -464,9 +592,11 @@ def build_snapshot_slice(store, *, limit: int = SNAPSHOT_MAX) -> dict:
 def due_briefs(briefs: list[dict], now: _dt.datetime, cap: int | None = None) -> list[dict]:
     """Enabled briefs that are due now, bounded to the first ``cap``
     enabled ones (creation order) so a node cannot fan out unboundedly."""
-    cap = BRIEFS_MAX if cap is None else int(cap)
-    enabled = [b for b in briefs or [] if isinstance(b, dict) and b.get("enabled")]
-    return [b for b in enabled[:max(0, cap)] if is_due(b, now)]
+    if not isinstance(briefs, (list, tuple)):
+        return []
+    cap_val = BRIEFS_MAX if cap is None else _safe_int(cap, BRIEFS_MAX, minimum=0)
+    enabled = [b for b in briefs if isinstance(b, dict) and _is_enabled(b.get("enabled"))]
+    return [b for b in enabled[:cap_val] if is_due(b, now)]
 
 
 def tick(store, *, now: _dt.datetime | None = None, runner: Callable | None = None,
@@ -477,17 +607,26 @@ def tick(store, *, now: _dt.datetime | None = None, runner: Callable | None = No
     runner = runner or run_brief
     ran: list[dict] = []
     try:
-        briefs = store.list_briefs(enabled_only=True) or []
+        briefs = store.list_briefs(enabled_only=True)
     except Exception as e:  # noqa: BLE001
         log.debug("briefs: list failed: %s", e)
         return ran
+    if not isinstance(briefs, (list, tuple)):
+        return ran
     for b in due_briefs(briefs, now, cap):
+        bid = b.get("id")
+        if not isinstance(bid, str) or not bid.strip():
+            continue
         try:
-            res = runner(b, store, now=now)
+            raw_res = runner(b, store, now=now)
+            if isinstance(raw_res, dict):
+                res = raw_res
+            else:
+                res = {"status": "failed", "error": "runner returned invalid result", "narrated": False}
         except Exception as e:  # noqa: BLE001
             res = {"status": "failed", "error": str(e)[:300], "narrated": False}
         try:
-            store.mark_brief_run(brief_id=b["id"], status=res.get("status") or "failed",
+            store.mark_brief_run(brief_id=bid, status=str(res.get("status") or "failed"),
                                  error=res.get("error"),
                                  now_ms=int(now.timestamp() * 1000))
         except Exception as e:  # noqa: BLE001
@@ -495,11 +634,15 @@ def tick(store, *, now: _dt.datetime | None = None, runner: Callable | None = No
         if isinstance(state, dict):
             st = state.setdefault("briefs", {})
             if isinstance(st, dict):
-                st["runs"] = int(st.get("runs") or 0) + 1
+                st["runs"] = _safe_int(st.get("runs"), 0, minimum=0) + 1
                 if res.get("narrated"):
-                    st["narrations"] = int(st.get("narrations") or 0) + 1
+                    st["narrations"] = _safe_int(st.get("narrations"), 0, minimum=0) + 1
+                elif "narrations" in st and (
+                    isinstance(st.get("narrations"), bool) or not isinstance(st.get("narrations"), int)
+                ):
+                    st["narrations"] = _safe_int(st.get("narrations"), 0, minimum=0)
                 st["last_run"] = time.time()
-        ran.append({"id": b["id"], **{k: v for k, v in res.items() if k != "text"}})
+        ran.append({"id": bid, **{k: v for k, v in res.items() if k != "text"}})
     return ran
 
 
@@ -512,13 +655,13 @@ def start_scheduler(store_getter: Callable, *, state: dict | None = None,
     """Idempotent daemon thread modelled on ``insights.start_weekly_scheduler``.
     ``CLAWMETRY_BRIEFS=0`` keeps it off. True when a thread started."""
     global _scheduler_started
-    if os.environ.get("CLAWMETRY_BRIEFS", "1") == "0":
+    if os.environ.get("CLAWMETRY_BRIEFS", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
+    every = _safe_int(interval, SCHEDULER_INTERVAL_SEC, minimum=5)
     with _scheduler_lock:
         if _scheduler_started:
             return False
         _scheduler_started = True
-    every = max(5, int(interval or SCHEDULER_INTERVAL_SEC))
 
     def _loop() -> None:
         while True:
