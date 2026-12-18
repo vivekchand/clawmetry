@@ -42,6 +42,7 @@ from typing import Any
 
 from clawmetry import otel_export_cursor as _cursor
 from clawmetry import url_guard as _url_guard
+from clawmetry.otlp_time import to_unix_nano
 
 _EXPORT_ENDPOINT_ENV = "CLAWMETRY_OTEL_EXPORT_ENDPOINT"
 _EXPORT_HEADERS_ENV = "CLAWMETRY_OTEL_EXPORT_HEADERS"
@@ -142,38 +143,28 @@ def _sanitize_headers(headers: Any) -> dict[str, str]:
 
 def _iso_to_nano(ts: Any) -> int:
     """Convert ISO-8601 string or numeric epoch to Unix nanoseconds; 0 on failure."""
-    if ts is None or isinstance(ts, bool):
-        return 0
-    if isinstance(ts, (int, float)):
-        num = float(ts)
-        if not math.isfinite(num) or num <= 0:
-            return 0
-        if num >= 1e17:
-            return int(num)
-        if num >= 1e14:
-            return int(num * 1_000)
-        if num >= 1e11:
-            return int(num * 1_000_000)
-        return int(num * 1_000_000_000)
     if not isinstance(ts, str):
-        return 0
+        return to_unix_nano(ts) or 0
     raw = ts.strip()
-    if not raw:
-        return 0
+    # An eight-digit string can be a compact calendar date (YYYYMMDD).
+    if not (len(raw) == 8 and raw.isdigit()):
+        nanos = to_unix_nano(raw)
+        if nanos is not None:
+            return nanos
+
+    # Preserve the extra formats the push exporter accepted, such as
+    # date-only ISO strings and epochs in scientific notation.
     try:
         iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
         dt = datetime.fromisoformat(iso)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        ns = int(dt.timestamp() * 1_000_000_000)
-        return ns if ns > 0 else 0
-    except Exception:
-        pass
-    try:
-        num = float(raw)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return _iso_to_nano(num)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc)
+        return to_unix_nano(dt.isoformat()) or 0
+    except (ValueError, OverflowError):
+        try:
+            return to_unix_nano(float(raw)) or 0
+        except ValueError:
+            return 0
 
 
 # ── Span builder ───────────────────────────────────────────────────────────
