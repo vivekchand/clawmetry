@@ -328,6 +328,8 @@ updates:
     ignore:
       - dependency-name: "click"              # 8.2.0+ requires >= 3.10
         versions: [">=8.2.0"]
+      - dependency-name: "idna"               # 3.21+ requires >= 3.10
+        versions: [">=3.21"]
       - dependency-name: "importlib-metadata" # 8.8.0+ requires >= 3.10
         versions: [">=8.8.0"]
       - dependency-name: "iniconfig"          # 2.2.0+ requires >= 3.10
