@@ -39,6 +39,7 @@ import gzip
 import io
 import json
 import logging
+import math
 from typing import Any
 
 logger = logging.getLogger("clawmetry.otlp_json")
@@ -148,36 +149,88 @@ def _seq(v) -> list:
     return v if isinstance(v, (list, tuple)) else []
 
 
-def _as_int(v, default: int = 0) -> int:
-    """int64-safe coercion. OTLP/JSON ships these as strings."""
-    if v is None:
-        return default
+def _try_int(v) -> int | None:
+    """Parse an int64-safe integer; return None for None, bool, or non-finite values."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
     try:
         return int(v)
     except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _as_int(v, default: int = 0) -> int:
+    """int64-safe coercion. OTLP/JSON ships these as strings."""
+    parsed = _try_int(v)
+    return default if parsed is None else parsed
+
+
+def _try_float(v) -> float | None:
+    """Parse a finite float; return None for None, bool, non-finite, or overflow."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        num = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _as_float(v, default: float = 0.0) -> float:
+    parsed = _try_float(v)
+    return default if parsed is None else parsed
+
+
+def _as_bool(v, default: bool = False) -> bool:
+    if v is None:
         return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no", ""):
+            return False
+        return default
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and not math.isfinite(v):
+            return default
+        return bool(v)
+    return default
 
 
 def _as_enum(v, names: dict, default: int = 0) -> int:
-    if v is None:
+    if v is None or isinstance(v, bool):
         return default
     if isinstance(v, str):
-        return names.get(v.strip().upper(), default)
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        return default
+        key = v.strip()
+        if not key:
+            return default
+        up = key.upper()
+        if up in names:
+            return names[up]
+        parsed = _try_int(key)
+        return default if parsed is None else parsed
+    parsed = _try_int(v)
+    return default if parsed is None else parsed
 
 
 def _as_hex(v) -> str:
     """Ids are already lowercase hex strings in OTLP/JSON. ``_hex`` in
     dashboard.py returns non-bytes unchanged, so pass the string through and
     keep '' for absent ids (root spans rely on parent_span_id being falsy)."""
-    if not v:
+    if not v or isinstance(v, bool):
         return ""
+    if isinstance(v, memoryview):
+        return v.tobytes().hex()
     if isinstance(v, (bytes, bytearray)):
         return v.hex()
-    return str(v).strip().lower()
+    if isinstance(v, str):
+        return v.strip().lower()
+    return ""
 
 
 class _AnyValue:
@@ -206,7 +259,8 @@ class _AnyValue:
             elif isinstance(raw, int):
                 self.int_value, self._present = raw, "int_value"
             elif isinstance(raw, float):
-                self.double_value, self._present = raw, "double_value"
+                self.double_value = raw if math.isfinite(raw) else 0.0
+                self._present = "double_value"
             elif raw is not None:
                 self.string_value, self._present = str(raw), "string_value"
             return
@@ -217,13 +271,10 @@ class _AnyValue:
             self.int_value = _as_int(_get(raw, "intValue", "int_value"))
             self._present = "int_value"
         elif "doubleValue" in raw or "double_value" in raw:
-            try:
-                self.double_value = float(_get(raw, "doubleValue", "double_value", default=0.0))
-            except (TypeError, ValueError):
-                self.double_value = 0.0
+            self.double_value = _as_float(_get(raw, "doubleValue", "double_value"))
             self._present = "double_value"
         elif "boolValue" in raw or "bool_value" in raw:
-            self.bool_value = bool(_get(raw, "boolValue", "bool_value", default=False))
+            self.bool_value = _as_bool(_get(raw, "boolValue", "bool_value"), default=False)
             self._present = "bool_value"
         elif "bytesValue" in raw or "bytes_value" in raw:
             self.string_value = str(_get(raw, "bytesValue", "bytes_value", default="") or "")
@@ -250,9 +301,11 @@ def _plain_value(raw: Any) -> Any:
     if "intValue" in raw or "int_value" in raw:
         return _as_int(_get(raw, "intValue", "int_value"))
     if "doubleValue" in raw or "double_value" in raw:
-        return _get(raw, "doubleValue", "double_value", default=0.0)
+        return _as_float(_get(raw, "doubleValue", "double_value"))
     if "boolValue" in raw or "bool_value" in raw:
-        return bool(_get(raw, "boolValue", "bool_value", default=False))
+        return _as_bool(_get(raw, "boolValue", "bool_value"), default=False)
+    if "bytesValue" in raw or "bytes_value" in raw:
+        return str(_get(raw, "bytesValue", "bytes_value", default="") or "")
     arr = _get(raw, "arrayValue", "array_value")
     if isinstance(arr, dict):
         return [_plain_value(v) for v in _seq(arr.get("values"))]
@@ -352,7 +405,8 @@ class _Span:
 
 class _LogRecord:
     __slots__ = ("time_unix_nano", "observed_time_unix_nano", "event_name",
-                 "severity_text", "body", "attributes")
+                 "severity_text", "severity_number", "trace_id", "span_id",
+                 "body", "attributes")
 
     def __init__(self, raw: dict):
         self.time_unix_nano = _as_int(_get(raw, "timeUnixNano", "time_unix_nano"))
@@ -364,6 +418,9 @@ class _LogRecord:
             _get(raw, "observedTimeUnixNano", "observed_time_unix_nano"))
         self.event_name = str(_get(raw, "eventName", "event_name", default="") or "")
         self.severity_text = str(_get(raw, "severityText", "severity_text", default="") or "")
+        self.severity_number = _as_int(_get(raw, "severityNumber", "severity_number"))
+        self.trace_id = _as_hex(_get(raw, "traceId", "trace_id"))
+        self.span_id = _as_hex(_get(raw, "spanId", "span_id"))
         body = raw.get("body")
         self.body = _plain_value(body) if isinstance(body, dict) else body
         self.attributes = _attrs(raw.get("attributes"))
@@ -384,8 +441,9 @@ class _Scope:
     decoder already exposed it, so an OTLP/JSON exporter must too."""
     __slots__ = ("name", "version", "_raw")
 
-    def __init__(self, raw: dict):
-        _structural_fields(raw, ("name",), ("version",), ("attributes",))
+    def __init__(self, raw: dict, *, strict: bool = True):
+        if strict:
+            _structural_fields(raw, ("name",), ("version",), ("attributes",))
         self._raw = raw
         self.name = str(raw.get("name") or "")
         self.version = str(raw.get("version") or "")
@@ -403,9 +461,12 @@ class _ScopeSpans:
 
 
 class _ScopeLogs:
-    __slots__ = ("log_records",)
+    __slots__ = ("scope", "log_records", "schema_url")
 
     def __init__(self, raw: dict):
+        scope = raw.get("scope")
+        self.scope = _Scope(scope if isinstance(scope, dict) else {}, strict=False)
+        self.schema_url = _get(raw, "schemaUrl", "schema_url", default="")
         records = _seq(_get(raw, "logRecords", "log_records"))
         self.log_records = [_LogRecord(r) for r in records if isinstance(r, dict)]
 
@@ -446,24 +507,20 @@ class _NumberDataPoint:
                  "time_unix_nano", "start_time_unix_nano", "_present")
 
     def __init__(self, raw: dict):
+        parsed_int = _try_int(_get(raw, "asInt", "as_int"))
+        parsed_dbl = _try_float(_get(raw, "asDouble", "as_double"))
+        parsed_sum = _try_float(raw.get("sum"))
+        parsed_cnt = _try_int(raw.get("count"))
         self._present = {
-            "as_int": _get(raw, "asInt", "as_int") is not None,
-            "as_double": _get(raw, "asDouble", "as_double") is not None,
-            "sum": raw.get("sum") is not None,
-            "count": raw.get("count") is not None,
+            "as_int": parsed_int is not None,
+            "as_double": parsed_dbl is not None,
+            "sum": parsed_sum is not None,
+            "count": parsed_cnt is not None,
         }
-        self.as_int = _as_int(_get(raw, "asInt", "as_int"))
-        d = _get(raw, "asDouble", "as_double")
-        try:
-            self.as_double = float(d) if d is not None else 0.0
-        except (TypeError, ValueError):
-            self.as_double = 0.0
-        sm = raw.get("sum")
-        try:
-            self.sum = float(sm) if sm is not None else 0.0
-        except (TypeError, ValueError):
-            self.sum = 0.0
-        self.count = _as_int(raw.get("count"))
+        self.as_int = 0 if parsed_int is None else parsed_int
+        self.as_double = 0.0 if parsed_dbl is None else parsed_dbl
+        self.sum = 0.0 if parsed_sum is None else parsed_sum
+        self.count = 0 if parsed_cnt is None else parsed_cnt
         self.attributes = _attrs(raw.get("attributes"))
         self.time_unix_nano = _as_int(_get(raw, "timeUnixNano", "time_unix_nano"))
         self.start_time_unix_nano = _as_int(
@@ -492,7 +549,7 @@ class _MetricData:
         self.aggregation_temporality = _as_enum(
             _get(raw, "aggregationTemporality", "aggregation_temporality"),
             _AGG_TEMPORALITY)
-        self.is_monotonic = bool(_get(raw, "isMonotonic", "is_monotonic", default=False))
+        self.is_monotonic = _as_bool(_get(raw, "isMonotonic", "is_monotonic"), default=False)
 
 
 class _Metric:
@@ -528,9 +585,12 @@ class _Metric:
 
 
 class _ScopeMetrics:
-    __slots__ = ("metrics",)
+    __slots__ = ("scope", "metrics", "schema_url")
 
     def __init__(self, raw: dict):
+        scope = raw.get("scope")
+        self.scope = _Scope(scope if isinstance(scope, dict) else {}, strict=False)
+        self.schema_url = _get(raw, "schemaUrl", "schema_url", default="")
         self.metrics = [_Metric(m) for m in _seq(raw.get("metrics")) if isinstance(m, dict)]
 
 
@@ -605,11 +665,20 @@ def decode(payload, kind: str, content_encoding: str | None = None):
     if kind not in ("traces", "logs", "metrics"):
         raise ValueError(f"unknown OTLP kind: {kind}")
 
+    if payload is None:
+        payload = ""
+    elif isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    elif not isinstance(payload, (bytes, bytearray, str)):
+        raise ValueError("OTLP/JSON payload must be bytes or str")
+
     if "gzip" in (content_encoding or "").lower():
         payload = _gunzip(payload if isinstance(payload, (bytes, bytearray)) else
-                          str(payload).encode("utf-8"))
+                          payload.encode("utf-8"))
     if isinstance(payload, (bytes, bytearray)):
-        payload = payload.decode("utf-8")
+        payload = payload.decode("utf-8-sig")
+    elif payload.startswith("\ufeff"):
+        payload = payload.lstrip("\ufeff")
     raw = json.loads(payload or "{}", parse_float=_JsonNumber,
                      object_pairs_hook=_JsonObject)
     if not isinstance(raw, dict):

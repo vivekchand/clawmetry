@@ -552,3 +552,150 @@ def test_tool_events_from_span_handles_bool_nan_and_out_of_range_timestamps():
     assert len(events) == 2
     assert events[1]["ts"] == events[0]["ts"]
 
+
+def test_decoder_handles_overflow_enums_string_enums_and_huge_doubles():
+    from clawmetry.otlp_json import decode
+
+    huge = "1" + ("0" * 400)
+    trace_body = (
+        '{"resourceSpans":[{"scopeSpans":[{"spans":[{'
+        '"traceId":"0123456789abcdef0123456789abcdef",'
+        '"spanId":"00000000000000a1",'
+        '"kind":1e309,'
+        '"status":{"code":"2","message":"err"},'
+        f'"attributes":[{{"key":"huge","value":{{"doubleValue":{huge}}}}}]'
+        '}]}]}]}'
+    )
+    req = decode(trace_body, "traces")
+    span = req.resource_spans[0].scope_spans[0].spans[0]
+    assert span.kind == 0
+    assert span.status.code == 2
+    assert span.attributes[0].value.double_value == 0.0
+
+    metric_body = (
+        '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"m","sum":{'
+        '"aggregationTemporality":"2",'
+        f'"dataPoints":[{{"asDouble":{huge},"sum":{huge}}}]'
+        '}}]}]}]}'
+    )
+    mreq = decode(metric_body, "metrics")
+    m = mreq.resource_metrics[0].scope_metrics[0].metrics[0]
+    assert m.sum.aggregation_temporality == 2
+    dp = m.sum.data_points[0]
+    assert dp.as_double == 0.0 and dp.sum == 0.0
+    assert not dp.HasField("as_double") and not dp.HasField("sum")
+
+
+def test_decoder_rejects_bool_and_nonfinite_numeric_fields_and_parses_string_bools():
+    from clawmetry.otlp_json import decode
+
+    trace_body = json.dumps({
+        "resourceSpans": [{
+            "scopeSpans": [{
+                "spans": [{
+                    "traceId": True,
+                    "spanId": 12345,
+                    "kind": True,
+                    "startTimeUnixNano": True,
+                    "attributes": [
+                        {"key": "flag", "value": {"boolValue": "false"}},
+                        {"key": "bad_dbl", "value": {"doubleValue": "NaN"}},
+                        {"key": "bad_int", "value": {"intValue": True}},
+                    ],
+                }],
+            }],
+        }],
+    })
+    span = decode(trace_body, "traces").resource_spans[0].scope_spans[0].spans[0]
+    assert span.trace_id == "" and span.span_id == ""
+    assert span.kind == 0 and span.start_time_unix_nano == 0
+    attrs = {a.key: a.value for a in span.attributes}
+    assert attrs["flag"].bool_value is False
+    assert attrs["bad_dbl"].double_value == 0.0
+    assert attrs["bad_int"].int_value == 0
+
+    metric_body = json.dumps({
+        "resourceMetrics": [{
+            "scopeMetrics": [{
+                "metrics": [{
+                    "name": "tok",
+                    "sum": {
+                        "isMonotonic": "false",
+                        "dataPoints": [
+                            {"asInt": True, "asDouble": "Infinity", "sum": "NaN", "count": True},
+                        ],
+                    },
+                }],
+            }],
+        }],
+    })
+    m = decode(metric_body, "metrics").resource_metrics[0].scope_metrics[0].metrics[0]
+    assert m.sum.is_monotonic is False
+    dp = m.sum.data_points[0]
+    assert dp.as_int == 0 and dp.as_double == 0.0 and dp.sum == 0.0 and dp.count == 0
+    assert not dp.HasField("as_int") and not dp.HasField("as_double")
+    assert not dp.HasField("sum") and not dp.HasField("count")
+
+
+def test_decoder_accepts_utf8_bom_memoryview_and_raises_value_error_on_bad_type():
+    from clawmetry.otlp_json import decode
+
+    bom_bytes = b"\xef\xbb\xbf" + b'{"resourceSpans":[]}'
+    assert decode(bom_bytes, "traces").resource_spans == []
+    assert decode("\ufeff" + '{"resourceSpans":[]}', "traces").resource_spans == []
+    assert decode(memoryview(b'{"resourceSpans":[]}'), "traces").resource_spans == []
+    gz_mv = memoryview(gzip.compress(b'{"resourceSpans":[]}'))
+    assert decode(gz_mv, "traces", content_encoding="gzip").resource_spans == []
+    with pytest.raises(ValueError):
+        decode(12345, "traces")
+
+
+def test_plain_value_normalizes_double_bool_and_bytes_values():
+    from clawmetry.otlp_json import _plain_value
+
+    assert _plain_value({"doubleValue": "3.25"}) == 3.25
+    assert _plain_value({"doubleValue": "NaN"}) == 0.0
+    assert _plain_value({"boolValue": "false"}) is False
+    assert _plain_value({"boolValue": "true"}) is True
+    assert _plain_value({"bytesValue": "YWJj"}) == "YWJj"
+
+
+def test_scope_logs_scope_metrics_and_log_record_expose_proto_parity_fields():
+    from clawmetry.otlp_json import decode
+
+    logs_body = json.dumps({
+        "resourceLogs": [{
+            "scopeLogs": [{
+                "scope": {"name": "codex", "version": "1.2.3"},
+                "schemaUrl": "https://opentelemetry.io/schemas/1.24.0",
+                "logRecords": [{
+                    "timeUnixNano": "1700000000000000000",
+                    "traceId": "0123456789ABCDEF0123456789ABCDEF",
+                    "spanId": "00000000000000A1",
+                    "severityNumber": 9,
+                    "body": {"stringValue": "ok"},
+                }],
+            }],
+        }],
+    })
+    sl = decode(logs_body, "logs").resource_logs[0].scope_logs[0]
+    assert sl.scope.name == "codex" and sl.scope.version == "1.2.3"
+    assert sl.schema_url == "https://opentelemetry.io/schemas/1.24.0"
+    rec = sl.log_records[0]
+    assert rec.trace_id == "0123456789abcdef0123456789abcdef"
+    assert rec.span_id == "00000000000000a1"
+    assert rec.severity_number == 9
+
+    metrics_body = json.dumps({
+        "resourceMetrics": [{
+            "scopeMetrics": [{
+                "scope": {"name": "claude-code", "version": "2.0.0"},
+                "schemaUrl": "https://opentelemetry.io/schemas/1.24.0",
+                "metrics": [],
+            }],
+        }],
+    })
+    sm = decode(metrics_body, "metrics").resource_metrics[0].scope_metrics[0]
+    assert sm.scope.name == "claude-code" and sm.scope.version == "2.0.0"
+    assert sm.schema_url == "https://opentelemetry.io/schemas/1.24.0"
+
