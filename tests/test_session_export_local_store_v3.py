@@ -262,6 +262,34 @@ def test_v3_sibling_pair_does_not_double_count(app):
     assert abs(cost_data.get("total_cost_usd", 0) - 0.02) < 1e-6
 
 
+@pytest.mark.parametrize(
+    "rich_ts, slim_ts, turns",
+    [
+        ("2026-12-13T09:13:56.950", "2026-12-13T09:13:57.050Z", 1),
+        ("2026-12-13T10:13:56.950+01:00", "1797153237050", 1),
+        ("1797153236950", "1797153238950", 2),
+        ("unknown", "invalid", 2),
+    ],
+)
+def test_export_only_deduplicates_nearby_known_times(app, rich_ts, slim_ts, turns):
+    """Match only known times in the same or adjacent UTC second."""
+    _, ls, sessions_mod = app
+    store = ls.get_store()
+    sid = "sess-sibling-times"
+    store.ingest(_assistant_row(
+        "e-rich", sid, rich_ts, input_t=3000, output_t=1500, cost_total=0.02,
+    ))
+    store.ingest(_model_completed_row(
+        "e-slim", sid, slim_ts, tokens=4500, cost=0.02,
+    ))
+    _drain(store)
+
+    export = sessions_mod._try_local_store_session_export(sid)
+    assert len(export["messages"]) == turns
+    assert export["cost_data"]["total_tokens"] == 4500 * turns
+    assert export["cost_data"]["total_cost_usd"] == pytest.approx(0.02 * turns)
+
+
 def test_slim_model_completed_without_sibling_uses_scalar_fallback(app):
     """Standalone ``model.completed`` row (no rich sibling in ±1 s
     window) must still surface via the scalar-column fallback. Guards
