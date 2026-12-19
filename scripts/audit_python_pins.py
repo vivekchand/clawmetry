@@ -42,6 +42,12 @@ which is the exact failure clawmetry-cloud #2546, clawmetry-pro #204 and
 clawmetry-pro #300 were each filed for. A file with no verdict is a gap in
 coverage and says so out loud.
 
+A file is audited once per interpreter band it serves, not once per runner.
+pip-audit resolves environment markers against the interpreter executing it,
+and this audit runs on 3.11 alone -- so every `python_full_version < '3.10'`
+pin was dropped from the closure before an advisory database was queried, and
+the file reported CLEAN for a band nothing had looked at. See HIDDEN_BANDS.
+
 Exit status is 0 only when every file is CLEAN, ACCEPTED, or declared
 UNAUDITABLE. Any undeclared advisory, any undeclared resolve failure, and any
 acceptance that no longer describes the tree exits 1.
@@ -51,8 +57,10 @@ import argparse
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACCEPTANCE_PATH = os.path.join(".github", "requirements", "audit-acceptance.json")
@@ -95,6 +103,135 @@ PINNED_GLOBS = (
 )
 
 _NOT_A_REQUIREMENTS_FILE = ("audit-acceptance.json",)
+
+# The interpreter bands this audit must cover BEYOND the one it runs on.
+#
+# pip-audit evaluates a requirement's environment markers against the
+# interpreter executing it, and this audit runs on exactly one: 3.11, pinned by
+# `python-version: "3.11"` in supply-chain.yml's "Python dependency audit" job.
+# A pin guarded by `python_full_version < '3.10'` is therefore dropped from the
+# closure before any advisory database is queried -- so the file printed CLEAN
+# for a band the audit had not looked at. The pin is still installed: ci.yml's
+# matrix has a 3.9 cell, and `python_requires` is ">=3.8".
+#
+# That gap is not hypothetical, and it has a tell. In every set serving both
+# bands, the 3.10+ pin was patched and the 3.9 pin beside it was left behind --
+# because only one of the two was ever measured. ci-api-tests.txt pinned
+# urllib3 2.8.0 for 3.10+, the release that fixes five advisories, next to
+# urllib3 2.6.3 for 3.9, which is named by all five.
+#
+# So a file's advisory surface is the UNION over the bands it serves, and each
+# band is measured rather than only the runner's.
+#
+# Only the INTERPRETER is varied here. Platform markers stay as the runner's,
+# so a `sys_platform == "win32"` pin remains out of scope exactly as the note
+# in run_pip_audit describes -- a separate gap, on a separate axis, and one no
+# pin in this tree currently hides an advisory behind.
+HIDDEN_BANDS = (
+    ("py39", {"python_version": "3.9", "python_full_version": "3.9.23"}),
+)
+
+# One `name==version` pin, with the environment marker that guards it. Written
+# against the shape these files actually use: a trailing `\` continuation
+# before the --hash lines, and the marker between the version and that slash.
+_MARKER_PIN_RE = re.compile(r"^([A-Za-z0-9._-]+)\s*==\s*([A-Za-z0-9._+!-]+)$")
+
+
+def marker_pins(text):
+    """[(name, version, marker_or_None)] for every `==` pin in a pin file."""
+    pins = []
+    for raw in text.splitlines():
+        line = raw.split("#")[0].strip()
+        if line.endswith("\\"):
+            line = line[:-1].strip()
+        if not line or line.startswith("-"):
+            continue
+        spec, _, marker = line.partition(";")
+        match = _MARKER_PIN_RE.match(spec.strip())
+        if match:
+            pins.append((match.group(1), match.group(2), marker.strip() or None))
+    return pins
+
+
+def hidden_band_pins(rel, root=REPO_ROOT, bands=HIDDEN_BANDS, runner=None):
+    """{band: [(name, version)]} for pins this runner drops but a band keeps.
+
+    Deliberately returns only what the runner's own pass did NOT measure: a
+    pin with no marker, or one this interpreter also keeps, is already in that
+    pass's closure, and auditing it twice would only double-count it.
+
+    That makes the answer RELATIVE to the interpreter asking, which is the
+    whole point but also a trap for anything testing it. `runner` overrides
+    the baseline the bands are compared against -- what this interpreter is
+    taken to keep already -- so a caller can ask the question for a fixed
+    interpreter instead of for whatever one happens to be running. ci.yml's
+    "Syntax & Lint" job runs on 3.9, where the py39 band is hidden from
+    nothing and {} is the correct answer; the guard test pins the baseline to
+    the audit job's own 3.11 rather than asserting against the host.
+
+    Only the keys given are overridden: `Marker.evaluate` overlays its
+    argument on the real environment, so a baseline naming just the
+    interpreter keeps this runner's real platform.
+    """
+    from packaging.markers import Marker
+
+    with open(os.path.join(root, rel)) as handle:
+        pins = marker_pins(handle.read())
+    found = {}
+    for band, environment in bands:
+        extra = []
+        for name, version, marker in pins:
+            if marker is None:
+                continue
+            # A marker that will not parse or evaluate is deliberately NOT
+            # swallowed here. It hides a pin, and nothing can tell which pin
+            # without evaluating it, so it propagates to run_band_audit and
+            # the file lands in NO VERDICT rather than quietly losing one.
+            parsed = Marker(marker)
+            kept_in_band = parsed.evaluate(environment)
+            kept_by_runner = parsed.evaluate(runner) if runner else parsed.evaluate()
+            if kept_in_band and not kept_by_runner:
+                extra.append((name, version))
+        if extra:
+            found[band] = extra
+    return found
+
+
+def run_band_audit(rel, root=REPO_ROOT):
+    """Audit the pins a supported band keeps and this runner drops.
+
+    Same (reported, error) shape as run_pip_audit, so classify() needs no new
+    branch: a band's advisories are the file's advisories, and the acceptance
+    file is already keyed per file.
+
+    The generated input carries bare `name==version` lines with the markers
+    already resolved, and no hashes. That is the whole of what pip-audit reads
+    under `--no-deps --disable-pip`, and the file is an audit input that is
+    never installed -- the provenance guarantee stays with the real pin set.
+    """
+    try:
+        bands = hidden_band_pins(rel, root=root)
+    except Exception as exc:  # marker it could not parse or evaluate
+        return None, "could not resolve environment markers: %s" % exc
+
+    reported = set()
+    for band, pins in sorted(bands.items()):
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = os.path.join(tmp, "%s.%s.txt" % (os.path.basename(rel), band))
+            with open(generated, "w") as handle:
+                handle.write(
+                    "# Generated by scripts/audit_python_pins.py.\n"
+                    "# The %s-visible pins of %s, markers resolved.\n"
+                    "# Audit input only -- never installed.\n" % (band, rel)
+                )
+                for name, version in pins:
+                    handle.write("%s==%s\n" % (name, version))
+            found, error = run_pip_audit(generated, False, root=root)
+            if error is not None:
+                return None, "%s band (%d pins): %s" % (band, len(pins), error)
+            reported |= found
+    return reported, None
+
 
 
 def discover(root=REPO_ROOT):
@@ -269,8 +406,20 @@ def main():
     failures = []
     rows = []
 
+    banded = 0
     for rel, resolve_deps in files:
         reported, error = run_pip_audit(rel, resolve_deps)
+        # A pinned set serves every interpreter band its markers name, and this
+        # runner is only one of them. Fold the bands it drops into the same
+        # file's verdict, so an advisory reachable on 3.9 cannot pass as clean
+        # because the audit happened to run on 3.11.
+        if error is None and not resolve_deps:
+            extra, band_error = run_band_audit(rel)
+            if band_error is not None:
+                reported, error = None, band_error
+            elif extra:
+                reported = reported | extra
+                banded += 1
         status, note, failure = classify(
             rel, reported, error, accepted, unauditable
         )
@@ -279,7 +428,11 @@ def main():
             failures.append(failure)
 
     width = max(len(rel) for _, rel, _ in rows)
-    print("Python dependency audit -- %d declared files\n" % len(rows))
+    print(
+        "Python dependency audit -- %d declared files, %d with pins audited in "
+        "an interpreter band this runner does not itself resolve (%s)\n"
+        % (len(rows), banded, ", ".join(band for band, _ in HIDDEN_BANDS))
+    )
     for status, rel, note in rows:
         print("  %-12s %-*s %s" % (status, width, rel, note))
 
