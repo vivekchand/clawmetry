@@ -62,6 +62,44 @@ _fingerprints: dict[str, tuple] = {}
 _zstd_warned = False
 
 
+def _is_safe_id(value) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value not in (".", "..")
+        and "/" not in value
+        and "\\" not in value
+        and "\0" not in value
+    )
+
+
+def _safe_int(value, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _ensure_dict(parent: dict, key: str) -> dict:
+    cur = parent.get(key)
+    if not isinstance(cur, dict):
+        cur = {}
+        parent[key] = cur
+    return cur
+
+
+def _as_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if value is None:
+        return ""
+    return str(value)
+
+
 def agent_db_path(openclaw_dir, agent_id: str = "main") -> Path:
     return Path(openclaw_dir) / "agents" / agent_id / "agent" / AGENT_DB_NAME
 
@@ -83,6 +121,8 @@ def mirror_sessions_dir(agent_id: str = "main", openclaw_dir=None) -> Path:
 
 def has_transcript_store(openclaw_dir, agent_id: str = "main") -> bool:
     """True when this OpenClaw install keeps transcripts in SQLite."""
+    if not _is_safe_id(agent_id):
+        return False
     try:
         return agent_db_path(openclaw_dir, agent_id).is_file()
     except OSError:
@@ -91,6 +131,10 @@ def has_transcript_store(openclaw_dir, agent_id: str = "main") -> bool:
 
 class _DecodedRecordTooLarge(ValueError):
     """The native source remains authoritative for a withheld large record."""
+
+
+class _CorruptCompressedRecord(ValueError):
+    """A compressed native record could not be decompressed."""
 
 
 def _zstd_decompress(blob: bytes) -> bytes | None:
@@ -129,10 +173,15 @@ def _event_text(event_json, event_zstd) -> str | None:
     """The event's JSON text, or None when it cannot be decoded yet."""
     global _zstd_warned
     if event_json is not None:
-        return event_json
+        return _as_text(event_json)
     if event_zstd is None:
         return ""
-    raw = _zstd_decompress(bytes(event_zstd))
+    try:
+        raw = _zstd_decompress(bytes(event_zstd))
+    except _DecodedRecordTooLarge:
+        raise
+    except Exception as exc:  # noqa: BLE001 - corrupt frames withhold instead of stalling
+        raise _CorruptCompressedRecord(str(exc)) from exc
     if raw is None:
         if not _zstd_warned:
             _zstd_warned = True
@@ -185,7 +234,7 @@ def _fingerprint(db: Path) -> tuple:
 
 def _connect(db: Path):
     import sqlite3
-    conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
     conn.execute("PRAGMA query_only=ON")
     return conn
 
@@ -253,9 +302,10 @@ def _mirror_transcript(conn, sid: str, out_dir: Path, cur: dict, budget: dict) -
     actual event identities across current and archived source files.
     """
     fpath = out_dir / f"{sid}.jsonl"
-    seq = int(cur.get("seq", -1))
+    seq = _safe_int(cur.get("seq"), -1)
     if seq >= 0 and not fpath.is_file():
         seq = -1  # mirror file was removed; rebuild it
+    has_identities = _table_exists(conn, "transcript_event_identities")
     seen: set | None = None
     if seq >= 0:
         n, = conn.execute(
@@ -265,14 +315,14 @@ def _mirror_transcript(conn, sid: str, out_dir: Path, cur: dict, budget: dict) -
         row = conn.execute(
             "SELECT event_id FROM transcript_event_identities"
             " WHERE session_id=? AND seq=?", (sid, seq),
-        ).fetchone() if cur.get("last") else None
+        ).fetchone() if (has_identities and cur.get("last")) else None
         last = row[0] if row else None
-        if n != int(cur.get("n", -1)) or (cur.get("last") and last != cur.get("last")):
+        if n != _safe_int(cur.get("n"), -1) or (has_identities and cur.get("last") and last != cur.get("last")):
             seq = -1
     if seq < 0 and fpath.is_file():
         import uuid
         fpath.replace(fpath.with_name(fpath.name + ".reset." + uuid.uuid4().hex))
-        cur["generation"] = int(cur.get("generation", 0)) + 1
+        cur["generation"] = _safe_int(cur.get("generation"), 0) + 1
 
     # Two whole literals rather than one interpolated query: a store whose
     # schema predates event_zstd (see _column_exists) is read without that
@@ -332,6 +382,18 @@ def _mirror_transcript(conn, sid: str, out_dir: Path, cur: dict, budget: dict) -
             last_seq = r_seq
             budget["rows"] -= 1
             continue
+        except _CorruptCompressedRecord:
+            import hashlib
+            evidence = {"reason": "native_record_could_not_be_parsed", "bytes": native_bytes,
+                "source_digest": hashlib.sha256(bytes(r_zstd or b"")).hexdigest(),
+                "digest_algorithm": "sha256", "source_kind": "native_sqlite_transcript",
+                "payload_complete": False, "identity_verified": False}
+            cur.setdefault("withheld", {})[str(r_seq)] = evidence
+            lines.append(_coverage_line(sid, r_seq, cur, evidence))
+            log.warning("OpenClaw compressed native record could not be decoded; source coverage is partial")
+            last_seq = r_seq
+            budget["rows"] -= 1
+            continue
         if text is None:
             # Undecodable for now: stop here so order is preserved and the
             # event is picked up once a zstd decoder is installed.
@@ -365,7 +427,7 @@ def _mirror_transcript(conn, sid: str, out_dir: Path, cur: dict, budget: dict) -
         row = conn.execute(
             "SELECT event_id FROM transcript_event_identities"
             " WHERE session_id=? AND seq=?", (sid, last_seq),
-        ).fetchone()
+        ).fetchone() if has_identities else None
         stamp = {"seq": last_seq, "n": n, "last": row[0] if row else ""}
     if lines:
         _append_lines(fpath, lines)
@@ -380,7 +442,7 @@ def _mirror_trajectory(conn, sid: str, out_dir: Path, cur: dict, budget: dict) -
     ``<sid>.trajectory.jsonl`` — the only trajectory event type the daemon
     reads; the rest duplicate the transcript."""
     fpath = out_dir / f"{sid}.trajectory.jsonl"
-    seq = int(cur.get("tseq", -1))
+    seq = _safe_int(cur.get("tseq"), -1)
     if seq >= 0 and not fpath.is_file():
         seq = -1
     rows = conn.execute(
@@ -405,10 +467,11 @@ def _mirror_trajectory(conn, sid: str, out_dir: Path, cur: dict, budget: dict) -
             log.warning("OpenClaw trajectory record withheld; source coverage is partial")
             continue
         budget["bytes"] -= size
-        if not r_json or '\"context.compiled\"' not in r_json:
+        raw_text = _as_text(r_json)
+        if not raw_text or '\"context.compiled\"' not in raw_text:
             continue
-        obj = _loads(r_json)
-        if not isinstance(obj, dict):
+        obj = _loads(raw_text)
+        if not isinstance(obj, dict) or obj.get("type") != "context.compiled":
             continue
         # The event's own ``seq`` restarts on every run attempt (it is always
         # 2 for context.compiled), and the daemon ids these rows by it. The
@@ -426,10 +489,13 @@ def _write_index(conn, out_dir: Path, state: dict, budget: dict, fingerprint) ->
     """Publish a bounded, sanitized native index using durable keyset pages."""
     import tempfile
     from clawmetry.openclaw_mirror_privacy import policy_signature, scrub_record, mark_clean
-    catalog = state.setdefault("openclaw_mirror_index", {})
+    if not _table_exists(conn, "session_nodes"):
+        return True
+    catalog = _ensure_dict(state, "openclaw_mirror_index")
     key = str(out_dir.resolve())
     policy = policy_signature()
-    saved = catalog.get(key) or {}
+    saved = catalog.get(key)
+    saved = saved if isinstance(saved, dict) else {}
     target = out_dir / "sessions.json"
     if saved.get("complete_fp") == list(fingerprint) and saved.get("policy") == policy and target.is_file():
         return True
@@ -440,31 +506,64 @@ def _write_index(conn, out_dir: Path, state: dict, budget: dict, fingerprint) ->
         if orphan.is_file() and orphan.name != temp_name:
             orphan.unlink()
     valid_temp = isinstance(temp_name, str) and Path(temp_name).name == temp_name and temp_name.startswith(".cm-index-")
+    written_bytes = _safe_int(saved.get("written"), 0)
     if (saved.get("policy") != policy or not valid_temp or not (out_dir / temp_name).is_file()
-            or (out_dir / temp_name).stat().st_size < int(saved.get("written", 0))):
+            or written_bytes < 1 or (out_dir / temp_name).stat().st_size < written_bytes):
         descriptor, name = tempfile.mkstemp(prefix=".cm-index-", dir=out_dir)
-        os.write(descriptor, b"{")
-        os.fsync(descriptor)
+        try:
+            os.write(descriptor, b"{")
+            os.fsync(descriptor)
+        except Exception:
+            os.close(descriptor)
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
+            raise
         os.close(descriptor)
-        high = conn.execute("SELECT MAX(session_key) FROM session_nodes").fetchone()[0]
+        high = conn.execute(
+            "SELECT MAX(session_key) FROM session_nodes WHERE typeof(session_key)='text'"
+        ).fetchone()[0]
         saved = {"policy": policy, "temp": Path(name).name, "written": 1,
-                 "after": "", "through": high or "", "any": False, "source_fp": list(fingerprint)}
+                 "after": "", "through": high if isinstance(high, str) else "", "any": False,
+                 "source_fp": list(fingerprint)}
     temp = out_dir / saved["temp"]
     page_limit = min(256, budget["rows"], max(1, budget["bytes"] // MAX_RECORD_BYTES))
-    rows = conn.execute(
-        "SELECT n.session_key, n.current_session_id,"
-        " CASE WHEN length(CAST(n.entry_json AS BLOB)) <= ? THEN n.entry_json END,"
-        " length(CAST(n.entry_json AS BLOB)), w.model, w.model_provider, w.chat_type,"
-        " CASE WHEN length(CAST(w.display_name AS BLOB)) <= ? THEN w.display_name END, w.status"
-        " FROM session_nodes n LEFT JOIN session_windows w ON w.session_id=n.current_session_id"
-        " WHERE n.session_key > ? AND n.session_key <= ? ORDER BY n.session_key LIMIT ?",
-        (MAX_RECORD_BYTES, MAX_RECORD_BYTES, saved["after"], saved["through"], page_limit)).fetchall()
+    after_key = saved.get("after") if isinstance(saved.get("after"), str) else ""
+    through_key = saved.get("through") if isinstance(saved.get("through"), str) else ""
+    if _table_exists(conn, "session_windows"):
+        rows = conn.execute(
+            "SELECT n.session_key, n.current_session_id,"
+            " CASE WHEN length(CAST(n.entry_json AS BLOB)) <= ? THEN n.entry_json END,"
+            " length(CAST(n.entry_json AS BLOB)), w.model, w.model_provider, w.chat_type,"
+            " CASE WHEN length(CAST(w.display_name AS BLOB)) <= ? THEN w.display_name END, w.status"
+            " FROM session_nodes n LEFT JOIN session_windows w ON w.session_id=n.current_session_id"
+            " WHERE typeof(n.session_key)='text' AND n.session_key > ? AND n.session_key <= ?"
+            " ORDER BY n.session_key LIMIT ?",
+            (MAX_RECORD_BYTES, MAX_RECORD_BYTES, after_key, through_key, page_limit)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT n.session_key, n.current_session_id,"
+            " CASE WHEN length(CAST(n.entry_json AS BLOB)) <= ? THEN n.entry_json END,"
+            " length(CAST(n.entry_json AS BLOB)), NULL, NULL, NULL, NULL, NULL"
+            " FROM session_nodes n"
+            " WHERE typeof(n.session_key)='text' AND n.session_key > ? AND n.session_key <= ?"
+            " ORDER BY n.session_key LIMIT ?",
+            (MAX_RECORD_BYTES, after_key, through_key, page_limit)).fetchall()
     exhausted = len(rows) < page_limit
     with temp.open("r+b") as output:
-        output.truncate(saved["written"])
+        output.truncate(_safe_int(saved.get("written"), 1))
         output.seek(0, 2)
         for native_key, sid, raw, native_bytes, model, provider, chat_type, display, status in rows:
-            entry = _loads(raw) if raw else {}
+            if not isinstance(native_key, str) or not native_key:
+                continue
+            if not _is_safe_id(sid):
+                log.warning("OpenClaw SQLite index entry has an unsafe native session identity")
+                saved["after"] = native_key
+                budget["rows"] -= 1
+                continue
+            raw_text = _as_text(raw) if raw else ""
+            entry = _loads(raw_text) if raw_text else {}
             entry = entry if isinstance(entry, dict) else {}
             entry["sessionId"] = sid
             entry["sessionFile"] = str(out_dir / f"{sid}.jsonl")
@@ -484,7 +583,7 @@ def _write_index(conn, out_dir: Path, state: dict, budget: dict, fingerprint) ->
             saved.update(after=native_key, any=True)
             budget["rows"] -= 1
             budget["bytes"] -= len(encoded)
-        if saved["after"] == saved["through"]:
+        if saved.get("after") == through_key:
             exhausted = True
         if exhausted:
             output.write(b"}")
@@ -507,6 +606,11 @@ def sync_mirror(openclaw_dir, state: dict, agent_id: str = "main", *, budget=Non
     SQLite transcript store (or it cannot be read). Never raises. Cursors
     live in ``state["openclaw_sqlite_source_mirror"]``; the caller persists state.
     """
+    if not _is_safe_id(agent_id):
+        log.warning("OpenClaw SQLite mirror rejected an unsafe agent id")
+        return None
+    if not isinstance(state, dict):
+        state = {}
     db = agent_db_path(openclaw_dir, agent_id)
     try:
         if not db.is_file():
@@ -526,15 +630,17 @@ def sync_mirror(openclaw_dir, state: dict, agent_id: str = "main", *, budget=Non
             budget["complete"] = False
             return str(out_dir)
         fp = _fingerprint(db)
-        if _fingerprints.get(str(db)) == fp and (out_dir / "sessions.json").is_file():
-            return str(out_dir)
-        cursors: dict = state.setdefault(_STATE_KEY, {}).setdefault(str(db.resolve()), {})
-        source_stat = db.stat()
-        generations = state.setdefault("openclaw_sqlite_source_generation", {})
         source_key = str(db.resolve())
-        old_source = generations.get(source_key) or {}
+        fp_key = (source_key, str(out_dir.resolve()))
+        if _fingerprints.get(fp_key) == fp and (out_dir / "sessions.json").is_file():
+            return str(out_dir)
+        cursors = _ensure_dict(_ensure_dict(state, _STATE_KEY), source_key)
+        source_stat = db.stat()
+        generations = _ensure_dict(state, "openclaw_sqlite_source_generation")
+        old_source = generations.get(source_key)
+        old_source = old_source if isinstance(old_source, dict) else {}
         incarnation = [source_stat.st_dev, source_stat.st_ino]
-        generation = int(old_source.get("generation", 0)) + int(bool(old_source) and old_source.get("identity") != incarnation)
+        generation = _safe_int(old_source.get("generation"), 0) + int(bool(old_source) and old_source.get("identity") != incarnation)
         generations[source_key] = {"identity": incarnation, "generation": generation}
         conn = _connect(db)
         try:
@@ -542,20 +648,30 @@ def sync_mirror(openclaw_dir, state: dict, agent_id: str = "main", *, budget=Non
             if not _table_exists(conn, "transcript_events"):
                 return None
             has_traj = _table_exists(conn, "trajectory_runtime_events")
+            has_windows = _table_exists(conn, "session_windows")
             written = 0
             budget.setdefault("bytes", MAX_BYTES_PER_PASS)
-            turns = state.setdefault("openclaw_sqlite_session_turn", {})
-            previous_sid = str(turns.get(str(db.resolve()), ""))
-            sids = [r[0] for r in conn.execute(
-                "SELECT session_id FROM session_windows WHERE session_id > ? ORDER BY session_id LIMIT ?",
-                (previous_sid, MAX_SESSIONS_PER_PASS))]
-            if len(sids) < MAX_SESSIONS_PER_PASS:
-                sids.extend(r[0] for r in conn.execute(
-                    "SELECT session_id FROM session_windows WHERE session_id <= ? ORDER BY session_id LIMIT ?",
-                    (previous_sid, MAX_SESSIONS_PER_PASS - len(sids))))
-            index_turns = state.setdefault("openclaw_mirror_index_turn", {})
-            index_turn = int(index_turns.get(str(db.resolve()), 0))
-            index_turns[str(db.resolve())] = index_turn + 1
+            turns = _ensure_dict(state, "openclaw_sqlite_session_turn")
+            previous_sid = str(turns.get(source_key) or "")
+            if has_windows:
+                sids = [r[0] for r in conn.execute(
+                    "SELECT session_id FROM session_windows WHERE session_id > ? ORDER BY session_id LIMIT ?",
+                    (previous_sid, MAX_SESSIONS_PER_PASS))]
+                if len(sids) < MAX_SESSIONS_PER_PASS:
+                    sids.extend(r[0] for r in conn.execute(
+                        "SELECT session_id FROM session_windows WHERE session_id <= ? ORDER BY session_id LIMIT ?",
+                        (previous_sid, MAX_SESSIONS_PER_PASS - len(sids))))
+            else:
+                sids = [r[0] for r in conn.execute(
+                    "SELECT DISTINCT session_id FROM transcript_events WHERE session_id > ? ORDER BY session_id LIMIT ?",
+                    (previous_sid, MAX_SESSIONS_PER_PASS))]
+                if len(sids) < MAX_SESSIONS_PER_PASS:
+                    sids.extend(r[0] for r in conn.execute(
+                        "SELECT DISTINCT session_id FROM transcript_events WHERE session_id <= ? ORDER BY session_id LIMIT ?",
+                        (previous_sid, MAX_SESSIONS_PER_PASS - len(sids))))
+            index_turns = _ensure_dict(state, "openclaw_mirror_index_turn")
+            index_turn = _safe_int(index_turns.get(source_key), 0)
+            index_turns[source_key] = index_turn + 1
             index_complete = False
             if index_turn % 4 == 0:
                 index_complete = _write_index(conn, out_dir, state, budget, fp)
@@ -567,18 +683,18 @@ def sync_mirror(openclaw_dir, state: dict, agent_id: str = "main", *, budget=Non
                     budget["complete"] = False
                     break
                 visited.add(sid)
-                turns[str(db.resolve())] = sid
-                if not isinstance(sid, str) or not sid or sid in (".", "..") or "/" in sid or "\\" in sid or "\0" in sid:
+                if not _is_safe_id(sid):
                     log.warning("OpenClaw SQLite session has an unsafe native file identity")
                     continue
-                cur = cursors.setdefault(sid, {})
+                turns[source_key] = sid
+                cur = _ensure_dict(cursors, sid)
                 if cur.get("source_generation", generation) != generation:
                     cur.update(seq=-1, tseq=-1)
                 cur["source_generation"] = generation
                 import hashlib
                 cur["source_locator_hash"] = hashlib.sha256(source_key.encode()).hexdigest()
                 streams = [_mirror_transcript, _mirror_trajectory] if has_traj else [_mirror_transcript]
-                stream_turn = int(cur.get("stream_turn", 0)) % len(streams)
+                stream_turn = _safe_int(cur.get("stream_turn"), 0) % len(streams)
                 streams = streams[stream_turn:] + streams[:stream_turn]
                 cur["stream_turn"] = (stream_turn + 1) % len(streams)
                 for mirror_stream in streams:
@@ -605,7 +721,7 @@ def sync_mirror(openclaw_dir, state: dict, agent_id: str = "main", *, budget=Non
         finally:
             conn.close()
         if budget["complete"]:
-            _fingerprints[str(db)] = fp
+            _fingerprints[fp_key] = fp
         if written:
             log.info("openclaw: mirrored %d new SQLite transcript line(s) "
                      "for agent %s", written, agent_id)
