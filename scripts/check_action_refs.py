@@ -89,6 +89,85 @@ _USES = re.compile(r"^\s*-?\s*uses:\s*['\"]?([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)@(
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
+# Every `uses:` line, whatever shape its value has. `_USES` above only matches
+# a well-formed `owner/repo@ref`, so anything else -- a typo, a templated ref,
+# an empty value, a local path that forgot its `./` -- matched nothing and was
+# indistinguishable from the `./` and `$/` references that are skipped on
+# purpose. Classifying every value, rather than only the ones that already
+# parse, is what closes that gap.
+_USES_LINE = re.compile(r"^\s*-?\s*uses:\s*(.*?)\s*$")
+
+# The two first-party forms. `./` resolves against the WORKSPACE ROOT, so it
+# needs a checkout and breaks in a job that checks out under subdirectories.
+# `$/` is GitHub's self-repository reference: it resolves against this
+# repository at the running commit and needs no checkout at all, which is why
+# pr-screenshots.yml -- the one workflow that checks out under `head/` and
+# `base/` rather than at the root -- uses it deliberately. Scorecard reads `$/`
+# as an unpinned third party and files a pinned-dependencies finding for it;
+# that finding is accepted in the tree, and this gate must not "help" by
+# rewriting the reference. Documented at
+# https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax
+# -- including the rule enforced below, that `$/` must NOT carry an `@{ref}`.
+# Note `$/` is unavailable on GitHub Enterprise Server.
+_LOCAL_PREFIX = "./"
+_SELF_REPO_PREFIX = "$/"
+_DOCKER_PREFIX = "docker://"
+
+
+def uses_values() -> list:
+    """[(value, file, lineno)] for every `uses:` line in the repository.
+
+    The value has any trailing `# comment` (the version a pinned SHA carries)
+    and surrounding quotes removed. A `uses:` written inside a YAML comment
+    does not match: the pattern anchors the key at the start of the line.
+    """
+    found: list = []
+    for path in source_files():
+        rel = os.path.relpath(path, REPO_ROOT)
+        with open(path, encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, 1):
+                match = _USES_LINE.match(line)
+                if not match:
+                    continue
+                value = match.group(1).split("#")[0].strip().strip("'\"")
+                if not value:
+                    found.append(("", rel, lineno))
+                    continue
+                found.append((value, rel, lineno))
+    return found
+
+
+def classify_use(value: str) -> str:
+    """One of: local, self-repository, docker, third-party, malformed.
+
+    `malformed` is the category this repository had no name for. It is not a
+    style complaint: GitHub cannot resolve the reference at all, so the step
+    either fails the job or, behind `continue-on-error`, silently does nothing.
+    """
+    if not value:
+        return "malformed"
+    if value.startswith(_LOCAL_PREFIX):
+        return "local"
+    if value.startswith(_SELF_REPO_PREFIX):
+        # The documented constraint: a self-repository reference already names
+        # the running commit, so an `@{ref}` on it is a contradiction GitHub
+        # rejects rather than resolves.
+        return "malformed" if "@" in value else "self-repository"
+    if value.startswith(_DOCKER_PREFIX):
+        return "docker"
+    if _USES.match(f"uses: {value}"):
+        return "third-party"
+    return "malformed"
+
+
+def malformed_uses() -> list:
+    """[(value, file, lineno)] for every `uses:` value GitHub cannot resolve."""
+    return [
+        (value, rel, lineno)
+        for value, rel, lineno in uses_values()
+        if classify_use(value) == "malformed"
+    ]
+
 
 def action_files() -> list:
     """Every action definition in the repository, wherever it lives.
@@ -192,6 +271,24 @@ def main() -> int:
     problems = []
     unpinned = []
 
+    # Checked before the pinning rules below: a malformed value never reaches
+    # `collect_refs()`, so without this the pinning report says "all pinned"
+    # while a step in the tree cannot resolve its action at all.
+    malformed = malformed_uses()
+    if malformed:
+        print()
+        print("MALFORMED `uses:` REFERENCES")
+        print("=" * 72)
+        for value, rel, lineno in malformed:
+            print(f"  {rel}:{lineno}: {value or '<empty>'}")
+        print()
+        print(
+            "GitHub cannot resolve these. A local action reference must start "
+            "with './'; a self-repository one with '$/' and no '@ref'; a "
+            "third-party one must be owner/repo@<40-hex-sha>. Behind "
+            "`continue-on-error: true` a step like this fails silently."
+        )
+
     # Offline checks, so these run on every PR rather than only where a token
     # is available: a ref must be non-empty, not templated, and pinned to a
     # full commit SHA.
@@ -222,7 +319,7 @@ def main() -> int:
         if problems:
             for problem in problems:
                 print(f"  {problem}")
-        if problems or unpinned:
+        if problems or unpinned or malformed:
             return 1
         print(
             f"OK (offline checks only): all {len(refs)} reference(s) are pinned "
@@ -263,7 +360,7 @@ def main() -> int:
         )
         return 1
 
-    if unpinned:
+    if unpinned or malformed:
         return 1
 
     print(f"\nOK - all {len(refs)} action reference(s) resolve and are SHA-pinned.")
