@@ -123,11 +123,16 @@ def test_every_accepted_advisory_matches_the_version_still_pinned():
         path = os.path.join(REPO_ROOT, rel)
         if not os.path.isfile(path):
             continue  # covered by test_every_declared_path_still_exists
+        # A package may be pinned more than once in one file -- once per
+        # interpreter band its markers name (ci-api-tests.txt pins urllib3
+        # 2.6.3 for 3.9 and 2.8.0 for 3.10+). Collect EVERY version pinned for
+        # a name, not the last one the regex happens to reach: an acceptance
+        # is about one band's pin, and a dict keyed by name alone silently
+        # judged it against the other band's.
         with open(path) as handle:
-            pinned = {
-                name.lower().replace("_", "-"): version
-                for name, version in _PIN_RE.findall(handle.read())
-            }
+            pinned = {}
+            for name, version in _PIN_RE.findall(handle.read()):
+                pinned.setdefault(name.lower().replace("_", "-"), set()).add(version)
         for entry in entries:
             package = entry["package"].lower().replace("_", "-")
             if package not in pinned:
@@ -135,12 +140,15 @@ def test_every_accepted_advisory_matches_the_version_still_pinned():
                     "%s declares an acceptance for %r, which the file no longer pins"
                     % (rel, entry["package"])
                 )
-            elif pinned[package] != entry["version"]:
+            elif entry["version"] not in pinned[package]:
                 problems.append(
                     "%s declares an acceptance for %s==%s, but the file now pins %s==%s. "
                     "Re-audit that version: the advisories it is named by, and whether a "
                     "fix is installable, may both have changed."
-                    % (rel, entry["package"], entry["version"], entry["package"], pinned[package])
+                    % (
+                        rel, entry["package"], entry["version"], entry["package"],
+                        "/".join(sorted(pinned[package])),
+                    )
                 )
     assert not problems, (
         "Stale advisory acceptances in .github/requirements/audit-acceptance.json:\n  "
@@ -379,3 +387,100 @@ def test_the_audit_covers_every_pinned_set_with_a_real_verdict():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+# --- Interpreter-band coverage -------------------------------------------
+#
+# The audit resolves environment markers against the interpreter running it,
+# and it runs on 3.11 alone. Every pin behind `python_full_version < '3.10'`
+# was therefore dropped from the closure before an advisory database was
+# queried, and the file printed CLEAN for a band nothing had measured -- while
+# ci.yml installed those pins on a 3.9 cell. scripts/audit_python_pins.py now
+# audits each band a file serves; these hold that coverage in place, because
+# the failure mode is silent: a marker parser that quietly returns nothing
+# restores the blindness AND keeps the audit green.
+
+
+def _audit_module():
+    """Import the audit script as a module, for its pure helpers."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_audit_python_pins", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_audit_varies_the_interpreter_while_the_repo_supports_below_310():
+    """A supported interpreter band the audit never resolves is an unaudited band."""
+    module = _audit_module()
+    with open(os.path.join(REPO_ROOT, "setup.py")) as handle:
+        setup_py = handle.read()
+    supports_pre_310 = re.search(r'python_requires\s*=\s*"?>=3\.(8|9)"?', setup_py)
+    if not supports_pre_310:
+        pytest.skip("repository no longer declares support below 3.10")
+    bands = {band for band, _ in module.HIDDEN_BANDS}
+    assert bands, (
+        "scripts/audit_python_pins.py declares no HIDDEN_BANDS, but setup.py still "
+        "declares support below 3.10. The audit runs on 3.11, so every pin behind a "
+        "`python_version < \"3.10\"` marker is dropped from its closure and reported "
+        "as clean without being looked at."
+    )
+    versions = {
+        environment.get("python_version") for _, environment in module.HIDDEN_BANDS
+    }
+    assert any(v and tuple(int(p) for p in v.split(".")) < (3, 10) for v in versions), (
+        "HIDDEN_BANDS names no interpreter below 3.10 (%s), but setup.py still "
+        "declares support there." % sorted(versions)
+    )
+
+
+def test_marker_guarded_pins_are_actually_reaching_the_audit():
+    """The band parser must still SEE the pins this runner drops.
+
+    Pinned per file rather than in aggregate: these two serve both interpreter
+    bands, and both were found carrying undeclared advisories on their 3.9 half
+    precisely because nothing measured it. A parser change that returns {} here
+    would make the audit green and blind at the same time, which is the exact
+    pairing this whole file exists to prevent.
+    """
+    module = _audit_module()
+    dual_band = (
+        ".github/requirements/ci-api-tests.txt",
+        ".github/requirements/ci-trial-recovery.txt",
+    )
+    for rel in dual_band:
+        if not os.path.isfile(os.path.join(REPO_ROOT, rel)):
+            continue
+        hidden = module.hidden_band_pins(rel)
+        assert hidden, (
+            "%s carries pins behind interpreter markers, but the audit's band pass "
+            "found none to audit. Either the markers are gone (check the file) or "
+            "marker_pins() stopped parsing them -- the second keeps the audit green "
+            "while it stops looking." % rel
+        )
+        for band, pins in hidden.items():
+            assert pins, "%s: band %r resolved to no pins" % (rel, band)
+
+
+def test_every_pin_file_parses_into_at_least_its_own_pins():
+    """marker_pins() must read the pin shape these files actually use.
+
+    A regex that silently matches nothing is the failure this guards: the band
+    pass would find no pins to audit anywhere and report success.
+    """
+    module = _audit_module()
+    empty = []
+    for rel, resolve_deps in [
+        (rel, resolve) for rel, resolve in module.discover() if not resolve
+    ]:
+        with open(os.path.join(REPO_ROOT, rel)) as handle:
+            text = handle.read()
+        if not re.search(r"(?m)^[A-Za-z0-9._-]+==", text):
+            continue  # no `==` pins to find
+        if not module.marker_pins(text):
+            empty.append(rel)
+    assert not empty, (
+        "marker_pins() found no pins in files that plainly contain them:\n  "
+        + "\n  ".join(empty)
+    )

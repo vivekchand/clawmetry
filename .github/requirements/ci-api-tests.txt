@@ -53,6 +53,50 @@
 # resolves pytest 9.1.1 / requests 2.34.2, and flask, pytest, requests and
 # waitress import on both.
 #
+# WHAT THE 3.9 HALF OF THIS FILE ACCEPTS.
+#
+# Three of the split names sit at the last release that supports 3.9, and
+# each of those releases is named by published advisories whose fix declares
+# Requires-Python >= 3.10. No fix is installable on the 3.9 cell, so the pins
+# stay and the advisories are declared in audit-acceptance.json:
+#
+#   pytest 8.4.2   GHSA-6w46-j5rx-g56g -- insecure tmpdir handling: a
+#                  predictable per-user temporary directory another local
+#                  user could pre-create. Fixed in 9.0.3 (>= 3.10).
+#   requests 2.32.5 GHSA-gc5v-m9x4-r6x2 -- insecure temp-file reuse in
+#                  extract_zipped_paths(), reached only when requests is
+#                  imported from a zipped egg. Fixed in 2.33.0 (>= 3.10).
+#   urllib3 2.6.3  GHSA-qccp-gfcp-xxvc -- sensitive headers forwarded across
+#                  origins in proxied low-level redirects.
+#                  GHSA-mf9v-mfxr-j63j -- decompression-bomb safeguards
+#                  bypassed in parts of the streaming API.
+#                  GHSA-8988-9cw3-xx77 -- HTTPS proxy TLS configuration may
+#                  be ignored or overridden.
+#                  GHSA-gh4c-6fx4-qh6g -- chunked Deflate streaming can
+#                  enter an infinite loop.
+#                  GHSA-vxq7-64xx-v4gw -- HTTPResponse.stream() buffers an
+#                  unbounded chunk-size line into memory.
+#                  Fixed in 2.7.0 and 2.8.0, both >= 3.10.
+#
+# HOW NARROW THE EXPOSURE IS. All eight concern a predictable local temp path,
+# a zipped-egg import, or a hostile HTTP peer reached through a proxy or a
+# cross-origin redirect. These jobs run pytest against this repository's own
+# loopback dashboard on an ephemeral single-tenant runner, with no proxy
+# configured, no third-party origin and no second local user. This set is
+# CI-only: it is in no published wheel and not in the self-hosted image.
+#
+# WHY THIS WAS NOT DECLARED UNTIL NOW, which is the more useful half. The
+# advisory audit resolves environment markers against the interpreter running
+# it, and it runs on 3.11 -- so every pin behind `python_full_version < '3.10'`
+# was dropped from the closure before an advisory database was queried, and
+# this file reported CLEAN on a band nothing had measured. The tell is the
+# urllib3 pair above: the 3.10+ half already sits at 2.8.0, the exact release
+# fixing all five, because that half was the one being measured.
+# scripts/audit_python_pins.py now audits each interpreter band a file serves.
+#
+# WHAT ENDS IT: the repository dropping Python 3.9. At that point the markers,
+# the 3.9 pins and these acceptances all go together.
+#
 # Installed with `pip install --require-hashes`, which refuses to install
 # anything not listed here with a matching hash -- so the job gets the exact
 # artifacts this file names, or it fails. Every transitive dependency is
