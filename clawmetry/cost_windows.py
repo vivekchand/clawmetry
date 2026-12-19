@@ -66,7 +66,9 @@ def window_start_epochs(now=None):
     Suitable for filtering entries that carry an epoch timestamp, such as the
     in-process OTLP cost ring.
     """
-    n = now or now_local()
+    # now_local() carries a fixed offset that may differ from midnight's.
+    # Let timestamp() resolve each local date, keeping explicit zones intact.
+    n = now if now is not None else now_local().replace(tzinfo=None, fold=0)
     midnight = n.replace(hour=0, minute=0, second=0, microsecond=0)
     return (
         midnight.timestamp(),
