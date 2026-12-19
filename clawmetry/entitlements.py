@@ -20142,7 +20142,7 @@ def runtime_catalog_at(tier: str) -> list[dict] | None:
                 "id": rt,
                 "label": runtime_label(rt),
                 "free": False,
-                "tier": "starter",
+                "tier": runtime_tier(rt),
                 "tiers": _runtime_tier_ids(rt),
                 "allowed": allowed,
                 "locked": not allowed,
