@@ -77,9 +77,45 @@ def test_epoch_and_day_windows_agree():
         assert datetime.fromtimestamp(epoch).strftime("%Y-%m-%d") == day_str
 
 
-def test_windows_are_ordered():
+def test_week_and_month_both_include_today():
     today, week, month = window_start_days()
-    assert month <= week <= today
+    assert week <= today
+    assert month <= today
+
+
+@pytest.fixture
+def otlp_across_month_start(monkeypatch):
+    import dashboard
+    from clawmetry import cost_windows
+
+    now = datetime(2026, 9, 2, 12).astimezone()
+    monkeypatch.setattr(cost_windows, "now_local", lambda: now)
+    monkeypatch.setitem(dashboard.metrics_store, "cost", [
+        {"timestamp": datetime(2026, 8, 30, 23, 59, 59).timestamp(), "usd": 1000},
+        {"timestamp": datetime(2026, 8, 31).timestamp(), "usd": 7},  # Monday
+        {"timestamp": datetime(2026, 9, 1).timestamp(), "usd": 2},
+        {"timestamp": datetime(2026, 9, 2).timestamp(), "usd": 1},
+    ])
+    return dashboard
+
+
+def test_budget_week_includes_monday_in_the_previous_month(otlp_across_month_start, monkeypatch):
+    dashboard = otlp_across_month_start
+    monkeypatch.setattr(dashboard, "_get_budget_config", lambda: {"weekly_limit": 20})
+    budget = dashboard._get_budget_status()
+    assert budget["cost_source"] == "otlp"
+    assert budget["weekly_spent"] == 10
+    assert budget["weekly_pct"] == 50
+    assert budget["daily_spent"] == 1
+    assert budget["monthly_spent"] == 3
+
+
+@pytest.mark.parametrize("scale", [1, 1000], ids=["seconds", "milliseconds"])
+def test_cost_summary_uses_local_calendar_days(otlp_across_month_start, scale):
+    dashboard = otlp_across_month_start
+    for entry in dashboard.metrics_store["cost"]:
+        entry["timestamp"] *= scale
+    assert dashboard._get_cost_summary() == {"today": 1, "week": 10, "month": 3, "projected": 45}
 
 
 def test_local_now_is_dst_aware():

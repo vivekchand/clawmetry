@@ -609,12 +609,13 @@ def _get_budget_status():
         for entry in metrics_store["cost"]:
             ts = entry.get("timestamp", 0)
             usd = entry.get("usd", 0)
+            # Monday can fall in the previous month.
             if ts >= month_start:
                 monthly_spent += usd
-                if ts >= week_start:
-                    weekly_spent += usd
-                    if ts >= today_start:
-                        daily_spent += usd
+            if ts >= week_start:
+                weekly_spent += usd
+            if ts >= today_start:
+                daily_spent += usd
 
     # Issue #1404: when no OTLP exporter is wired (the common OSS case), the
     # in-memory buffer above stays empty and ``daily_spent`` is locked at 0
@@ -11683,7 +11684,7 @@ def _get_cost_summary():
     every other cost surface used calendar windows. On a Saturday that alone
     made this panel's "week" span 8 calendar days against the cloud's 6.
     """
-    from clawmetry.cost_windows import now_local, window_start_days
+    from clawmetry.cost_windows import local_day, now_local, window_start_days
 
     now = now_local()
     today, week_start, month_start = window_start_days(now)
@@ -11692,12 +11693,10 @@ def _get_cost_summary():
 
     with _metrics_lock:
         for entry in metrics_store.get("cost", []):
-            # Same timezone as the window boundaries above, or entries near
-            # midnight land in a different day than the window they are being
-            # compared against.
-            entry_date = datetime.fromtimestamp(
-                entry.get("timestamp", 0) / 1000, now.tzinfo
-            ).strftime("%Y-%m-%d")
+            # OTLP writes epoch seconds. The shared day bucket also accepts milliseconds.
+            entry_date = local_day(entry.get("timestamp"))
+            if entry_date is None:
+                continue
             entry_cost = entry.get("usd", 0)
 
             if entry_date == today:
