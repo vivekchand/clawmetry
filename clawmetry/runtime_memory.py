@@ -1421,6 +1421,17 @@ def _catalog() -> list:
     # 404ing and lets the UI render an honest empty state; the memory /
     # skills a QM user actually has live in the delegated child runtimes
     # (Pi, opencode, Codex, Claude Code), which have their own entries.
+    # Muse personal agent: session transcripts live under
+    # ~/agents/agent-*/sessions/, but no memory or skills file roots are
+    # verified, so this is an honest empty entry rather than a guess.
+    catalog.append(RuntimeCatalogEntry(
+        id="muse", label="Muse",
+        roots=(),
+        note=("Muse keeps its memory inside the Muse app. ClawMetry reads "
+              "its local session transcripts for sessions and events; no "
+              "on-disk memory or skills files are listed here."),
+    ))
+
     catalog.append(RuntimeCatalogEntry(
         id="qm", label="QM",
         roots=(),
@@ -1722,7 +1733,7 @@ def list_all_files(category: Optional[str] = None,
     Backs the "All runtimes" scope of the Memory / Skills browser. Only
     groups that actually exist on disk are returned — the per-runtime
     view is where we spell out the paths we looked at and came up empty,
-    because listing every absent root for 32 runtimes would be a wall of
+    because listing every absent root for 33 runtimes would be a wall of
     noise rather than an answer.
 
     ``allowed``, when given, restricts the sweep to that set of runtime
