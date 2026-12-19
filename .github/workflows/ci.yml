@@ -544,6 +544,20 @@ jobs:
       - name: Action references stay pinned to a commit SHA
         run: python3 -m pytest tests/test_action_refs_pinned.py -q
 
+      # The pinning ratchet above can only see a reference that parses as
+      # `owner/repo@ref`. A value that is none of the four valid shapes -- a
+      # local path missing its `./`, a `$/` self-repository ref carrying an
+      # `@ref`, an expression, an empty value -- matched no rule and was
+      # skipped exactly as a deliberate `./` or `$/` reference is skipped, so
+      # the report said "all pinned" while a step could not resolve its action
+      # at all. Behind `continue-on-error: true` that step silently does
+      # nothing. This checks resolvability, NOT style: `$/` is deliberate in
+      # pr-screenshots.yml (no root checkout for `./` to resolve against) and
+      # the gate must leave it alone.
+      # Named explicitly because this job runs FILE LISTS.
+      - name: Action references are resolvable, not just pinned
+        run: python3 -m pytest tests/test_action_refs_wellformed.py -q
+
       # The same two rules for the workflow we publish rather than run.
       # docs/github-action-template.yml is the file the eval-gate docs tell
       # other repositories to copy into .github/workflows/, so its steps run
