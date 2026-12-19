@@ -248,7 +248,8 @@ def test_adjacent_step_is_one_row(ent):
     assert len(path) == 1
     assert path[0]["tier"] == ent.TIER_OSS
     assert path[0]["next_tier"] == ent.TIER_CLOUD_STARTER
-    assert set(path[0]["lost_runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(path[0]["lost_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_descending_path_loses_enterprise_at_top_step(ent):

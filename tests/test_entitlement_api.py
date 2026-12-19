@@ -314,7 +314,10 @@ def test_api_upgrade_diff_paid_tiers_all_unlock_paid_runtimes(client, tier,
     c, _ = client
     d = c.get(f"/api/entitlement/upgrade-diff?target={tier}").get_json()
     import clawmetry.entitlements as e
-    assert set(d["added_runtimes"]) == set(e.PAID_RUNTIMES)
+    expected = set(e.PAID_RUNTIMES)
+    if tier == "cloud_starter":
+        expected -= set(e.PRO_ONLY_RUNTIMES)
+    assert set(d["added_runtimes"]) == expected
 
 
 def test_api_upgrade_diff_starter_subscriber_to_pro(monkeypatch, tmp_path):
@@ -336,7 +339,7 @@ def test_api_upgrade_diff_starter_subscriber_to_pro(monkeypatch, tmp_path):
     d = app.test_client().get("/api/entitlement/upgrade-diff?target=cloud_pro").get_json()
 
     assert set(d["added_features"]) == set(e.PRO_ONLY_FEATURES)
-    assert d["added_runtimes"] == []
+    assert set(d["added_runtimes"]) == set(e.PRO_ONLY_RUNTIMES)
 
 
 # ── downgrade-diff endpoint ──────────────────────────────────────────────────
@@ -365,7 +368,7 @@ def test_api_downgrade_diff_pro_to_starter(monkeypatch, tmp_path):
     d = resp.get_json()
     assert d["target"] == "cloud_starter"
     assert set(d["lost_features"]) == set(e.PRO_ONLY_FEATURES)
-    assert d["lost_runtimes"] == []
+    assert set(d["lost_runtimes"]) == set(e.PRO_ONLY_RUNTIMES)
     assert d["lost_features"] == sorted(d["lost_features"])
     assert d["lost_runtimes"] == sorted(d["lost_runtimes"])
 
