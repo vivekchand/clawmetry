@@ -153,12 +153,25 @@ def marker_pins(text):
     return pins
 
 
-def hidden_band_pins(rel, root=REPO_ROOT, bands=HIDDEN_BANDS):
+def hidden_band_pins(rel, root=REPO_ROOT, bands=HIDDEN_BANDS, runner=None):
     """{band: [(name, version)]} for pins this runner drops but a band keeps.
 
     Deliberately returns only what the runner's own pass did NOT measure: a
     pin with no marker, or one this interpreter also keeps, is already in that
     pass's closure, and auditing it twice would only double-count it.
+
+    That makes the answer RELATIVE to the interpreter asking, which is the
+    whole point but also a trap for anything testing it. `runner` overrides
+    the baseline the bands are compared against -- what this interpreter is
+    taken to keep already -- so a caller can ask the question for a fixed
+    interpreter instead of for whatever one happens to be running. ci.yml's
+    "Syntax & Lint" job runs on 3.9, where the py39 band is hidden from
+    nothing and {} is the correct answer; the guard test pins the baseline to
+    the audit job's own 3.11 rather than asserting against the host.
+
+    Only the keys given are overridden: `Marker.evaluate` overlays its
+    argument on the real environment, so a baseline naming just the
+    interpreter keeps this runner's real platform.
     """
     from packaging.markers import Marker
 
@@ -175,7 +188,9 @@ def hidden_band_pins(rel, root=REPO_ROOT, bands=HIDDEN_BANDS):
             # without evaluating it, so it propagates to run_band_audit and
             # the file lands in NO VERDICT rather than quietly losing one.
             parsed = Marker(marker)
-            if parsed.evaluate(environment) and not parsed.evaluate():
+            kept_in_band = parsed.evaluate(environment)
+            kept_by_runner = parsed.evaluate(runner) if runner else parsed.evaluate()
+            if kept_in_band and not kept_by_runner:
                 extra.append((name, version))
         if extra:
             found[band] = extra

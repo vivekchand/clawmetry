@@ -435,8 +435,18 @@ def test_audit_varies_the_interpreter_while_the_repo_supports_below_310():
     )
 
 
+# The interpreter the advisory audit actually runs on: supply-chain.yml's
+# "Python dependency audit" job pins `python-version: "3.11"`. The band question
+# is asked against THIS baseline rather than against whatever interpreter runs
+# the test -- ci.yml's "Syntax & Lint" job runs on 3.9, where the py39 band is
+# hidden from nothing and an empty result is the correct answer. Asserting
+# against the host instead made this very test band-dependent, which is the
+# bug it was written to catch, one level up.
+AUDIT_RUNNER = {"python_version": "3.11", "python_full_version": "3.11.9"}
+
+
 def test_marker_guarded_pins_are_actually_reaching_the_audit():
-    """The band parser must still SEE the pins this runner drops.
+    """The band parser must still SEE the pins the audit's runner drops.
 
     Pinned per file rather than in aggregate: these two serve both interpreter
     bands, and both were found carrying undeclared advisories on their 3.9 half
@@ -452,15 +462,41 @@ def test_marker_guarded_pins_are_actually_reaching_the_audit():
     for rel in dual_band:
         if not os.path.isfile(os.path.join(REPO_ROOT, rel)):
             continue
-        hidden = module.hidden_band_pins(rel)
+        hidden = module.hidden_band_pins(rel, runner=AUDIT_RUNNER)
         assert hidden, (
             "%s carries pins behind interpreter markers, but the audit's band pass "
-            "found none to audit. Either the markers are gone (check the file) or "
-            "marker_pins() stopped parsing them -- the second keeps the audit green "
-            "while it stops looking." % rel
+            "found none to audit from its own 3.11 runner. Either the markers are "
+            "gone (check the file) or marker_pins() stopped parsing them -- the "
+            "second keeps the audit green while it stops looking." % rel
         )
         for band, pins in hidden.items():
             assert pins, "%s: band %r resolved to no pins" % (rel, band)
+
+
+def test_band_pins_are_measured_against_the_asking_interpreter():
+    """hidden_band_pins is relative to its baseline, and must stay so.
+
+    From a 3.11 baseline the py39 band hides pins; from a 3.9 baseline it hides
+    none, because that interpreter already keeps them and the runner's own pass
+    has them. Both directions are asserted so neither the override nor the
+    `not kept_by_runner` filter can be dropped without a failure -- losing the
+    first silently re-couples the audit to whatever interpreter runs it, and
+    losing the second double-counts every band pin.
+    """
+    module = _audit_module()
+    rel = ".github/requirements/ci-api-tests.txt"
+    if not os.path.isfile(os.path.join(REPO_ROOT, rel)):
+        pytest.skip("%s is gone" % rel)
+    from_311 = module.hidden_band_pins(rel, runner=AUDIT_RUNNER)
+    from_39 = module.hidden_band_pins(
+        rel, runner={"python_version": "3.9", "python_full_version": "3.9.23"}
+    )
+    assert from_311, "a 3.11 baseline must find py39-only pins in %s" % rel
+    assert not from_39, (
+        "a 3.9 baseline must find nothing hidden in %s -- it already keeps those "
+        "pins, and the runner's own pip-audit pass covers them. Got %r"
+        % (rel, from_39)
+    )
 
 
 def test_every_pin_file_parses_into_at_least_its_own_pins():
