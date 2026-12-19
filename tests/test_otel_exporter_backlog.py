@@ -292,6 +292,53 @@ def test_a_page_the_collector_will_never_take_does_not_block_what_follows(rig, s
     assert {s["spanId"] for s in rig.collector.spans()} == {rig.oe._span_id("after-1:0")}
 
 
+def test_new_events_do_not_inherit_two_refusals(rig, monkeypatch):
+    monkeypatch.setenv("CLAWMETRY_OTEL_EXPORT_MAX_PAGES", "1")
+    rig.add(["bad"])
+    _age(rig, ["bad"], 1)
+    rig.collector.fail, rig.collector.status = True, 400
+    for _ in range(2):
+        with pytest.raises(rig.oe._PageRefused):
+            rig.oe._flush_once(rig.endpoint, {})
+
+    rig.add(["later"])
+    rig.oe._flush_once(rig.endpoint, {})
+    assert rig.oe.get_stats()["events_rejected"] == 1
+    assert rig.oe.get_stats()["backlog_pending"] is True
+    rig.collector.fail = False
+    rig.drain()
+    assert [s["spanId"] for s in rig.collector.spans()] == [rig.oe._span_id("later:0")]
+
+
+def test_server_error_breaks_a_run_of_permanent_refusals(rig):
+    rig.add(["retry"])
+    rig.collector.fail = True
+    for status in (413, 413, 503, 413):
+        rig.collector.status = status
+        with pytest.raises(RuntimeError, match=f"OTLP HTTP {status}"):
+            rig.oe._flush_once(rig.endpoint, {})
+    assert rig.oe.get_stats()["pages_rejected"] == 0
+    rig.collector.fail = False
+    rig.drain()
+    assert len(rig.collector.spans()) == 1
+
+
+def test_replacement_page_gets_its_own_retries(rig):
+    rig.add(["expired"])
+    rig.collector.fail, rig.collector.status = True, 422
+    for _ in range(2):
+        with pytest.raises(rig.oe._PageRefused):
+            rig.oe._flush_once(rig.endpoint, {})
+    with rig.store._write_lock:
+        rig.store._conn.execute("DELETE FROM events WHERE id = 'expired'")
+    rig.add(["replacement"])
+    with pytest.raises(rig.oe._PageRefused):
+        rig.oe._flush_once(rig.endpoint, {})
+    rig.collector.fail = False
+    rig.drain()
+    assert [s["spanId"] for s in rig.collector.spans()] == [rig.oe._span_id("replacement:0")]
+
+
 def test_a_server_error_is_never_given_up(rig):
     rig.add(_ids(2))
     rig.collector.fail = True
