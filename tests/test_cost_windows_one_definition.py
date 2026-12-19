@@ -21,7 +21,8 @@ import inspect
 import os
 import sys
 import textwrap
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -75,6 +76,33 @@ def test_epoch_and_day_windows_agree():
     epochs = window_start_epochs(now)
     for day_str, epoch in zip(days, epochs):
         assert datetime.fromtimestamp(epoch).strftime("%Y-%m-%d") == day_str
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Requires a process-local timezone")
+@pytest.mark.parametrize("date", ["2026-03-08", "2026-11-01", "2026-11-10"])
+def test_epoch_windows_use_the_offset_at_each_midnight(monkeypatch, date):
+    from clawmetry import cost_windows
+
+    try:
+        with monkeypatch.context() as m:
+            m.setenv("TZ", "America/New_York")
+            time.tzset()
+            noon = datetime.fromisoformat(date + "T12:00:00").astimezone()
+            m.setattr(cost_windows, "now_local", lambda: noon)
+
+            starts = tuple(datetime.fromtimestamp(t) for t in window_start_epochs())
+            assert starts == tuple(datetime.fromisoformat(day) for day in window_start_days())
+    finally:
+        time.tzset()
+
+
+def test_epoch_windows_keep_an_explicit_timezone():
+    zone = timezone(timedelta(hours=5, minutes=30))
+    now = datetime(2026, 3, 8, 12, tzinfo=zone)
+    today, week, month = window_start_epochs(now)
+    assert datetime.fromtimestamp(today, zone) == datetime(2026, 3, 8, tzinfo=zone)
+    assert datetime.fromtimestamp(week, zone) == datetime(2026, 3, 2, tzinfo=zone)
+    assert datetime.fromtimestamp(month, zone) == datetime(2026, 3, 1, tzinfo=zone)
 
 
 def test_week_and_month_both_include_today():
