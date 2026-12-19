@@ -342,14 +342,15 @@ def test_paid_runtimes_exact_membership(ent):
             "openworker",
             "muse_code",
             "openexecutive",
+            "muse",
     "grok_bot",
             "lovable",
             "replit",
         }
     )
     assert ent.PAID_RUNTIMES == expected
-    assert len(ent.PAID_RUNTIMES) == 28
-    assert len(ent.ALL_RUNTIMES) == 32
+    assert len(ent.PAID_RUNTIMES) == 29
+    assert len(ent.ALL_RUNTIMES) == 33
 
 
 def test_all_paid_runtimes_blocked_on_oss_enforced(ent, monkeypatch):
@@ -549,7 +550,9 @@ def test_upgrade_diff_oss_to_starter_adds_starter_features_and_paid_runtimes(ent
     assert diff["target"] == ent.TIER_CLOUD_STARTER
     assert set(diff["added_features"]) == set(ent.STARTER_FEATURES)
     assert set(ent.FREE_FEATURES).isdisjoint(diff["added_features"])
-    assert set(diff["added_runtimes"]) == set(ent.PAID_RUNTIMES)
+    # Starter adds every paid runtime except the Pro-only ones (Muse).
+    assert set(diff["added_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     assert diff["added_features"] == sorted(diff["added_features"])
     assert diff["added_runtimes"] == sorted(diff["added_runtimes"])
 
@@ -578,7 +581,8 @@ def test_upgrade_diff_starter_to_pro_adds_only_pro_only_features(ent, tmp_path):
     assert en.tier == ent.TIER_CLOUD_STARTER
     diff = en.upgrade_diff(ent.TIER_CLOUD_PRO)
     assert set(diff["added_features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert diff["added_runtimes"] == []
+    # Pro also adds the Pro-only runtimes (Muse) Starter never had.
+    assert set(diff["added_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_upgrade_diff_pro_to_enterprise_adds_only_enterprise_features(ent, tmp_path):
@@ -648,9 +652,9 @@ def test_downgrade_diff_pro_to_starter_loses_only_pro_only_features(ent, tmp_pat
     diff = en.downgrade_diff(ent.TIER_CLOUD_STARTER)
     assert diff["target"] == ent.TIER_CLOUD_STARTER
     assert set(diff["lost_features"]) == set(ent.PRO_ONLY_FEATURES)
-    # Both Pro and Starter are paid tiers -> same paid-runtime set -> no
-    # runtimes lost on this hop.
-    assert diff["lost_runtimes"] == []
+    # Starter keeps the other paid runtimes; only the Pro-only ones (Muse)
+    # are lost on this hop.
+    assert set(diff["lost_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
     assert diff["lost_features"] == sorted(diff["lost_features"])
     assert diff["lost_runtimes"] == sorted(diff["lost_runtimes"])
 
@@ -692,7 +696,8 @@ def test_downgrade_diff_starter_to_oss_loses_starter_features_and_paid_runtimes(
     # as "lost" -- the diff is the strict REMOVE list from current, not the
     # gap between target and the top tier.
     assert set(diff["lost_features"]).isdisjoint(ent.PRO_ONLY_FEATURES)
-    assert set(diff["lost_runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(diff["lost_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_downgrade_diff_oss_to_anywhere_is_empty(ent):

@@ -13,7 +13,7 @@
 
 **एक एजेंट बिना किसी प्रगति के सौ टूल कॉल कर सकता है।** ClawMetry उन सेशन फ़ाइलों को पढ़ता है जिन्हें आपके कोडिंग एजेंट पहले से ही लिखते हैं, और टाइमलाइन, टूल कॉल्स, तथा रनटाइम जो भी टोकन और लागत डेटा उजागर करता है, उसे एक ही व्यू में रख देता है, ताकि आप बता सकें कि कोई लंबा रन काम कर रहा है या अटका हुआ है।
 
-**32 AI एजेंट रनटाइम्स** के साथ काम करता है, Claude Code, OpenAI Codex, Hermes, OpenClaw और 28 अन्य। आपके पूरे एजेंट फ़्लीट के लिए एक डैशबोर्ड। ([पूरी सूची](SUPPORTED_RUNTIMES.txt), कैटलॉग से जनरेट की गई।)
+**32 AI एजेंट रनटाइम्स** के साथ काम करता है, Claude Code, OpenAI Codex, Hermes, OpenClaw और 29 अन्य। आपके पूरे एजेंट फ़्लीट के लिए एक डैशबोर्ड। ([पूरी सूची](SUPPORTED_RUNTIMES.txt), कैटलॉग से जनरेट की गई।)
 
 > 🌐 **इसे इसमें पढ़ें:** [English](README.md) · [简体中文](docs/i18n/zh-CN/README.md) · [日本語](docs/i18n/ja/README.md) · [한국어](docs/i18n/ko/README.md) · [Español](docs/i18n/es/README.md) · [Português (BR)](docs/i18n/pt-BR/README.md) · [Français](docs/i18n/fr/README.md) · [Deutsch](docs/i18n/de/README.md) · [हिन्दी](docs/i18n/hi/README.md) · [العربية](docs/i18n/ar/README.md) · [Русский](docs/i18n/ru/README.md) · [और →](docs/i18n/)
 
