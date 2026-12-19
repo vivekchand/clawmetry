@@ -1,5 +1,6 @@
 """APP-1: request context, failures, and bounded export for custom AI apps."""
 import asyncio
+import functools
 import importlib.util
 import json
 import threading
@@ -440,8 +441,6 @@ def test_async_generator_resumes_open_span_in_another_task(tracer, close):
 
 
 def test_trace_decorator_handles_partial_and_callable_objects(tracer):
-    import functools
-
     def add(a, b):
         return a + b
 
@@ -459,3 +458,58 @@ def test_trace_decorator_handles_partial_and_callable_objects(tracer):
     spans = queued(tracer)
     assert len(spans) == 2
     assert all(s["name"] and s["status"]["code"] == 1 for s in spans)
+
+
+def test_partial_async_callable_reports_failure_after_await(tracer):
+    problem = ValueError("private detail")
+
+    class Handler:
+        async def __call__(self, name):
+            with tracer.span(name):
+                raise problem
+
+    handler = tracer.trace(functools.partial(Handler(), "predict"))
+    with pytest.raises(ValueError) as caught:
+        asyncio.run(handler())
+    assert caught.value is problem
+    spans = {s["name"]: s for s in queued(tracer)}
+    child, root = spans["predict"], spans["partial"]
+    assert root["status"]["code"] == 2
+    assert child["parentSpanId"] == root["spanId"]
+    assert "private detail" not in json.dumps(root)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_partial_streaming_callable_stays_open_until_close(tracer, asynchronous):
+    class Stream:
+        def __call__(self, item):
+            with tracer.span("chunk"):
+                yield item
+
+    class AsyncStream:
+        async def __call__(self, item):
+            with tracer.span("chunk"):
+                yield item
+
+    handler = AsyncStream() if asynchronous else Stream()
+    stream = tracer.trace(functools.partial(handler, "a"))()
+
+    async def consume():
+        try:
+            assert await stream.__anext__() == "a"
+            assert tracer._current_stack() == ()
+        finally:
+            await stream.aclose()
+
+    if asynchronous:
+        asyncio.run(consume())
+    else:
+        try:
+            assert next(stream) == "a"
+            assert tracer._current_stack() == ()
+        finally:
+            stream.close()
+
+    child, root = queued(tracer)
+    assert child["parentSpanId"] == root["spanId"]
+    assert root["status"]["code"] == 1
