@@ -471,6 +471,10 @@ UNSUPPORTED_RUNTIMES = frozenset({"cursor"})
 # exists and signalling the process would halt all of them at once. Each maps
 # to the sentence the Guard tab shows beside the disabled controls.
 SHARED_PROCESS_RUNTIMES = {
+    "muse": ("Muse sessions run inside the Muse host, which serves every "
+             "conversation and channel at once, so there is no separate "
+             "process for this conversation. ClawMetry observes Muse "
+             "read-only and does not pause or stop it."),
     "openexecutive": ("One OpenExecutive API server handles every conversation, "
                       "every chat channel and the scheduler, so there is no "
                       "separate process for this conversation. Pausing or "
