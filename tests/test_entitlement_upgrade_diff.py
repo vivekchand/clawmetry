@@ -47,8 +47,9 @@ def test_oss_to_cloud_starter_adds_starter_features(ent):
     diff = e.upgrade_diff(ent.TIER_CLOUD_STARTER)
     assert diff["target"] == ent.TIER_CLOUD_STARTER
     assert set(diff["added_features"]) == set(ent.STARTER_FEATURES)
-    # Cloud Starter is a paid tier -> unlocks every paid runtime in one shot.
-    assert set(diff["added_runtimes"]) == set(ent.PAID_RUNTIMES)
+    # Cloud Starter unlocks every paid runtime except the Pro-only ones.
+    assert set(diff["added_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_oss_to_cloud_pro_adds_all_paid_features(ent):
@@ -78,8 +79,8 @@ def test_starter_to_cloud_pro_adds_only_pro_only_features(ent):
     # Starter already grants STARTER_FEATURES -- only the pro-only delta
     # should appear as "added".
     assert set(diff["added_features"]) == set(ent.PRO_ONLY_FEATURES)
-    # Starter is paid -> already has every paid runtime; nothing to add.
-    assert diff["added_runtimes"] == []
+    # Pro adds the Pro-only runtimes (Muse) Starter never had.
+    assert set(diff["added_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_cloud_pro_to_enterprise_adds_only_enterprise_features(ent):
@@ -179,7 +180,8 @@ def test_api_returns_diff_for_starter(client, ent):
     body = rv.get_json()
     assert body["target"] == ent.TIER_CLOUD_STARTER
     assert set(body["added_features"]) == set(ent.STARTER_FEATURES)
-    assert set(body["added_runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(body["added_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_api_empty_target_returns_empty_lists_200(client):

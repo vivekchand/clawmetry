@@ -141,7 +141,8 @@ def test_starter_row_unlocks_paid_runtimes(ent):
     rows = {row["tier"]: row for row in ent.tier_unlocks_batch()}
     starter = rows[ent.TIER_CLOUD_STARTER]
     assert starter["previous_tier"] == ent.TIER_OSS
-    assert set(starter["runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(starter["runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_pro_row_unlocks_pro_only_features(ent):
@@ -149,7 +150,7 @@ def test_pro_row_unlocks_pro_only_features(ent):
     pro = rows[ent.TIER_CLOUD_PRO]
     assert pro["previous_tier"] == ent.TIER_CLOUD_STARTER
     assert set(pro["features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert pro["runtimes"] == []
+    assert set(pro["runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_enterprise_row_unlocks_enterprise_features(ent):

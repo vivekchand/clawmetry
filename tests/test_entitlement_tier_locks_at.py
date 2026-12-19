@@ -149,7 +149,7 @@ def test_downgrade_cloud_pro_to_starter_loses_pro_only_features(ent):
     row = ent.tier_locks_at(ent.TIER_CLOUD_PRO, ent.TIER_CLOUD_STARTER)
     assert set(row["lost_features"]) == set(ent.PRO_ONLY_FEATURES)
     # All paid runtimes still available at Starter -- no marginal loss.
-    assert row["lost_runtimes"] == []
+    assert set(row["lost_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_downgrade_enterprise_to_cloud_pro_loses_enterprise_features(ent):

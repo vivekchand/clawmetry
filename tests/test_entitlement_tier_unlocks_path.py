@@ -225,8 +225,9 @@ def test_adjacent_step_is_one_row(ent):
     assert len(path) == 1
     assert path[0]["tier"] == ent.TIER_CLOUD_STARTER
     assert path[0]["previous_tier"] == ent.TIER_OSS
-    # every paid runtime first unlocks at Starter
-    assert set(path[0]["runtimes"]) == set(ent.PAID_RUNTIMES)
+    # every paid runtime except the Pro-only ones first unlocks at Starter
+    assert set(path[0]["runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_ascending_path_unlocks_enterprise_at_top(ent):

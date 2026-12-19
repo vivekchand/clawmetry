@@ -130,11 +130,12 @@ def test_readme_tagline_names_the_marquee_in_order(sync):
     from clawmetry.entitlements import RUNTIME_LABELS, RUNTIME_MARQUEE
 
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    m = re.search(r"^Works with \*\*\d+ AI agent runtimes\*\* — (.+?) & \d+ more\.", readme, re.M)
+    m = re.search(r"^Works with \*\*\d+ AI agent runtimes\*\*[:—] (.+?) & \d+ more\.", readme, re.M)
     assert m, "README.md lost its 'Works with N AI agent runtimes — ... & N more.' tagline"
 
     named = [n.strip() for n in m.group(1).split(",")]
-    vendor = {"NemoClaw": "NVIDIA NemoClaw", "Codex": "OpenAI Codex"}
+    vendor = {"NemoClaw": "NVIDIA NemoClaw",
+              "Codex / ChatGPT Work": "OpenAI Codex"}
     want = [vendor.get(RUNTIME_LABELS[r], RUNTIME_LABELS[r]) for r in RUNTIME_MARQUEE]
     assert named == want, (
         f"README tagline names {named}; RUNTIME_MARQUEE says {want}. "

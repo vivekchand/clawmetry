@@ -115,8 +115,14 @@ def test_free_runtime_minimum_is_oss(ent):
 
 
 def test_paid_runtime_minimum_is_starter(ent):
-    for rt in sorted(ent.PAID_RUNTIMES):
+    for rt in sorted(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES):
         assert ent.min_tier_for_runtime(rt) == ent.TIER_CLOUD_STARTER, rt
+
+
+def test_pro_only_runtime_minimum_is_pro(ent):
+    # Muse is Pro-only: Starter must not be named as its unlock tier.
+    for rt in sorted(ent.PRO_ONLY_RUNTIMES):
+        assert ent.min_tier_for_runtime(rt) == ent.TIER_CLOUD_PRO, rt
 
 
 def test_min_tier_for_runtime_unknown_returns_none(ent):

@@ -145,7 +145,8 @@ def test_every_pair_resolves(ent):
 def test_upgrade_unlocks_starter_features_from_oss(ent):
     row = ent.tier_unlocks_at(ent.TIER_OSS, ent.TIER_CLOUD_STARTER)
     assert set(row["features"]) == set(ent.STARTER_FEATURES)
-    assert set(row["runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(row["runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_oss_to_enterprise_unlocks_full_paid_grant(ent):
@@ -159,8 +160,8 @@ def test_oss_to_enterprise_unlocks_full_paid_grant(ent):
 def test_starter_to_cloud_pro_unlocks_pro_only_features(ent):
     row = ent.tier_unlocks_at(ent.TIER_CLOUD_STARTER, ent.TIER_CLOUD_PRO)
     assert set(row["features"]) == set(ent.PRO_ONLY_FEATURES)
-    # Paid runtimes already unlocked at Starter -- no marginal here.
-    assert row["runtimes"] == []
+    # Pro also unlocks the Pro-only runtimes (Muse).
+    assert set(row["runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_downgrade_unlocks_nothing(ent):

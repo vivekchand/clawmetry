@@ -70,6 +70,23 @@ def _required_tier(feature_key: str) -> str | None:
         return None
 
 
+def _audit_denial(event_type: str, target: str, tier: str,
+                  required_tier: str | None) -> None:
+    """Record an entitlement denial in the audit log. Tier and feature or
+    runtime names only, never request data or credentials. Wrapped in its
+    own guard: an audit failure must never change the 402 contract."""
+    try:
+        from clawmetry.audit import audit_event
+
+        audit_event(
+            event_type, actor="local", target=target, result="denied",
+            source="entitlement_gate",
+            metadata={"tier": tier, "required_tier": required_tier or ""},
+        )
+    except Exception:
+        pass
+
+
 def gate(feature_key: str) -> Callable:
     """Decorator factory: gate a Flask view on an entitlement feature key.
 
@@ -84,6 +101,8 @@ def gate(feature_key: str) -> Callable:
 
                 en = _ent.get_entitlement()
                 if not en.allows_feature(feature_key):
+                    _audit_denial("entitlement.feature_denied", feature_key,
+                                  en.tier, _required_tier(feature_key))
                     return jsonify({
                         "error": "upgrade_required",
                         "feature": feature_key,
@@ -162,6 +181,8 @@ def require_runtime(runtime: str):
         en = _ent.get_entitlement()
         if en.allows_runtime(rt):
             return None
+        _audit_denial("runtime.access_denied", rt, en.tier,
+                      _required_tier_for_runtime(rt))
         return jsonify({
             "error": "upgrade_required",
             "runtime": rt,

@@ -92,7 +92,8 @@ def test_preview_starter_unlocks_paid_runtimes(ent):
     body = ent.preview(ent.TIER_CLOUD_STARTER)
     assert body["retention_days"] == 30
     assert body["channel_limit"] is None  # unlimited
-    assert set(body["runtimes"]) == set(ent.ALL_RUNTIMES)
+    # Every runtime except the Pro-only ones (Muse needs Pro).
+    assert set(body["runtimes"]) == set(ent.ALL_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_preview_cloud_pro_caps(ent):
