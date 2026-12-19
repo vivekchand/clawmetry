@@ -154,11 +154,13 @@ def test_cloud_free_tier_locks_every_paid_runtime(ent):
 
 
 def test_cloud_starter_unlocks_every_paid_runtime(ent):
+    # Except the Pro-only runtimes (Muse), which stay locked at Starter.
     rows = {r["id"]: r for r in ent.runtime_catalog_at(ent.TIER_CLOUD_STARTER)}
     for rt in ent.PAID_RUNTIMES:
-        assert rows[rt]["allowed"] is True, rt
-        assert rows[rt]["locked"] is False, rt
-        assert rows[rt]["entitled"] is True, rt
+        unlocked = rt not in ent.PRO_ONLY_RUNTIMES
+        assert rows[rt]["allowed"] is unlocked, rt
+        assert rows[rt]["locked"] is not unlocked, rt
+        assert rows[rt]["entitled"] is unlocked, rt
 
 
 def test_trial_unlocks_every_paid_runtime(ent):

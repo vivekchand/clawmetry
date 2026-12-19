@@ -145,10 +145,12 @@ def test_free_runtimes_carry_free_tier_and_unlocked(ent):
 
 
 def test_paid_runtimes_carry_starter_tier(ent):
+    # Paid runtimes carry "starter", except Pro-only ones (Muse: "pro").
     for rt in ent.PAID_RUNTIMES:
         row = ent.runtime_spec(rt)
         assert row["free"] is False, rt
-        assert row["tier"] == "starter", rt
+        expected = "pro" if rt in ent.PRO_ONLY_RUNTIMES else "starter"
+        assert row["tier"] == expected, rt
 
 
 def test_tiers_field_matches_runtime_tier_ids(ent):

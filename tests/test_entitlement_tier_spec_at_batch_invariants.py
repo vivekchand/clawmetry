@@ -226,16 +226,20 @@ def test_runtimes_list_is_sorted_and_duplicate_free(ent):
 
 
 def test_runtimes_is_empty_or_full_paid_runtimes(ent):
-    """``runtimes`` is either the full sorted :data:`PAID_RUNTIMES` list
-    (tier unlocks paid) or empty (doesn't). There is no per-tier subset
-    of paid runtimes today -- pin so the batch never accidentally starts
-    inventing one under any perspective."""
-    full = sorted(ent.PAID_RUNTIMES)
+    """``runtimes`` is the full sorted :data:`PAID_RUNTIMES` list for
+    paid tiers (Starter: minus the Pro-only runtimes, Muse) or empty.
+    Pin so the batch never invents another per-tier subset under any
+    perspective."""
     for perspective in ent._TIER_ORDER:
         body = ent.tier_spec_at_batch(perspective, list(ent._TIER_ORDER))
         assert body is not None
         for row in body["tiers"]:
             if row["unlocks_paid_runtimes"]:
+                full = sorted(
+                    ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES
+                    if row["id"] == ent.TIER_CLOUD_STARTER
+                    else ent.PAID_RUNTIMES
+                )
                 assert row["runtimes"] == full, (perspective, row["id"])
             else:
                 assert row["runtimes"] == [], (perspective, row["id"])

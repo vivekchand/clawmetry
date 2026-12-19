@@ -193,7 +193,10 @@ def test_starter_row_unlocks_paid_runtimes(ent):
     starter = by_id[ent.TIER_CLOUD_STARTER]
     assert starter["retention_days"] == 30
     assert starter["channel_limit"] is None  # unlimited
-    assert set(starter["runtimes"]) == set(ent.ALL_RUNTIMES)
+    # Starter carries the full catalogue (33) minus Pro-only Muse.
+    assert set(starter["runtimes"]) == set(
+        ent.ALL_RUNTIMES - ent.PRO_ONLY_RUNTIMES
+    )
 
 
 def test_cloud_pro_row_caps(ent):
