@@ -941,15 +941,112 @@ def _family_event_read_cap() -> int:
 _RUNTIME_BACKFILL_OVERRIDES: dict = {}
 _RUNTIME_BACKFILL_MAX = 5000  # hard ceiling so a bad request can't ingest unbounded
 
+# Muse is the exception to the most-recent-50 default (founder directive
+# 2026-12-19): a Muse install's detected sessions are its whole history, the
+# transcripts are already local, and the cap silently left detected sessions
+# out of DuckDB (156 of 195 on the founder's machine, the missing ones the
+# oldest, so no later pass ever healed them). Muse therefore ingests every
+# detected session up to the same hard ceiling as a backfill.
+# CLAWMETRY_MUSE_SESSION_LIMIT can lower it on a constrained machine.
+_FULL_INGEST_RUNTIMES = frozenset({"muse"})
+
+
 def _effective_family_limit(runtime: str) -> int:
     """The ingest depth for one family runtime: the larger of the default cap and
-    any on-demand backfill override requested for that runtime."""
+    any on-demand backfill override requested for that runtime. Full-ingest
+    runtimes (Muse) default to the backfill ceiling so every detected
+    session lands in DuckDB, not just the most recent page."""
     base = _family_session_limit()
     try:
         ov = int(_RUNTIME_BACKFILL_OVERRIDES.get(runtime, 0) or 0)
     except (TypeError, ValueError):
         ov = 0
+    if runtime in _FULL_INGEST_RUNTIMES:
+        raw = os.environ.get("CLAWMETRY_MUSE_SESSION_LIMIT", "").strip()
+        if raw:
+            try:
+                return max(1, min(int(raw), _RUNTIME_BACKFILL_MAX))
+            except (TypeError, ValueError):
+                pass
+        return max(base, min(ov, _RUNTIME_BACKFILL_MAX), _RUNTIME_BACKFILL_MAX)
     return max(base, min(ov, _RUNTIME_BACKFILL_MAX))
+
+
+def _audit_runtime_access(state: dict, runtime: str, allowed: bool,
+                          tier: str = "") -> None:
+    """Record a runtime entitlement decision once per (runtime, tier, verdict).
+
+    The family ingest loop runs every minute; recording every pass would bury
+    the audit log in repeats of the same decision. The dedupe key lives in
+    daemon state, so a tier change (trial start, lapse, upgrade) records a
+    fresh row and a steady state records none. Metadata is tier and runtime
+    only: no session content, no credentials. Never raises."""
+    try:
+        seen = state.setdefault("audit_runtime_access", {})
+        if not isinstance(seen, dict):
+            seen = state["audit_runtime_access"] = {}
+        key = f"{runtime}:{tier}:{'allowed' if allowed else 'denied'}"
+        if seen.get(key):
+            return
+        seen[key] = True
+        from clawmetry.audit import audit_event
+        audit_event(
+            "runtime.access_granted" if allowed else "runtime.access_denied",
+            actor="daemon", target=runtime,
+            result="allowed" if allowed else "denied",
+            source="sync.family_ingest",
+            metadata={"runtime": runtime, "tier": tier},
+        )
+    except Exception:
+        log.debug("runtime access audit skipped", exc_info=True)
+
+
+def _audit_muse_external_actions(state: dict, session_id: str, events) -> int:
+    """Record Muse tool calls the adapter flagged ``external_action``.
+
+    The pro adapter stamps ``extra.flags`` on tool-call events (send, email,
+    post, upload and friends). Each flagged call becomes one audit row with
+    the tool name, session id and flag names only: never arguments or
+    content, which can carry credentials. Deduped by event id in daemon
+    state (bounded), so re-ingesting a session records nothing twice.
+    Returns the number of rows recorded. Never raises."""
+    recorded = 0
+    try:
+        seen = state.setdefault("audit_muse_external_action_ids", [])
+        if not isinstance(seen, list):
+            seen = state["audit_muse_external_action_ids"] = []
+        seen_set = set(seen)
+        from clawmetry.audit import audit_event
+        for ev in events or []:
+            extra = getattr(ev, "extra", None) or {}
+            flags = extra.get("flags") if isinstance(extra, dict) else None
+            if not flags or "external_action" not in flags:
+                continue
+            ev_id = str(getattr(ev, "id", "") or "")
+            dedupe_key = f"{session_id}:{ev_id}"
+            if ev_id and dedupe_key in seen_set:
+                continue
+            audit_event(
+                "muse.external_action",
+                actor="muse",
+                target=str(getattr(ev, "tool_name", "") or "tool"),
+                result="observed",
+                source="sync.family_ingest",
+                metadata={
+                    "runtime": "muse",
+                    "session_id": session_id,
+                    "flags": [str(f) for f in flags][:8],
+                },
+            )
+            recorded += 1
+            if ev_id:
+                seen.append(dedupe_key)
+                seen_set.add(dedupe_key)
+        if len(seen) > 2000:
+            del seen[:-2000]
+    except Exception:
+        log.debug("muse external-action audit skipped", exc_info=True)
+    return recorded
 
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 log = logging.getLogger("clawmetry-sync")
@@ -8437,6 +8534,7 @@ _LITE_RT_LABELS = {
     "lovable": "Lovable",
     "replit": "Replit Agent",
     "muse_code": "Muse Code",
+    "muse": "Muse",
     "openexecutive": "OpenExecutive",
     "opendots": "OpenDots",
 
@@ -15692,6 +15790,14 @@ _FAMILY_ADAPTER_SPECS = (
     # the audit log with per-call usage, and the outbound sends its scheduler
     # has queued. The store has no fixed home, so the adapter discovers it.
     ("clawmetry_pro.adapters.openexecutive", "OpenExecutiveAdapter"),
+    # Muse personal agent: observe-only reader for local session
+    # transcripts (~/agents/agent-*/sessions/*.jsonl, override
+    # CLAWMETRY_MUSE_AGENTS_DIR), legacy export fallback. PAID runtime,
+    # Pro-only (entitlements.PRO_ONLY_RUNTIMES): free installs get
+    # detection counts only; sessions/events/alerts/audit need Pro.
+    # Distinct from muse_code above. detect() is False when no
+    # transcripts/export exist, so other installs never see it.
+    ("clawmetry_pro.adapters.muse", "MuseAdapter"),
 )
 
 
@@ -16834,7 +16940,13 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                 continue
             runtime = adapter.name
             if _ent_for_ingest is not None and not _ent_for_ingest.allows_runtime(runtime):
+                _audit_runtime_access(state, runtime, False,
+                                      getattr(_ent_for_ingest, "tier", "") or "")
                 continue
+            if runtime in _FULL_INGEST_RUNTIMES and _ent_for_ingest is not None:
+                _audit_runtime_access(
+                    state, runtime, True,
+                    getattr(_ent_for_ingest, "tier", "") or "")
             for s in adapter.list_sessions(limit=_effective_family_limit(runtime)):
                 # A deep pass (runtime_backfill) makes this loop run for
                 # minutes; keep the relay responsive between sessions.
@@ -16924,6 +17036,8 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                 # oldest-first, so a low cap drops the freshest activity); the
                 # high-water filter below keeps the actual ingest to new events.
                 _events = list(adapter.list_events(s.id, limit=_family_event_read_cap()))
+                if runtime == "muse":
+                    _audit_muse_external_actions(state, ns_id, _events)
                 # A session the adapter could not place in time (no started_at,
                 # no ended_at) is placed by its events; with none of those
                 # either it is skipped. Upserting it with NULL timestamps made
@@ -17590,6 +17704,7 @@ _RUNTIME_PREFIXES = frozenset({
     "lovable",
     "replit",
     "muse_code",
+    "muse",
     "openexecutive",
     "opendots",
 })

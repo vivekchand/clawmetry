@@ -103,14 +103,14 @@ def test_self_hosted_pro_mirrors_cloud_pro(ent):
     assert body["lost_runtimes"] == []
 
 
-def test_starter_loses_pro_only_features_no_paid_runtimes(ent):
+def test_starter_loses_pro_only_features_and_runtimes(ent):
     # Stepping down to Starter (rank 1) from Cloud Pro (the next rank-2
     # entry above by ``(rank, id)`` order) drops pro-only features; paid
     # runtimes stay since Starter is also a paid-runtime tier.
     body = ent.tier_locks(ent.TIER_CLOUD_STARTER)
     assert body["next_tier"] == ent.TIER_CLOUD_PRO
     assert set(body["lost_features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert body["lost_runtimes"] == []
+    assert set(body["lost_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_oss_floor_loses_starter_grant(ent):
@@ -119,7 +119,8 @@ def test_oss_floor_loses_starter_grant(ent):
     body = ent.tier_locks(ent.TIER_OSS)
     assert body["next_tier"] == ent.TIER_CLOUD_STARTER
     assert set(body["lost_features"]) == set(ent.STARTER_FEATURES)
-    assert set(body["lost_runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(body["lost_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_cloud_free_floor_mirrors_oss(ent):
@@ -128,7 +129,8 @@ def test_cloud_free_floor_mirrors_oss(ent):
     body = ent.tier_locks(ent.TIER_CLOUD_FREE)
     assert body["next_tier"] == ent.TIER_CLOUD_STARTER
     assert set(body["lost_features"]) == set(ent.STARTER_FEATURES)
-    assert set(body["lost_runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(body["lost_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 # -- set-identity vs tier_unlocks -----------------------------------------
@@ -295,7 +297,7 @@ def test_api_returns_marginal_for_starter(client, ent):
     assert body["tier"] == ent.TIER_CLOUD_STARTER
     assert body["next_tier"] == ent.TIER_CLOUD_PRO
     assert set(body["lost_features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert body["lost_runtimes"] == []
+    assert set(body["lost_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_api_returns_marginal_for_oss(client, ent):
@@ -303,7 +305,8 @@ def test_api_returns_marginal_for_oss(client, ent):
     assert rv.status_code == 200
     body = rv.get_json()
     assert body["next_tier"] == ent.TIER_CLOUD_STARTER
-    assert set(body["lost_runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(body["lost_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_api_enterprise_is_200_with_empty_loss(client, ent):

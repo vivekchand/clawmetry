@@ -223,13 +223,18 @@ def test_free_runtime_unlocked_at_every_tier(ent):
 
 
 def test_paid_runtime_locked_on_oss_unlocked_on_starter(ent):
+    # Muse is Pro-only: Starter unlocks every paid runtime except
+    # PRO_ONLY_RUNTIMES, which stay locked until Pro.
     for rt in ent.PAID_RUNTIMES:
         locked = ent.lock_reason_at(ent.TIER_OSS, rt, kind="runtime")
         assert isinstance(locked, str), rt
-        unlocked = ent.lock_reason_at(
+        at_starter = ent.lock_reason_at(
             ent.TIER_CLOUD_STARTER, rt, kind="runtime"
         )
-        assert unlocked is None, rt
+        if rt in ent.PRO_ONLY_RUNTIMES:
+            assert isinstance(at_starter, str), rt
+        else:
+            assert at_starter is None, rt
 
 
 def test_kind_can_be_inferred_for_runtime(ent):

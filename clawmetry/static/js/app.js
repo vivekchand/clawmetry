@@ -6050,7 +6050,7 @@ var _Q_RUNTIME_NAMES = {
   kimi: 'Kimi CLI',
   devin: 'Devin', gemini_cli: 'Gemini CLI', cline: 'Cline', openhands: 'OpenHands',
   openworker: 'OpenWorker', lovable: 'Lovable', replit: 'Replit Agent',
-  muse_code: 'Muse Code', openexecutive: 'OpenExecutive', opendots: 'OpenDots',
+  muse: 'Muse', muse_code: 'Muse Code', openexecutive: 'OpenExecutive', opendots: 'OpenDots',
 };
 function _qRuntimeLabel(id) {
   return _Q_RUNTIME_NAMES[id] || id;
@@ -12586,7 +12586,7 @@ var _CM_RT_LABEL = {
   deepseek_harness: 'DeepSeek Harness', exo: 'Exo', kimi: 'Kimi CLI',
   devin: 'Devin', gemini_cli: 'Gemini CLI', cline: 'Cline', openhands: 'OpenHands',
   openworker: 'OpenWorker', lovable: 'Lovable', replit: 'Replit Agent',
-  muse_code: 'Muse Code', openexecutive: 'OpenExecutive', opendots: 'OpenDots',
+  muse: 'Muse', muse_code: 'Muse Code', openexecutive: 'OpenExecutive', opendots: 'OpenDots',
 };
 // The CLOSED session-prefix runtimes (the only keys that can ride a session_id
 // prefix). Foreign OTLP / OpenLLMetry apps are NOT in here — they have no
@@ -12599,7 +12599,7 @@ var _CM_RT_PREFIXES = {
   kimi: 1,
   devin: 1, gemini_cli: 1, cline: 1, openhands: 1,
   openworker: 1, grok_bot: 1, lovable: 1, replit: 1,
-  muse_code: 1, openexecutive: 1, opendots: 1,
+  muse: 1, muse_code: 1, openexecutive: 1, opendots: 1,
 };
 // Dynamic registry of foreign OTLP/OpenLLMetry apps surfaced by the daemon
 // (runtimeSummary/agentInventory carry `otlp:true` + a `displayName`). These are
@@ -12816,6 +12816,9 @@ var _CM_RT_CAPS = {
   // Muse Code, OpenWorker, qm and Replit had no entry, so the sidebar showed
   // them every tab (OpenClaw's included). Declared caps, pro 0.7.28.
   muse_code:   ['SESSIONS','EVENTS','COST','SUBAGENTS','BRAIN'],
+  // Muse personal agent: observe-only local transcripts, no COST (the
+  // transcripts carry no token counts, model ids or spend).
+  muse:        ['SESSIONS','EVENTS','SUBAGENTS','CRONS'],
   openworker:  ['SESSIONS','EVENTS','COST','SUBAGENTS'],
   qm:          ['SESSIONS','EVENTS','COST','SUBAGENTS','BRAIN'],
   // No COST: Replit Agent persists no tokens or spend in the workspace.
@@ -25694,6 +25697,7 @@ var _RT_FLOW = {
   cline: { label:'Cline', src:['⌨️','Terminal'], accent:'#5a4fcf', stroke:'#463cad', tools:[['📖','read_files'],['🔍','search_codebase'],['⚡','run_commands'],['🧩','apply_patch']] },
   openhands: { label:'OpenHands', src:['⌨️','Terminal'], accent:'#c9a227', stroke:'#a8871c', tools:[['⚡','terminal'],['📝','file_editor'],['✅','task_tracker'],['🤝','delegate']] },
   opendots: { label:'OpenDots', src:['⠿','Local work records'], subtitle:'Local work records', accent:'#33665a', stroke:'#214d43', tools:[], minimal:true },
+  muse: { label:'Muse', src:['💬','Chat + channels'], accent:'#7c3aed', stroke:'#6d28d9', tools:[['⚡','Tools'],['🌐','Browser'],['🐝','Subagents'],['🕐','Crons']] },
   openexecutive: { label:'OpenExecutive', src:['💬','Chat + Slack'], accent:'#1e3a8a', stroke:'#172f6e', tools:[['🧑‍💼','Specialists'],['🗓️','Scheduler'],['✉️','Send'],['📚','Knowledge']] },
   picoclaw:    { label:'PicoClaw',    src:['👤','You'],      accent:'#ec4899', stroke:'#db2777', tools:[['⚡','Exec'],['🧠','Memory'],['📋','Sessions']], minimal:true },
   nanoclaw:    { label:'NanoClaw',    src:['👤','You'],      accent:'#14b8a6', stroke:'#0d9488', tools:[['⚡','Exec'],['🧠','Memory']], minimal:true },
@@ -31155,7 +31159,7 @@ function clearSwimlaneLanes() {
 }
 
 // One-click preset: most-recent session per distinct runtime (cap 4). This is
-// the headline demo path — the 32 runtimes side by side. Respects the global
+// the headline demo path — the 33 runtimes side by side. Respects the global
 // runtime switcher: when scoped to one runtime, only that runtime is picked.
 function swimlanePresetPerRuntime() {
   var rtFilter = (typeof _cmRuntimeFilter === 'function') ? _cmRuntimeFilter() : 'all';
@@ -32019,6 +32023,7 @@ function _cmRuntimeIcon(id) {
     devin: '🅓',
     gemini_cli: '♊',
     cline: '🖇',
+    muse: '✨',
     openexecutive: '🏛️',
     opendots: '⠿',
     openhands: '🙌',
@@ -35325,7 +35330,7 @@ async function renderFirstRunReport(overview) {
   // at: it probes local runtime paths and prescribes `clawmetry connect` /
   // `clawmetry --sample`. On a hosted node page the probe runs inside the
   // cloud container, which has no runtimes and never will, so it reported
-  // "No supported runtime was detected ... checked 32 runtimes" about the
+  // "No supported runtime was detected ... checked 33 runtimes" about the
   // server while the reader was looking at their own laptop's sessions.
   // A local-machine diagnostic has no honest answer to give here.
   if (window.CLOUD_MODE) { el.style.display = 'none'; return; }
@@ -35386,7 +35391,7 @@ async function renderFirstRunReport(overview) {
 
   // How widely we looked, and where to get the detail.
   //
-  // This used to render the expanded probe path for all 32 runtimes. Two
+  // This used to render the expanded probe path for all 33 runtimes. Two
   // problems with putting that on a screen. It carries the account name
   // (`/Users/<name>/...`) into every screenshot, screen-share and pasted
   // issue of an empty dashboard, which is the rule the detector surface

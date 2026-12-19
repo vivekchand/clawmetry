@@ -51,15 +51,20 @@ def test_session_prefix_is_registered_everywhere_it_is_read():
         assert '"muse_code"' in text, f"{rel} does not know the muse_code prefix"
 
 
-# ── the consumer product is deliberately NOT a runtime ───────────────────────
+# ── the consumer product is a SEPARATE runtime ───────────────────────────────
 
-def test_the_consumer_muse_agent_is_not_claimed_as_a_runtime():
-    """Meta ships two things called Muse. The personal agent runs wholly
-    inside Meta's cloud VM with no API and no local footprint, so it cannot be
-    observed and must never appear as a supported runtime; only the CLI can."""
-    from clawmetry.entitlements import ALL_RUNTIMES
-    assert "muse" not in ALL_RUNTIMES
-    assert "muse_agent" not in ALL_RUNTIMES
+def test_the_consumer_muse_agent_is_a_distinct_runtime():
+    """Meta ships two things called Muse. The personal agent now leaves local
+    session transcripts, so it is observable as its own runtime (muse,
+    Pro-only, adapter in clawmetry-pro). It must never be conflated with
+    the terminal coding agent (muse_code): separate ids, labels and pages."""
+    from clawmetry.entitlements import (
+        ALL_RUNTIMES, RUNTIME_LABELS, RUNTIME_LANDING_PATHS)
+    assert "muse" in ALL_RUNTIMES
+    assert "muse_code" in ALL_RUNTIMES
+    assert RUNTIME_LABELS["muse"] == "Muse"
+    assert RUNTIME_LABELS["muse_code"] == "Muse Code"
+    assert RUNTIME_LANDING_PATHS["muse"] != RUNTIME_LANDING_PATHS["muse_code"]
 
 
 # ── pricing ──────────────────────────────────────────────────────────────────

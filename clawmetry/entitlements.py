@@ -106,6 +106,9 @@ _PAID_TIERS = frozenset(
 # the free, open-source package". It is an OSS runtime, so the rule already
 # decided it; the listing is the occasion, not the reason.
 FREE_RUNTIMES = frozenset({"openclaw", "nemoclaw", "goose", "qwen_code"})
+# Muse: Pro runtime for now (founder directive 2026-12-19). Free tier
+# sees teaser counts only; trial/Pro unlock full sessions/events. Basic
+# library may be open-sourced later once Pro features are proven.
 
 # PAID: every other agent runtime ClawMetry can observe. These ship in the
 # closed-source ``clawmetry-pro`` package, not here — listed so the UI can
@@ -146,18 +149,26 @@ PAID_RUNTIMES = frozenset(
         # daemon reads them (in-Repl install or a local clone).
         "replit",
         # Muse Code (developer.meta.com/ai/products/muse-code) -- Meta's
-        # terminal coding agent on Muse Spark. NOT the consumer Muse personal
-        # agent, which runs wholly inside Meta's cloud VM and is unobservable.
+        # terminal coding agent on Muse Spark. NOT the Muse personal agent
+        # below: different product, different store, different adapter.
         "muse_code",
         # OpenExecutive (github.com/SenteLabsAI/OpenExecutive) -- Sente Labs'
         # AI executive team: one Executive persona routing to specialist
         # agents, answering over web chat and chat/email channels, with a
         # scheduler that sends messages on its own later.
         "openexecutive",
+        # Muse personal agent: observe-only reader for its local session
+        # transcripts. Commercial product, so the adapter ships in
+        # clawmetry-pro; Pro-only tiering is PRO_ONLY_RUNTIMES below.
+        "muse",
     }
 )
 
 ALL_RUNTIMES = FREE_RUNTIMES | PAID_RUNTIMES
+
+# Muse is Pro-only for now: Starter does not unlock it; trial does.
+PRO_ONLY_RUNTIMES = frozenset({"muse"})
+_PRO_TIERS = frozenset({TIER_TRIAL, TIER_CLOUD_PRO, TIER_PRO, TIER_ENTERPRISE})
 
 # The number quoted in user-facing copy ("observability for N agent
 # runtimes"). Derived here so there is exactly one place to change when a
@@ -203,6 +214,7 @@ RUNTIME_LABELS = {
     "lovable": "Lovable",
     "replit": "Replit Agent",
     "muse_code": "Muse Code",
+    "muse": "Muse",
     "openexecutive": "OpenExecutive",
     # Preserve labels on historical records. The adapter is not released.
     "opendots": "OpenDots",
@@ -249,6 +261,7 @@ RUNTIME_LANDING_PATHS = {
     "lovable": "/runtimes/lovable",
     "replit": "/runtimes/replit",
     "muse_code": "/runtimes/muse-code",
+    "muse": "/runtimes/muse",
     "openexecutive": "/runtimes/openexecutive",
 
 }
@@ -548,15 +561,16 @@ PRO_ONLY_FEATURES = frozenset(
         # Enterprise reserved for residency, private deploy and SLA.
         #
         # ``audit_logs`` is a real capability and moves with a working
-        # surface behind it: the append-only hash chain in clawmetry/audit.py,
+        # surface behind it: the append-only store in clawmetry/audit.py,
         # producers in sync.py / approvals.py / license.py, /api/audit-log +
         # /api/security/audit, and the Security-tab activity feed.
         #
-        # ``rbac`` does NOT yet have an implementation. It is tiered here so
-        # the tier map stops contradicting the pricing copy, but it must not
-        # be advertised on the pricing page until there is something to sell
-        # -- there is no principal to attach a role to yet (agent identity is
-        # the prerequisite). Ship the capability, then the claim.
+        # ``rbac`` has only the role-check half implemented
+        # (clawmetry/rbac.py): when an upstream auth layer names a principal,
+        # audit routes require admin or owner. There is no human account
+        # system to attach roles to yet, so it must not be advertised on
+        # the pricing page as a standalone capability. Ship the identity,
+        # then the claim.
         "audit_logs",
         "rbac",
     }
@@ -633,6 +647,18 @@ _TIER_NODE_LIMIT = {
 }
 
 _TIER_PAID_RUNTIMES = _PAID_TIERS
+
+
+def _runtimes_for_tier(tier: str) -> frozenset:
+    """Runtimes a tier unlocks. Paid tiers get every paid runtime except
+    PRO_ONLY_RUNTIMES (Muse), which only trial, Pro and Enterprise get.
+    Every surface that lists a tier's runtimes goes through here so
+    Starter never claims Muse."""
+    if tier not in _TIER_PAID_RUNTIMES:
+        return FREE_RUNTIMES
+    if tier in _PRO_TIERS:
+        return FREE_RUNTIMES | PAID_RUNTIMES
+    return FREE_RUNTIMES | (PAID_RUNTIMES - PRO_ONLY_RUNTIMES)
 
 _PURCHASABLE_TIERS = (
     TIER_OSS,
@@ -883,6 +909,8 @@ class Entitlement:
         if rt in FREE_RUNTIMES:
             return True
         if self.expired:
+            return False
+        if rt in PRO_ONLY_RUNTIMES and self.tier not in _PRO_TIERS:
             return False
         return rt in self.runtimes
 
@@ -1139,11 +1167,7 @@ class Entitlement:
             target_feats = FREE_FEATURES | target_paid_feats
             if tt == TIER_ENTERPRISE:
                 target_feats = target_feats | ENTERPRISE_FEATURES
-            target_runtimes = (
-                FREE_RUNTIMES | PAID_RUNTIMES
-                if tt in _TIER_PAID_RUNTIMES
-                else FREE_RUNTIMES
-            )
+            target_runtimes = _runtimes_for_tier(tt)
             return {
                 "target": tt,
                 "added_features": sorted(target_feats - self.features),
@@ -1162,11 +1186,7 @@ class Entitlement:
             target_feats = FREE_FEATURES | target_paid_feats
             if tt == TIER_ENTERPRISE:
                 target_feats = target_feats | ENTERPRISE_FEATURES
-            target_runtimes = (
-                FREE_RUNTIMES | PAID_RUNTIMES
-                if tt in _TIER_PAID_RUNTIMES
-                else FREE_RUNTIMES
-            )
+            target_runtimes = _runtimes_for_tier(tt)
             return {
                 "target": tt,
                 "lost_features": sorted(self.features - target_feats),
@@ -2624,7 +2644,7 @@ def _build(
     trial_used: bool = False,
 ) -> Entitlement:
     paid_feats = _TIER_FEATURES.get(tier, frozenset())
-    runtimes = FREE_RUNTIMES | PAID_RUNTIMES if tier in _TIER_PAID_RUNTIMES else FREE_RUNTIMES
+    runtimes = _runtimes_for_tier(tier)
     return Entitlement(
         tier=tier,
         source=source,
@@ -2920,16 +2940,8 @@ def tier_diff(from_tier: str, to_tier: str) -> dict | None:
         to_feats = FREE_FEATURES | _TIER_FEATURES.get(t, frozenset())
         if t == TIER_ENTERPRISE:
             to_feats = to_feats | ENTERPRISE_FEATURES
-        from_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if f in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
-        to_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if t in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        from_runtimes = _runtimes_for_tier(f)
+        to_runtimes = _runtimes_for_tier(t)
         from_rank = _TIER_RANK.get(f, -1)
         to_rank = _TIER_RANK.get(t, -1)
         if f == t:
@@ -4406,11 +4418,7 @@ def preview(target_tier: str) -> dict | None:
         if tt not in _PURCHASABLE_TIERS:
             return None
         paid_feats = _TIER_FEATURES.get(tt, frozenset())
-        runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if tt in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        runtimes = _runtimes_for_tier(tt)
         ent = Entitlement(
             tier=tt,
             source="preview",
@@ -4506,11 +4514,7 @@ def _preview_row(tier: str) -> dict | None:
         if tt not in _TIER_FEATURES:
             return None
         paid_feats = _TIER_FEATURES.get(tt, frozenset())
-        runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if tt in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        runtimes = _runtimes_for_tier(tt)
         ent = Entitlement(
             tier=tt,
             source="preview",
@@ -4801,21 +4805,13 @@ def tier_unlocks(target_tier: str) -> dict | None:
                 prev_id = cand
                 prev_rank = cand_rank
         this_feats = FREE_FEATURES | _TIER_FEATURES.get(tid, frozenset())
-        this_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if tid in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        this_runtimes = _runtimes_for_tier(tid)
         if prev_id is None:
             prev_feats: frozenset = frozenset()
             prev_runtimes: frozenset = frozenset()
         else:
             prev_feats = FREE_FEATURES | _TIER_FEATURES.get(prev_id, frozenset())
-            prev_runtimes = (
-                FREE_RUNTIMES | PAID_RUNTIMES
-                if prev_id in _TIER_PAID_RUNTIMES
-                else FREE_RUNTIMES
-            )
+            prev_runtimes = _runtimes_for_tier(prev_id)
         return {
             "tier": tid,
             "tier_label": tier_label(tid),
@@ -4897,16 +4893,8 @@ def _unlocks_row(from_tier: str, to_tier: str) -> dict | None:
         to_feats = FREE_FEATURES | _TIER_FEATURES.get(t, frozenset())
         if t == TIER_ENTERPRISE:
             to_feats = to_feats | ENTERPRISE_FEATURES
-        from_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if f in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
-        to_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if t in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        from_runtimes = _runtimes_for_tier(f)
+        to_runtimes = _runtimes_for_tier(t)
         return {
             "tier": t,
             "tier_label": tier_label(t),
@@ -5077,21 +5065,13 @@ def tier_locks(target_tier: str) -> dict | None:
         )
         next_id: str | None = next_candidates[0] if next_candidates else None
         this_feats = FREE_FEATURES | _TIER_FEATURES.get(tid, frozenset())
-        this_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if tid in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        this_runtimes = _runtimes_for_tier(tid)
         if next_id is None:
             next_feats: frozenset = frozenset()
             next_runtimes: frozenset = frozenset()
         else:
             next_feats = FREE_FEATURES | _TIER_FEATURES.get(next_id, frozenset())
-            next_runtimes = (
-                FREE_RUNTIMES | PAID_RUNTIMES
-                if next_id in _TIER_PAID_RUNTIMES
-                else FREE_RUNTIMES
-            )
+            next_runtimes = _runtimes_for_tier(next_id)
         return {
             "tier": tid,
             "tier_label": tier_label(tid),
@@ -5182,16 +5162,8 @@ def _locks_row(from_tier: str, to_tier: str) -> dict | None:
         to_feats = FREE_FEATURES | _TIER_FEATURES.get(t, frozenset())
         if t == TIER_ENTERPRISE:
             to_feats = to_feats | ENTERPRISE_FEATURES
-        from_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if f in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
-        to_runtimes = (
-            FREE_RUNTIMES | PAID_RUNTIMES
-            if t in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        from_runtimes = _runtimes_for_tier(f)
+        to_runtimes = _runtimes_for_tier(t)
         return {
             "tier": t,
             "tier_label": tier_label(t),
@@ -5860,7 +5832,11 @@ def runtime_tier(runtime: str) -> str:
         rt = (runtime or "").strip().lower()
     except (AttributeError, TypeError):
         return "starter"
-    return "free" if rt in FREE_RUNTIMES else "starter"
+    if rt in FREE_RUNTIMES:
+        return "free"
+    if rt in PRO_ONLY_RUNTIMES:
+        return "pro"
+    return "starter"
 
 
 def tier_label(tier: str) -> str:
@@ -5915,6 +5891,8 @@ def min_tier_for_runtime(runtime: str) -> str | None:
         return None
     if rt in FREE_RUNTIMES:
         return TIER_OSS
+    if rt in PRO_ONLY_RUNTIMES:
+        return TIER_CLOUD_PRO
     if rt in PAID_RUNTIMES:
         return TIER_CLOUD_STARTER
     return None
@@ -10589,7 +10567,7 @@ def tiers_for_runtime(runtime: str) -> dict | None:
         for tier in _TIER_ORDER:
             if is_free:
                 carriers.append(tier)
-            elif is_paid and tier in _TIER_PAID_RUNTIMES:
+            elif is_paid and rt in _runtimes_for_tier(tier):
                 carriers.append(tier)
         rows = [
             _tier_row(t)
@@ -10935,7 +10913,7 @@ def tiers_for_runtimes(runtimes) -> dict | None:
                 for tier in _TIER_ORDER:
                     if is_free:
                         carriers.add(tier)
-                    elif is_paid and tier in _TIER_PAID_RUNTIMES:
+                    elif is_paid and rt in _runtimes_for_tier(tier):
                         carriers.add(tier)
                 common = carriers if common is None else (common & carriers)
             tier_ids = sorted(common or set(), key=lambda t: (tier_rank(t), t))
@@ -19382,7 +19360,7 @@ def _runtime_spec_row(ent: "Entitlement", rt: str) -> dict:
         "id": rt,
         "label": runtime_label(rt),
         "free": False,
-        "tier": "starter",
+        "tier": runtime_tier(rt),
         "tiers": _runtime_tier_ids(rt),
         "allowed": allowed,
         "locked": not allowed,
@@ -20012,7 +19990,6 @@ def tier_catalog() -> list[dict]:
         logger.warning("entitlements: tier_catalog falling back to OSS-free: %s", exc)
         current = TIER_OSS
     out: list[dict] = []
-    paid_runtimes_sorted = sorted(PAID_RUNTIMES)
     for rank, tier in enumerate(_TIER_ORDER):
         paid_feats = _TIER_FEATURES.get(tier, frozenset())
         unlocks_paid = tier in _TIER_PAID_RUNTIMES
@@ -20028,7 +20005,7 @@ def tier_catalog() -> list[dict]:
                 "channel_limit": _TIER_CHANNEL_LIMIT.get(tier, _FREE_CHANNEL_LIMIT),
                 "node_limit": _TIER_NODE_LIMIT.get(tier, _FREE_NODE_LIMIT),
                 "features": sorted(paid_feats),
-                "runtimes": list(paid_runtimes_sorted) if unlocks_paid else [],
+                "runtimes": sorted(_runtimes_for_tier(tier) - FREE_RUNTIMES) if unlocks_paid else [],
             }
         )
     return out
@@ -20046,7 +20023,7 @@ def _hypothetical_entitlement(tier: str) -> "Entitlement":
     allowed and defeat the what-if purpose.
     """
     paid_feats = _TIER_FEATURES.get(tier, frozenset())
-    rts = (FREE_RUNTIMES | PAID_RUNTIMES) if tier in _TIER_PAID_RUNTIMES else FREE_RUNTIMES
+    rts = _runtimes_for_tier(tier)
     return Entitlement(
         tier=tier,
         source="hypothetical",
@@ -20165,7 +20142,7 @@ def runtime_catalog_at(tier: str) -> list[dict] | None:
                 "id": rt,
                 "label": runtime_label(rt),
                 "free": False,
-                "tier": "starter",
+                "tier": runtime_tier(rt),
                 "tiers": _runtime_tier_ids(rt),
                 "allowed": allowed,
                 "locked": not allowed,
@@ -20372,7 +20349,6 @@ def tier_spec(tier: str) -> dict | None:
         current = TIER_OSS
     paid_feats = _TIER_FEATURES.get(t, frozenset())
     unlocks_paid = t in _TIER_PAID_RUNTIMES
-    paid_runtimes_sorted = sorted(PAID_RUNTIMES)
     return {
         "id": t,
         "label": tier_label(t),
@@ -20384,7 +20360,7 @@ def tier_spec(tier: str) -> dict | None:
         "channel_limit": _TIER_CHANNEL_LIMIT.get(t, _FREE_CHANNEL_LIMIT),
         "node_limit": _TIER_NODE_LIMIT.get(t, _FREE_NODE_LIMIT),
         "features": sorted(paid_feats),
-        "runtimes": list(paid_runtimes_sorted) if unlocks_paid else [],
+        "runtimes": sorted(_runtimes_for_tier(t) - FREE_RUNTIMES) if unlocks_paid else [],
     }
 
 
@@ -20434,7 +20410,6 @@ def tier_spec_batch(tiers) -> dict:
             "entitlements: tier_spec_batch falling back to OSS-free: %s", exc
         )
         current = TIER_OSS
-    paid_runtimes_sorted = sorted(PAID_RUNTIMES)
     rows: list[dict] = []
     unknown: list[str] = []
     for tid in ids:
@@ -20458,7 +20433,7 @@ def tier_spec_batch(tiers) -> dict:
                     ),
                     "node_limit": _TIER_NODE_LIMIT.get(tid, _FREE_NODE_LIMIT),
                     "features": sorted(paid_feats),
-                    "runtimes": list(paid_runtimes_sorted) if unlocks_paid else [],
+                    "runtimes": sorted(_runtimes_for_tier(tid) - FREE_RUNTIMES) if unlocks_paid else [],
                 }
             )
         except Exception as exc:
@@ -20500,7 +20475,6 @@ def tier_catalog_at(tier: str) -> list[dict] | None:
     if not t or t not in _TIER_ORDER:
         return None
     out: list[dict] = []
-    paid_runtimes_sorted = sorted(PAID_RUNTIMES)
     for rank, tid in enumerate(_TIER_ORDER):
         paid_feats = _TIER_FEATURES.get(tid, frozenset())
         unlocks_paid = tid in _TIER_PAID_RUNTIMES
@@ -20516,7 +20490,7 @@ def tier_catalog_at(tier: str) -> list[dict] | None:
                 "channel_limit": _TIER_CHANNEL_LIMIT.get(tid, _FREE_CHANNEL_LIMIT),
                 "node_limit": _TIER_NODE_LIMIT.get(tid, _FREE_NODE_LIMIT),
                 "features": sorted(paid_feats),
-                "runtimes": list(paid_runtimes_sorted) if unlocks_paid else [],
+                "runtimes": sorted(_runtimes_for_tier(tid) - FREE_RUNTIMES) if unlocks_paid else [],
             }
         )
     return out
@@ -20647,7 +20621,6 @@ def tier_spec_at(tier: str, target: str) -> dict | None:
         return None
     paid_feats = _TIER_FEATURES.get(g, frozenset())
     unlocks_paid = g in _TIER_PAID_RUNTIMES
-    paid_runtimes_sorted = sorted(PAID_RUNTIMES)
     return {
         "id": g,
         "label": tier_label(g),
@@ -20659,7 +20632,7 @@ def tier_spec_at(tier: str, target: str) -> dict | None:
         "channel_limit": _TIER_CHANNEL_LIMIT.get(g, _FREE_CHANNEL_LIMIT),
         "node_limit": _TIER_NODE_LIMIT.get(g, _FREE_NODE_LIMIT),
         "features": sorted(paid_feats),
-        "runtimes": list(paid_runtimes_sorted) if unlocks_paid else [],
+        "runtimes": sorted(_runtimes_for_tier(g) - FREE_RUNTIMES) if unlocks_paid else [],
     }
 
 
@@ -21014,11 +20987,7 @@ def lock_reason_at(
         return None
     try:
         paid_feats = _TIER_FEATURES.get(t, frozenset())
-        rts = (
-            (FREE_RUNTIMES | PAID_RUNTIMES)
-            if t in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        rts = _runtimes_for_tier(t)
         ent = Entitlement(
             tier=t,
             source="hypothetical",
@@ -21099,11 +21068,7 @@ def lock_reasons_at_batch(
     rts = _normalise_csv(runtimes)
     try:
         paid_feats = _TIER_FEATURES.get(t, frozenset())
-        rt_set = (
-            (FREE_RUNTIMES | PAID_RUNTIMES)
-            if t in _TIER_PAID_RUNTIMES
-            else FREE_RUNTIMES
-        )
+        rt_set = _runtimes_for_tier(t)
         ent = Entitlement(
             tier=t,
             source="hypothetical",
@@ -25884,11 +25849,7 @@ def lock_reason_path(
 
         def _synth(rung: str):
             paid_feats = _TIER_FEATURES.get(rung, frozenset())
-            rts = (
-                (FREE_RUNTIMES | PAID_RUNTIMES)
-                if rung in _TIER_PAID_RUNTIMES
-                else FREE_RUNTIMES
-            )
+            rts = _runtimes_for_tier(rung)
             return Entitlement(
                 tier=rung,
                 source="hypothetical",

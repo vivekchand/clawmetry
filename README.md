@@ -18,7 +18,7 @@ intent with telemetry and operator rules in early, scoped physical AI pilots.
 See what happened, investigate a predicted breach, and govern supported actions
 at the boundaries you define. Observation is the default; controls are opt-in.
 
-Works with **32 AI agent runtimes**: Claude Code, OpenAI Codex, Hermes, OpenClaw & 28 more. One dashboard for your whole agent fleet. ([the full list](SUPPORTED_RUNTIMES.txt), generated from the catalogue.)
+Works with **33 AI agent runtimes**: Claude Code, OpenAI Codex, Hermes, OpenClaw & 29 more. One dashboard for your whole agent fleet. ([the full list](SUPPORTED_RUNTIMES.txt), generated from the catalogue.)
 
 ## Get started
 
@@ -31,7 +31,7 @@ Works with **32 AI agent runtimes**: Claude Code, OpenAI Codex, Hermes, OpenClaw
 [Desktop setup steps](#desktop-app) · [Other install options](#install)
 
 **Free and paid plans:** OpenClaw, NVIDIA NemoClaw, Goose and Qwen Code are free, with no account required.
-Paid **Starter** adds the other supported runtimes and cloud fleet monitoring. **Pro** adds governance, evaluations and waste detection.
+Paid **Starter** adds the other supported runtimes except Muse, plus cloud fleet monitoring. **Pro** adds Muse, governance, evaluations and waste detection.
 
 **[Try Pro free for 7 days](https://clawmetry.com/connect)** (no credit card) · **[Compare plans and pricing](https://clawmetry.com/pricing)**
 
@@ -53,7 +53,7 @@ Open **http://localhost:8900**. ClawMetry finds supported agent runtimes automat
 |---|---|
 | **What it does** | Reads the session files and logs your agents already write. No SDK, no code change, no instrumentation in your app. |
 | **What you see** | Session timeline, tool-by-tool replay, token and cost breakdown, and trajectory signals (looping, repeated failures), per runtime. |
-| **What's free** | `pip install clawmetry` reads **OpenClaw, NVIDIA NemoClaw, Goose and Qwen Code** with no account, no key and no network call. The other 28 (Claude Code, Codex, Cursor and the rest) are read by the closed-source `clawmetry-pro` companion, which arrives with the 7-day trial or a plan; see [docs/ENTITLEMENTS.md](docs/ENTITLEMENTS.md) for the exact split. |
+| **What's free** | `pip install clawmetry` reads **OpenClaw, NVIDIA NemoClaw, Goose and Qwen Code** with no account, no key and no network call. The other 29 (Claude Code, Codex, Cursor and the rest) are read by the closed-source `clawmetry-pro` companion, which arrives with the 7-day trial or a plan; see [docs/ENTITLEMENTS.md](docs/ENTITLEMENTS.md) for the exact split. |
 | **How to start** | `pip install clawmetry && clawmetry`, then open localhost:8900. No agents on this machine yet? `clawmetry --sample` opens on three labelled synthetic sessions. |
 | **What leaves your machine** | No session data, unless you run `clawmetry connect`. Two things do run by default, both opt-out and neither carrying session content: an anonymous install ping and a PyPI version check. Every destination is inventoried in [docs/EGRESS.md](docs/EGRESS.md), rebuilt from a wire capture rather than from reading comments. |
 
@@ -63,11 +63,11 @@ says which, per runtime), and observing an action is not the same as being able
 to block it ([which controls are real, per runtime](docs/APPROVALS.md)).
 
 
-## Works with 32 agent runtimes
+## Works with 33 agent runtimes
 
 **Free in the open source app:** 🦞 **[OpenClaw](https://clawmetry.com/runtimes/openclaw)** · 🟩 **[NVIDIA NemoClaw](https://clawmetry.com/nemoclaw)** · 🪿 **[Goose](https://clawmetry.com/runtimes/goose)** · ◈ **[Qwen Code](https://clawmetry.com/runtimes/qwen-code)**
 
-**On a paid plan:** ◆ **[Claude Code](https://clawmetry.com/runtimes/claude-code)** · **[Cursor](https://clawmetry.com/runtimes/cursor)** · 🐙 **[GitHub Copilot](https://clawmetry.com/runtimes/copilot)** · ⬡ **[Codex / ChatGPT Work](https://clawmetry.com/runtimes/codex)** · ♊ **[Gemini CLI](https://clawmetry.com/runtimes/gemini-cli)** · 💗 **[Lovable](https://clawmetry.com/runtimes/lovable)** · ⠕ **[Replit Agent](https://clawmetry.com/runtimes/replit)** · 🖇 **[Cline](https://clawmetry.com/runtimes/cline)** · 🙌 **[OpenHands](https://clawmetry.com/runtimes/openhands)** · 🧑‍💼 **[OpenWorker](https://clawmetry.com/runtimes/openworker)** · 🎭 **[Muse Code](https://clawmetry.com/runtimes/muse-code)** · 🏛️ **[OpenExecutive](https://clawmetry.com/runtimes/openexecutive)** · **[opencode](https://clawmetry.com/runtimes/opencode)** · **[Aider](https://clawmetry.com/runtimes/aider)** · 🔗 **[n8n](https://clawmetry.com/runtimes/n8n)** · 🅳 **[Devin](https://clawmetry.com/runtimes/devin)** · 🪐 **[Antigravity](https://clawmetry.com/runtimes/antigravity)** · **[Grok Build](https://clawmetry.com/runtimes/grok)** · 🤖 **[Grok Bot](https://clawmetry.com/runtimes/grok-bot)** · ⚡ **[Hermes](https://clawmetry.com/runtimes/hermes)** · **[Pi](https://clawmetry.com/runtimes/pi)** · **[Deep Agents](https://clawmetry.com/runtimes/deep-agents)** · 🌙 **[Kimi CLI](https://clawmetry.com/runtimes/kimi)** · 🐋 **[DeepSeek Harness](https://clawmetry.com/runtimes/deepseek-harness)** · 🦾 **[Exo](https://clawmetry.com/runtimes/exo)** · **[NanoClaw](https://clawmetry.com/runtimes/nanoclaw)** · **[PicoClaw](https://clawmetry.com/runtimes/picoclaw)** · **[QM](https://clawmetry.com/runtimes/qm)**
+**On a paid plan:** ◆ **[Claude Code](https://clawmetry.com/runtimes/claude-code)** · **[Cursor](https://clawmetry.com/runtimes/cursor)** · 🐙 **[GitHub Copilot](https://clawmetry.com/runtimes/copilot)** · ⬡ **[Codex / ChatGPT Work](https://clawmetry.com/runtimes/codex)** · ♊ **[Gemini CLI](https://clawmetry.com/runtimes/gemini-cli)** · 💗 **[Lovable](https://clawmetry.com/runtimes/lovable)** · ⠕ **[Replit Agent](https://clawmetry.com/runtimes/replit)** · 🖇 **[Cline](https://clawmetry.com/runtimes/cline)** · 🙌 **[OpenHands](https://clawmetry.com/runtimes/openhands)** · 🧑‍💼 **[OpenWorker](https://clawmetry.com/runtimes/openworker)** · 🎭 **[Muse Code](https://clawmetry.com/runtimes/muse-code)** · ✨ **[Muse](https://clawmetry.com/runtimes/muse)** · 🏛️ **[OpenExecutive](https://clawmetry.com/runtimes/openexecutive)** · **[opencode](https://clawmetry.com/runtimes/opencode)** · **[Aider](https://clawmetry.com/runtimes/aider)** · 🔗 **[n8n](https://clawmetry.com/runtimes/n8n)** · 🅳 **[Devin](https://clawmetry.com/runtimes/devin)** · 🪐 **[Antigravity](https://clawmetry.com/runtimes/antigravity)** · **[Grok Build](https://clawmetry.com/runtimes/grok)** · 🤖 **[Grok Bot](https://clawmetry.com/runtimes/grok-bot)** · ⚡ **[Hermes](https://clawmetry.com/runtimes/hermes)** · **[Pi](https://clawmetry.com/runtimes/pi)** · **[Deep Agents](https://clawmetry.com/runtimes/deep-agents)** · 🌙 **[Kimi CLI](https://clawmetry.com/runtimes/kimi)** · 🐋 **[DeepSeek Harness](https://clawmetry.com/runtimes/deepseek-harness)** · 🦾 **[Exo](https://clawmetry.com/runtimes/exo)** · **[NanoClaw](https://clawmetry.com/runtimes/nanoclaw)** · **[PicoClaw](https://clawmetry.com/runtimes/picoclaw)** · **[QM](https://clawmetry.com/runtimes/qm)**
 
 Every runtime gets the same dashboard. Run several at once and the header
 switcher re-scopes every tab to one of them.
@@ -124,7 +124,7 @@ Two questions worth answering before you trust any agent-comparison tool.
 A utilization percentage is only as honest as what it divides by. ClawMetry
 sizes the window per provider from [a table you can read and
 PR](clawmetry/context_windows.py), covering Anthropic, OpenAI, Google, xAI,
-DeepSeek, Kimi, Qwen, Mistral, Llama and GLM. It does not measure all 32
+DeepSeek, Kimi, Qwen, Mistral, Llama and GLM. It does not measure all 33
 runtimes with one vendor's ruler. That matters: a 300K GPT-5 turn scored
 against Anthropic's 200K reads ">100%, blown" when it is really at 75% of
 GPT-5's 400K. The same ruler hides a genuinely overflowed 130K DeepSeek turn
@@ -144,7 +144,7 @@ ClawMetry can only see compaction events on some runtimes. So
 
 | Path | Added to your agent | Default? |
 |---|---|---|
-| Session-file tailing (all 32 runtimes) | **0**. Separate process, no ClawMetry code in your agent | on |
+| Session-file tailing (all 33 runtimes) | **0**. Separate process, no ClawMetry code in your agent | on |
 | HTTP interceptor (`CLAWMETRY_INTERCEPT=1`) | **+0.44 ms** per LLM call, or 0.009% of a 5s call | off |
 | Pre-tool hook gate (warm cache) | **+44 ms** per gated tool call, over a 36 ms interpreter floor | off |
 | Enforcement proxy | **+9.7 ms** per LLM call | off |

@@ -256,12 +256,17 @@ def test_rank_is_dense_and_starts_at_zero(ent):
 
 
 def test_paid_tiers_unlock_all_paid_runtimes(ent):
-    """Open-core invariant: every paid tier unlocks the full paid-runtime
-    bundle. Pins :func:`tier_catalog_at` against the same invariant
+    """Open-core invariant: every paid tier unlocks the paid-runtime
+    bundle, except Starter which excludes the Pro-only runtimes (Muse).
+    Pins :func:`tier_catalog_at` against the same invariant
     :func:`tier_catalog` enforces."""
-    expected = sorted(ent.PAID_RUNTIMES)
     for row in ent.tier_catalog_at(ent.TIER_OSS):
         if row["unlocks_paid_runtimes"]:
+            expected = sorted(
+                ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES
+                if row["id"] == ent.TIER_CLOUD_STARTER
+                else ent.PAID_RUNTIMES
+            )
             assert row["runtimes"] == expected, row["id"]
         else:
             assert row["runtimes"] == [], row["id"]

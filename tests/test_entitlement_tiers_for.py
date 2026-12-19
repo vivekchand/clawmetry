@@ -182,7 +182,8 @@ def test_enterprise_feature_only_in_enterprise(ent):
 
 def test_paid_runtime_carriage(ent):
     # Every paid runtime is granted at every paid tier (trial, starter,
-    # cloud pro, self-hosted pro, enterprise).
+    # cloud pro, self-hosted pro, enterprise), except the Pro-only
+    # runtimes (Muse), which Starter does not carry.
     expected = {
         ent.TIER_TRIAL,
         ent.TIER_CLOUD_STARTER,
@@ -193,7 +194,12 @@ def test_paid_runtime_carriage(ent):
     for rt in ent.PAID_RUNTIMES:
         body = ent.tiers_for_runtime(rt)
         ids = {row["id"] for row in body["tiers"]}
-        assert ids == expected, rt
+        want = (
+            expected - {ent.TIER_CLOUD_STARTER}
+            if rt in ent.PRO_ONLY_RUNTIMES
+            else expected
+        )
+        assert ids == want, rt
 
 
 # ── purchasable flag ──────────────────────────────────────────────────────

@@ -184,13 +184,17 @@ def test_tier_catalog_runtimes_are_paid_only_no_free_leakage(ent):
 
 
 def test_tier_catalog_paid_tiers_unlock_all_paid_runtimes(ent):
-    """Open-core invariant: every paid tier unlocks the full paid-runtime
-    bundle (all paid runtimes ship together via the Starter ``multi_runtime``
-    grant). Pins this against the ``unlocks_paid_runtimes`` flag so the two
+    """Open-core invariant: every paid tier unlocks the paid-runtime
+    bundle, except Starter which excludes the Pro-only runtimes (Muse).
+    Pins this against the ``unlocks_paid_runtimes`` flag so the two
     columns can never drift."""
-    expected = sorted(ent.PAID_RUNTIMES)
     for row in ent.tier_catalog():
         if row["unlocks_paid_runtimes"]:
+            expected = sorted(
+                ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES
+                if row["id"] == ent.TIER_CLOUD_STARTER
+                else ent.PAID_RUNTIMES
+            )
             assert row["runtimes"] == expected, row["id"]
         else:
             assert row["runtimes"] == [], row["id"]

@@ -98,17 +98,18 @@ def test_starter_unlocks_paid_runtimes_and_starter_features(ent):
     # Previous purchasable below Starter (rank 1) is OSS (rank 0).
     assert body["previous_tier"] == ent.TIER_OSS
     assert set(body["features"]) == set(ent.STARTER_FEATURES)
-    # Every paid runtime first becomes available at Starter.
-    assert set(body["runtimes"]) == set(ent.PAID_RUNTIMES)
+    # Every paid runtime except the Pro-only ones first appears at Starter.
+    assert set(body["runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
-def test_pro_unlocks_pro_only_features_no_new_runtimes(ent):
+def test_pro_unlocks_pro_only_features_and_runtimes(ent):
     body = ent.tier_unlocks(ent.TIER_CLOUD_PRO)
     # Previous purchasable below Pro (rank 2) is Starter (rank 1).
     assert body["previous_tier"] == ent.TIER_CLOUD_STARTER
     assert set(body["features"]) == set(ent.PRO_ONLY_FEATURES)
-    # All paid runtimes already unlocked at Starter -- no marginal here.
-    assert body["runtimes"] == []
+    # Pro also unlocks the Pro-only runtimes (Muse).
+    assert set(body["runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_self_hosted_pro_mirrors_cloud_pro(ent):
@@ -117,7 +118,7 @@ def test_self_hosted_pro_mirrors_cloud_pro(ent):
     body = ent.tier_unlocks(ent.TIER_PRO)
     assert body["previous_tier"] == ent.TIER_CLOUD_STARTER
     assert set(body["features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert body["runtimes"] == []
+    assert set(body["runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_enterprise_unlocks_enterprise_features(ent):
@@ -219,7 +220,7 @@ def test_api_returns_marginal_for_pro(client, ent):
     assert body["tier"] == ent.TIER_CLOUD_PRO
     assert body["previous_tier"] == ent.TIER_CLOUD_STARTER
     assert set(body["features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert body["runtimes"] == []
+    assert set(body["runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_api_returns_marginal_for_starter(client, ent):
@@ -227,7 +228,8 @@ def test_api_returns_marginal_for_starter(client, ent):
     assert rv.status_code == 200
     body = rv.get_json()
     assert body["previous_tier"] == ent.TIER_OSS
-    assert set(body["runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(body["runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_api_missing_tier_is_400(client):

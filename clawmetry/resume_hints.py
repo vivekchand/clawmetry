@@ -171,6 +171,12 @@ _HINTS: Dict[str, Dict[str, str]] = {
                 "argument starts a new one in the current workspace.",
         "source": "clawmetry adapter: MSP session/resume over `muse serve`",
     },
+    "muse": {
+        "command": "",
+        "note": "Muse has no resume command. Reopen the conversation in "
+                "the Muse app or the channel it started in.",
+        "source": "clawmetry-pro adapter: local session transcripts, observe-only",
+    },
     "openexecutive": {
         "command": "",
         "note": "OpenExecutive has no resume command. Reopen the conversation "

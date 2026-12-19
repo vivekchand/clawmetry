@@ -159,7 +159,8 @@ def test_oss_row_loses_starter_grant(ent):
     oss = rows[ent.TIER_OSS]
     assert oss["next_tier"] == ent.TIER_CLOUD_STARTER
     assert set(oss["lost_features"]) == set(ent.STARTER_FEATURES)
-    assert set(oss["lost_runtimes"]) == set(ent.PAID_RUNTIMES)
+    assert set(oss["lost_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_starter_row_loses_pro_only_features(ent):
@@ -167,7 +168,7 @@ def test_starter_row_loses_pro_only_features(ent):
     starter = rows[ent.TIER_CLOUD_STARTER]
     assert starter["next_tier"] == ent.TIER_CLOUD_PRO
     assert set(starter["lost_features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert starter["lost_runtimes"] == []
+    assert set(starter["lost_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_pro_rows_lose_enterprise_features(ent):

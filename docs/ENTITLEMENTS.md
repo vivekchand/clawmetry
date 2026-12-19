@@ -110,11 +110,14 @@ below live here so the free UI can render locked rows with an accurate
 `claude_code`, `codex`, `cursor`, `aider`, `opencode`,
 `hermes`, `picoclaw`, `nanoclaw`, `pi`, `deepagents`,
 `n8n`, `antigravity`, `copilot`, `grok`, `grok_bot`, `qm`, `deepseek_harness`, `exo`,
-`kimi`, `devin`, `gemini_cli`, `cline`, `openhands`, `openworker`, `lovable`, `openexecutive`, `opendots`.
+`kimi`, `devin`, `gemini_cli`, `cline`, `openhands`, `openworker`, `lovable`,
+`replit`, `muse_code`, `openexecutive`, `muse`.
 
-OpenDots support covers local conversation metadata, scheduled work and call
-receipts. Normal chat messages live in CopilotKit Intelligence; model usage, cost
-and reasoning are unavailable from its local workspace database.
+`muse` (the Muse personal agent, distinct from `muse_code`) is Pro-only:
+it is also in `entitlements.PRO_ONLY_RUNTIMES`, so Starter does not unlock
+it and trial, Pro and Enterprise do. Its adapter ships in clawmetry-pro
+like every other paid runtime; this repo carries only the catalogue entry,
+the loader spec and the UI wiring.
 
 **Additional features**, split across three tiers:
 
@@ -126,11 +129,14 @@ and reasoning are unavailable from its local workspace database.
 
 `audit_logs` and `rbac` moved from Enterprise to Pro on 2026-08-25. Pro was
 sold as "the governance layer" while every governance primitive sat in
-Enterprise. `audit_logs` moved with a working surface behind it (append-only
-hash chain, real producers, `/api/audit-log`, the Security-tab feed). `rbac`
-has **no implementation yet** and is deliberately not advertised on the
-pricing page: there is no principal to attach a role to until agent identity
-ships. Ship the capability, then the claim.
+Enterprise. `audit_logs` moved with a working surface behind it (the
+append-only store, real producers, `/api/audit-log`,
+`/api/audit-log/export` in JSONL or CSV, the Security-tab feed). `rbac`
+has only the role-check half implemented (`clawmetry/rbac.py`): when an
+upstream auth layer names a principal, the audit routes require the admin
+or owner role. There is no human account system to attach roles to yet,
+so RBAC is deliberately not advertised on the pricing page as a
+standalone capability. Ship the identity, then the claim.
 
 Display labels for every feature live in `entitlements.FEATURE_LABELS`.
 

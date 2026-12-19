@@ -53,7 +53,7 @@ _STATES = frozenset({ON_DISK, DERIVED, UNAVAILABLE, UNKNOWN, PARTIAL})
 
 # Signals a surface can ask about. Deliberately short: these are the three the
 # broken-looking panels actually depend on. Adding a fourth means being able to
-# answer it for all 32 runtimes, which is the bar that keeps this table true.
+# answer it for all 33 runtimes, which is the bar that keeps this table true.
 SIGNALS = ("tokens", "cost", "model")
 
 
@@ -130,6 +130,7 @@ RUNTIME_RECORDS: dict[str, dict] = {
     "codex": _e(
         ON_DISK, DERIVED, ON_DISK,
         "token usage",
+        doc_label="Codex",
         note="Codex records token usage but no dollar figure. ClawMetry "
              "prices those tokens at published rates, so cost is an "
              "API-equivalent estimate rather than a vendor invoice.",
@@ -276,6 +277,14 @@ RUNTIME_RECORDS: dict[str, dict] = {
              "pricing table. Its specialist agents call the provider directly "
              "and write no usage row, so their tokens and dollars are not on "
              "disk. A session total is a floor, not the full bill.",
+    ),
+    "muse": _e(
+        UNAVAILABLE, UNAVAILABLE, UNAVAILABLE,
+        "No token counts, model ids or cost in the local transcripts",
+        note="Muse transcripts carry messages, tool calls and compaction "
+             "checkpoints, but no per-call token counts, model ids or cost "
+             "ClawMetry can read, so spend surfaces say not recorded rather "
+             "than showing a zero.",
     ),
     "lovable": _e(
         UNAVAILABLE, UNAVAILABLE, UNAVAILABLE,

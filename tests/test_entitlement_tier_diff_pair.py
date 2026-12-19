@@ -172,13 +172,13 @@ def test_cloud_pro_to_enterprise_unlocks_only_enterprise_extras(ent):
     assert body["lost_features"] == []
 
 
-def test_oss_to_starter_does_not_unlock_paid_runtimes(ent):
-    # Starter is a paid tier but the runtime grant is on/off across all paid
-    # tiers, not graded -- so any move from rank-0 to a paid tier flips on the
-    # full paid-runtime catalog.
+def test_oss_to_starter_unlocks_paid_runtimes_except_pro_only(ent):
+    # Starter flips on the paid-runtime catalog except the Pro-only
+    # runtimes (Muse), which first unlock at Pro.
     body = ent.tier_diff(ent.TIER_OSS, ent.TIER_CLOUD_STARTER)
     added = set(body["added_runtimes"])
-    assert ent.PAID_RUNTIMES <= added
+    assert (ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES) <= added
+    assert ent.PRO_ONLY_RUNTIMES.isdisjoint(added)
     # Free runtimes are already on at both endpoints, so they are NOT added.
     assert ent.FREE_RUNTIMES.isdisjoint(added)
 

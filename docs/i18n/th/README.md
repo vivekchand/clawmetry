@@ -15,7 +15,7 @@
 อ่านไฟล์เซสชันที่เอเจนต์โค้ดของคุณเขียนขึ้นอยู่แล้ว และนำไทม์ไลน์
 การเรียกใช้ tool และข้อมูลโทเค็นกับต้นทุนที่ runtime เปิดเผยออกมา มารวมไว้ในมุมมองเดียว — เพื่อให้คุณแยกแยะได้ว่างานที่รันไปนาน ๆ นั้นกำลังทำงานได้ผลอยู่ หรือกำลังติดอยู่กับที่
 
-ใช้งานได้กับ **32 AI agent runtimes** — Claude Code, OpenAI Codex, Hermes, OpenClaw และอีก 28 ตัว แดชบอร์ดเดียวสำหรับฟลีตเอเจนต์ทั้งหมดของคุณ ([รายการทั้งหมด](SUPPORTED_RUNTIMES.txt) สร้างขึ้นจากแคตาล็อก)
+ใช้งานได้กับ **33 AI agent runtimes** — Claude Code, OpenAI Codex, Hermes, OpenClaw และอีก 28 ตัว แดชบอร์ดเดียวสำหรับฟลีตเอเจนต์ทั้งหมดของคุณ ([รายการทั้งหมด](SUPPORTED_RUNTIMES.txt) สร้างขึ้นจากแคตาล็อก)
 
 > 🌐 **อ่านเวอร์ชันภาษาอื่น:** [English](README.md) · [简体中文](docs/i18n/zh-CN/README.md) · [日本語](docs/i18n/ja/README.md) · [한국어](docs/i18n/ko/README.md) · [Español](docs/i18n/es/README.md) · [Português (BR)](docs/i18n/pt-BR/README.md) · [Français](docs/i18n/fr/README.md) · [Deutsch](docs/i18n/de/README.md) · [हिन्दी](docs/i18n/hi/README.md) · [العربية](docs/i18n/ar/README.md) · [Русский](docs/i18n/ru/README.md) · [เพิ่มเติม →](docs/i18n/)
 
@@ -46,7 +46,7 @@ pip install clawmetry && clawmetry
 ปิดกั้นมันได้ ([การควบคุมแบบใดที่ใช้งานได้จริง แยกตาม runtime](docs/APPROVALS.md))
 
 
-## ใช้งานได้กับ 32 agent runtimes
+## ใช้งานได้กับ 33 agent runtimes
 
 **ใช้ได้ฟรีในแอปโอเพนซอร์ส:** 🦞 **[OpenClaw](https://clawmetry.com/runtimes/openclaw)** · 🟩 **[NVIDIA NemoClaw](https://clawmetry.com/nemoclaw)** · 🪿 **[Goose](https://clawmetry.com/runtimes/goose)** · ◈ **[Qwen Code](https://clawmetry.com/runtimes/qwen-code)**
 

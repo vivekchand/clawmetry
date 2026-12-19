@@ -218,6 +218,12 @@ RUNTIME_PROBES: tuple = (
     # (EPISODIC_DB_PATH, default ./episodic_memory.db): packages/core/ in a
     # clone under `make dev`, /data/ inside the Docker image. There is no
     # fixed home, so the probe globs the clone locations the adapter scans.
+    # Muse personal agent: local session transcripts under
+    # ~/agents/agent-*/sessions/*.jsonl (override CLAWMETRY_MUSE_AGENTS_DIR).
+    # Distinct from muse_code above (Meta's terminal coding agent).
+    RuntimeProbe("muse", "Muse",
+                 ("~/agents/agent-*/sessions/*.jsonl",),
+                 env="CLAWMETRY_MUSE_AGENTS_DIR"),
     RuntimeProbe("openexecutive", "OpenExecutive",
                  ("~/*/packages/core/episodic_memory.db",
                   "~/projects/*/packages/core/episodic_memory.db",

@@ -132,7 +132,6 @@ def test_oss_and_cloud_free_carry_no_paid_features_or_runtimes(ent):
 
 def test_paid_tier_carries_all_paid_runtimes(ent):
     for tier in (
-        ent.TIER_CLOUD_STARTER,
         ent.TIER_TRIAL,
         ent.TIER_CLOUD_PRO,
         ent.TIER_PRO,
@@ -140,8 +139,12 @@ def test_paid_tier_carries_all_paid_runtimes(ent):
     ):
         spec = ent.tier_spec(tier)
         assert set(spec["runtimes"]) == set(ent.PAID_RUNTIMES), tier
-        # alphabetised so the UI render order is deterministic
-        assert spec["runtimes"] == sorted(spec["runtimes"]), tier
+    # Starter carries every paid runtime except the Pro-only ones (Muse).
+    spec = ent.tier_spec(ent.TIER_CLOUD_STARTER)
+    assert set(spec["runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
+    # alphabetised so the UI render order is deterministic
+    assert spec["runtimes"] == sorted(spec["runtimes"])
 
 
 # ── per-tier feature carriage ────────────────────────────────────────────

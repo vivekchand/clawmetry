@@ -216,9 +216,9 @@ def test_starter_row_anchored_on_oss(ent):
     starter = rows[ent.TIER_CLOUD_STARTER]
     assert starter["from"] == ent.TIER_OSS
     assert starter["direction"] == "upgrade"
-    # Starter first unlocks the paid runtimes (the entire PAID_RUNTIMES
-    # set lights up at rank 1 since OSS / Cloud Free have none of them).
-    assert set(starter["added_runtimes"]) == set(ent.PAID_RUNTIMES)
+    # Starter first unlocks the paid runtimes except the Pro-only ones.
+    assert set(starter["added_runtimes"]) == set(
+        ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
 
 
 def test_pro_row_anchored_on_starter(ent):
@@ -227,7 +227,7 @@ def test_pro_row_anchored_on_starter(ent):
     assert pro["from"] == ent.TIER_CLOUD_STARTER
     assert pro["direction"] == "upgrade"
     assert set(pro["added_features"]) == set(ent.PRO_ONLY_FEATURES)
-    assert pro["added_runtimes"] == []
+    assert set(pro["added_runtimes"]) == set(ent.PRO_ONLY_RUNTIMES)
 
 
 def test_enterprise_row_anchored_on_pro(ent):
