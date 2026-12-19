@@ -38,7 +38,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from clawmetry import otel_export_cursor as _cursor
 from clawmetry import url_guard as _url_guard
@@ -80,8 +80,6 @@ _stats_lock = threading.Lock()
 # Read position per destination. The initial backfill boundary stays in
 # memory until a page advances the durable cursor.
 _positions: dict[str, tuple] = {}
-# Consecutive permanent refusals of the page at the cursor, per destination.
-_refusals: dict[str, int] = {}
 _watermark_lock = threading.Lock()
 
 
@@ -342,6 +340,15 @@ class _PageRefused(RuntimeError):
     """The collector answered a page with a status that will not change."""
 
 
+class _RefusedPage(NamedTuple):
+    end: tuple[int, str]
+    size: int
+    attempts: int
+
+
+_refusals: dict[str, _RefusedPage] = {}
+
+
 def _cursor_key(scope: str, endpoint: str) -> str:
     """One position per destination per store file (a sample store or another
     ``CLAWMETRY_LOCAL_STORE_PATH`` must not move the real store's cursor)."""
@@ -475,6 +482,8 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
     cursor_key = _cursor_key(scope, endpoint)
     with _watermark_lock:
         position = _positions.get(cursor_key)
+        # Only another permanent refusal on this tick continues the streak.
+        retry = _refusals.pop(cursor_key, None)
     if position is None:
         position = _cursor.load(cursor_key) or _first_position()
         # An empty poll or a failed first POST must retry from the same
@@ -492,9 +501,12 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
     pending = False
     budget = _max_pages()
     for page_no in range(budget):
+        # A short page can grow between attempts. Keep later arrivals out
+        # of the batch that may be skipped on its third refusal.
+        limit = retry.size if retry else _PAGE_SIZE
         raw_events = store.query_events_ingest_page(
             after_created_at=position[0], after_id=position[1],
-            limit=_PAGE_SIZE, settle_ms=_SETTLE_MS,
+            limit=limit, settle_ms=_SETTLE_MS,
         )
         if raw_events is None:
             events = []
@@ -521,13 +533,13 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
             try:
                 _post(endpoint, headers, spans)
             except _PageRefused as exc:
-                # Retried on later ticks first: a misconfigured collector
-                # should not cost data. After that the page is given up, and
-                # counted, so one page cannot stop everything behind it.
-                with _watermark_lock:
-                    refusals = _refusals.get(cursor_key, 0) + 1
-                    _refusals[cursor_key] = refusals
+                # Retention can replace rows even when the cursor has not moved.
+                refusals = 1
+                if retry and retry.end == following and retry.size == len(events):
+                    refusals += retry.attempts
                 if refusals < _REJECT_AFTER:
+                    with _watermark_lock:
+                        _refusals[cursor_key] = _RefusedPage(following, len(events), refusals)
                     with _stats_lock:
                         _stats["backlog_pending"] = True
                     raise
@@ -542,8 +554,7 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
                     _stats["backlog_pending"] = True
                 raise
             sent += len(spans)
-        with _watermark_lock:
-            _refusals.pop(cursor_key, None)
+        retry = None
         position = following
         with _watermark_lock:
             _positions[cursor_key] = position
@@ -553,7 +564,7 @@ def _flush_once(endpoint: str, headers: dict, scope: str = "env") -> int:
                 _stats["events_exported"] += len(events)
             _stats["cursor_created_at"] = position[0]
             _stats["cursor_saved"] = saved
-        if len(events) < _PAGE_SIZE:
+        if len(events) < limit:
             break
         pending = page_no == budget - 1
     with _stats_lock:
