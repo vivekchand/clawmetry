@@ -696,3 +696,196 @@ def test_failed_native_cursor_stamp_does_not_publish_an_unacknowledged_append(op
         assert _ids(out / f"{SID}.jsonl") == ["ev-0"]
     finally:
         actual.close()
+
+
+def test_connect_and_sync_handle_uri_special_chars_in_path(tmp_path, monkeypatch):
+    oc = tmp_path / "profile#1%20work" / ".openclaw"
+    (oc / "agents" / "main" / "sessions").mkdir(parents=True)
+    db = ocs.agent_db_path(oc)
+    db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    conn.executescript(_SCHEMA)
+    conn.execute("INSERT INTO session_nodes VALUES (?,?,?)", (
+        "agent:main:main", SID, json.dumps({"sessionId": SID})))
+    conn.execute("INSERT INTO session_windows VALUES (?,?,?,?,?,?,?,?,?,?)", (
+        SID, "agent:main:main", 1, 2, 2, "done", "direct", "openai", "gpt-6-astra", "Hi"))
+    conn.commit()
+    conn.close()
+    _add_events(db, [_event(0)])
+    monkeypatch.setattr(ocs, "mirror_root", lambda: tmp_path / "mirror_uri")
+    monkeypatch.setenv("CLAWMETRY_OPENCLAW_DIR", str(oc))
+    ocs._fingerprints.clear()
+
+    out = ocs.sync_mirror(oc, {})
+    assert out is not None
+    assert _ids(Path(out) / f"{SID}.jsonl") == ["ev-0"]
+
+
+def test_mirror_handles_missing_identities_table_blob_event_json_and_corrupt_zstd(
+    openclaw_home, monkeypatch
+):
+    db = ocs.agent_db_path(openclaw_home)
+    con = sqlite3.connect(db)
+    con.execute("DROP TABLE transcript_event_identities")
+    con.execute(
+        "INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES(?,0,?,0)",
+        (SID, json.dumps(_event(0))),
+    )
+    con.execute(
+        "INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES(?,1,?,0)",
+        (SID, b"{not valid json"),
+    )
+    con.execute(
+        "INSERT INTO transcript_events(session_id,seq,event_zstd,created_at) VALUES(?,2,?,0)",
+        (SID, b"\x28\xb5\x2f\xfdcorrupt"),
+    )
+    con.execute(
+        "INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES(?,3,?,0)",
+        (SID, json.dumps(_event(3, "assistant"))),
+    )
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(
+        ocs, "_zstd_decompress",
+        lambda blob: (_ for _ in ()).throw(OSError("corrupt zstd frame")),
+    )
+    state = {}
+    out = ocs.sync_mirror(openclaw_home, state)
+    assert out is not None
+    rows = _lines(Path(out) / f"{SID}.jsonl")
+    assert [r["id"] for r in rows if "id" in r] == ["ev-0", "ev-3"]
+    withheld = [r for r in rows if r.get("type") == "clawmetry.source.withheld"]
+    assert len(withheld) == 2
+    assert all(
+        r["clawmetry.source_coverage"]["reason"] == "native_record_could_not_be_parsed"
+        for r in withheld
+    )
+
+
+def test_trajectory_mirror_filters_exact_context_compiled_type_and_handles_blob(openclaw_home):
+    db = ocs.agent_db_path(openclaw_home)
+    con = sqlite3.connect(db)
+    con.execute(
+        "INSERT INTO trajectory_runtime_events VALUES (?,?,?,?,0)",
+        (SID, 2, "r1", json.dumps({
+            "type": "session.note",
+            "sessionId": SID,
+            "text": 'mentioned "context.compiled" in prose',
+        })),
+    )
+    con.execute(
+        "INSERT INTO trajectory_runtime_events VALUES (?,?,?,?,0)",
+        (SID, 3, "r1", json.dumps({
+            "type": "context.compiled",
+            "sessionId": SID,
+            "seq": 2,
+            "ts": "2026-10-01T22:25:00Z",
+        }).encode("utf-8")),
+    )
+    con.commit()
+    con.close()
+
+    out = Path(ocs.sync_mirror(openclaw_home, {}))
+    traj = _lines(out / f"{SID}.trajectory.jsonl")
+    assert [t["type"] for t in traj] == ["context.compiled", "context.compiled"]
+    assert [t["seq"] for t in traj] == [1, 3]
+
+
+def test_write_index_skips_unsafe_sids_null_keys_and_handles_missing_index_tables(
+    tmp_path, monkeypatch
+):
+    oc = tmp_path / "unsafe_idx" / ".openclaw"
+    (oc / "agents" / "main" / "sessions").mkdir(parents=True)
+    db = ocs.agent_db_path(oc)
+    db.parent.mkdir(parents=True)
+    con = sqlite3.connect(db)
+    con.executescript("""
+    CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, entry_json TEXT);
+    CREATE TABLE session_windows (session_id TEXT PRIMARY KEY, session_key TEXT,
+      created_at INTEGER, updated_at INTEGER, transcript_updated_at INTEGER,
+      status TEXT, chat_type TEXT, model_provider TEXT, model TEXT, display_name TEXT);
+    CREATE TABLE transcript_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+      event_json TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq));
+    """)
+    con.execute("INSERT INTO session_nodes VALUES (?,?,?)", (
+        "agent:main:main", SID, json.dumps({"sessionId": SID})))
+    con.execute("INSERT INTO session_nodes VALUES (?,?,?)", (
+        "agent:main:bad", "../escape", json.dumps({"sessionId": "../escape"})))
+    con.execute("INSERT INTO session_nodes VALUES (?,?,?)", (
+        None, SID, json.dumps({"sessionId": SID})))
+    con.execute("INSERT INTO session_nodes VALUES (?,?,?)", (
+        b"blob-key", SID, json.dumps({"sessionId": SID})))
+    con.execute("INSERT INTO session_windows(session_id, session_key) VALUES (?,?)", (
+        SID, "agent:main:main"))
+    con.execute(
+        "INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES(?,0,?,0)",
+        (SID, json.dumps(_event(0))),
+    )
+    con.commit()
+    con.close()
+    monkeypatch.setattr(ocs, "mirror_root", lambda: tmp_path / "mirror_unsafe")
+    monkeypatch.setenv("CLAWMETRY_OPENCLAW_DIR", str(oc))
+    ocs._fingerprints.clear()
+
+    out = ocs.sync_mirror(oc, {})
+    assert out is not None
+    idx = json.loads((Path(out) / "sessions.json").read_text(encoding="utf-8"))
+    assert list(idx.keys()) == ["agent:main:main"]
+    assert idx["agent:main:main"]["sessionId"] == SID
+
+    oc_min = tmp_path / "minimal" / ".openclaw"
+    (oc_min / "agents" / "main" / "sessions").mkdir(parents=True)
+    db_min = ocs.agent_db_path(oc_min)
+    db_min.parent.mkdir(parents=True)
+    con = sqlite3.connect(db_min)
+    con.execute("""
+    CREATE TABLE transcript_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+      event_json TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq))
+    """)
+    con.execute(
+        "INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES(?,0,?,0)",
+        (SID, json.dumps(_event(0))),
+    )
+    con.commit()
+    con.close()
+    out_min = ocs.sync_mirror(oc_min, {})
+    assert out_min is not None
+    assert _ids(Path(out_min) / f"{SID}.jsonl") == ["ev-0"]
+
+
+def test_sync_mirror_recovers_corrupt_state_rejects_unsafe_agent_id_and_scopes_fingerprints(
+    openclaw_home, tmp_path, monkeypatch
+):
+    db = ocs.agent_db_path(openclaw_home)
+    _add_events(db, [_event(0)])
+
+    for bad_agent in ("", ".", "..", "../escape", "a/b", "a\\b", "a\x00b"):
+        assert ocs.has_transcript_store(openclaw_home, bad_agent) is False
+        assert ocs.sync_mirror(openclaw_home, {}, agent_id=bad_agent) is None
+
+    corrupt_state = {
+        ocs._STATE_KEY: "corrupt",
+        "openclaw_sqlite_source_generation": "corrupt",
+        "openclaw_sqlite_session_turn": 123,
+        "openclaw_mirror_index_turn": "bad",
+        "openclaw_mirror_index": [],
+    }
+    out = ocs.sync_mirror(openclaw_home, corrupt_state)
+    assert out is not None
+    assert _ids(Path(out) / f"{SID}.jsonl") == ["ev-0"]
+
+    key = str(db.resolve())
+    bad_cursor_state = {
+        ocs._STATE_KEY: {key: {SID: {"seq": True, "tseq": "bad", "generation": "oops", "stream_turn": "x"}}},
+    }
+    ocs._fingerprints.clear()
+    out2 = ocs.sync_mirror(openclaw_home, bad_cursor_state)
+    assert out2 is not None
+    assert _ids(Path(out2) / f"{SID}.jsonl") == ["ev-0"]
+
+    monkeypatch.setattr(ocs, "mirror_root", lambda: tmp_path / "mirror_second_root")
+    out3 = ocs.sync_mirror(openclaw_home, {})
+    assert out3 is not None
+    assert (Path(out3) / "sessions.json").is_file()
+    assert _ids(Path(out3) / f"{SID}.jsonl") == ["ev-0"]
