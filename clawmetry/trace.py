@@ -118,11 +118,15 @@ def _rejected_spans(result: Any) -> Optional[int]:
         return None
 
 
-def _reset_stack(token: Any) -> None:
+def _reset_stack(token: Any, closing: Optional["_Span"] = None) -> None:
     try:
         _span_stack.reset(token)
     except ValueError:
-        pass
+        # A generator may resume in another task, where the original token
+        # is invalid. Pop only the span that is actually leaving this stack.
+        stack = _current_stack()
+        if closing is not None and stack and stack[-1] is closing:
+            _span_stack.set(stack[:-1])
 
 
 def _post_batch(spans: list) -> bool:
@@ -397,7 +401,7 @@ def span(
         sp.set("error.type", type(exc).__name__)
         raise
     finally:
-        _reset_stack(token)
+        _reset_stack(token, closing=sp)
         _enqueue(sp._to_otlp())
 
 
@@ -473,13 +477,14 @@ def trace(func: Any) -> Any:
             trace_id = stack[-1]._trace_id if stack else _rand_hex(16)
             sp = _Span(span_name, trace_id=trace_id, parent_span_id=parent_span_id)
             agen = func(*args, **kwargs)
+            # A nested span can stay open while the caller consumes an item.
+            resume_stack = stack + (sp,)
             sent: Any = None
             pending_exc: Optional[BaseException] = None
             started = False
             try:
                 while True:
-                    cur = _current_stack()
-                    tok = _span_stack.set(cur + (sp,))
+                    tok = _span_stack.set(resume_stack)
                     try:
                         if pending_exc is not None:
                             exc_to_throw = pending_exc
@@ -493,12 +498,12 @@ def trace(func: Any) -> Any:
                     except StopAsyncIteration:
                         return
                     finally:
+                        resume_stack = _current_stack()
                         _reset_stack(tok)
                     try:
                         sent = yield item
                     except GeneratorExit:
-                        cur = _current_stack()
-                        tok = _span_stack.set(cur + (sp,))
+                        tok = _span_stack.set(resume_stack)
                         try:
                             await agen.aclose()
                         finally:
@@ -525,13 +530,14 @@ def trace(func: Any) -> Any:
             trace_id = stack[-1]._trace_id if stack else _rand_hex(16)
             sp = _Span(span_name, trace_id=trace_id, parent_span_id=parent_span_id)
             gen = func(*args, **kwargs)
+            # A nested span can stay open while the caller consumes an item.
+            resume_stack = stack + (sp,)
             sent: Any = None
             pending_exc: Optional[BaseException] = None
             started = False
             try:
                 while True:
-                    cur = _current_stack()
-                    tok = _span_stack.set(cur + (sp,))
+                    tok = _span_stack.set(resume_stack)
                     try:
                         if pending_exc is not None:
                             exc_to_throw = pending_exc
@@ -545,12 +551,12 @@ def trace(func: Any) -> Any:
                     except StopIteration as stop:
                         return stop.value
                     finally:
+                        resume_stack = _current_stack()
                         _reset_stack(tok)
                     try:
                         sent = yield item
                     except GeneratorExit:
-                        cur = _current_stack()
-                        tok = _span_stack.set(cur + (sp,))
+                        tok = _span_stack.set(resume_stack)
                         try:
                             gen.close()
                         finally:

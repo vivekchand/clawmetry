@@ -341,6 +341,65 @@ def test_trace_decorator_handles_sync_and_async_generators_without_stack_leak(tr
     assert any(a["key"] == "error.type" and a["value"]["stringValue"] == "ValueError" for a in aroot[1]["attributes"])
 
 
+@pytest.mark.parametrize("close", [False, True])
+def test_sync_generator_keeps_open_span_across_yield(tracer, close):
+    @tracer.trace
+    def stream():
+        with tracer.span("read"):
+            try:
+                value = yield "chunk"
+            finally:
+                tracer.tool_call("cleanup")
+        tracer.tool_call("done")
+        return value
+
+    gen = stream()
+    assert next(gen) == "chunk"
+    with tracer.span("consumer"):
+        if close:
+            gen.close()
+        else:
+            with pytest.raises(StopIteration) as stop:
+                gen.send(42)
+            assert stop.value.value == 42
+        tracer.tool_call("outside")
+
+    spans = {s["name"]: s for s in queued(tracer)}
+    assert spans["cleanup"]["parentSpanId"] == spans["read"]["spanId"]
+    assert spans["outside"]["parentSpanId"] == spans["consumer"]["spanId"]
+    if not close:
+        assert spans["done"]["parentSpanId"] == spans[stream.__qualname__]["spanId"]
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_async_generator_resumes_open_span_in_another_task(tracer, close):
+    @tracer.trace
+    async def stream():
+        with tracer.span("read"):
+            try:
+                yield "chunk"
+            finally:
+                tracer.tool_call("cleanup")
+        tracer.tool_call("done")
+
+    async def consume():
+        gen = stream()
+        assert await gen.__anext__() == "chunk"
+        if close:
+            await asyncio.create_task(gen.aclose())
+        else:
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.create_task(gen.__anext__())
+        tracer.tool_call("outside")
+
+    asyncio.run(consume())
+    spans = {s["name"]: s for s in queued(tracer)}
+    assert spans["cleanup"]["parentSpanId"] == spans["read"]["spanId"]
+    assert "parentSpanId" not in spans["outside"]
+    if not close:
+        assert spans["done"]["parentSpanId"] == spans[stream.__qualname__]["spanId"]
+
+
 def test_trace_decorator_handles_partial_and_callable_objects(tracer):
     import functools
 
