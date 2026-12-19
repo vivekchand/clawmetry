@@ -314,11 +314,11 @@ class _Span:
         self._parent_span_id = parent_span_id
         self._start_ns = _now_ns()
         self._start_mono_ns = time.monotonic_ns()
-        self._attrs: list = []
+        self._attrs: dict[str, dict] = {}
         self._error = False
         if model:
-            self._attrs.append(_otlp_attr("gen_ai.operation.name", "chat"))
-            self._attrs.append(_otlp_attr("gen_ai.request.model", model))
+            self.set("gen_ai.operation.name", "chat")
+            self.set("gen_ai.request.model", model)
 
     # ── Attribute helpers ─────────────────────────────────────────────────
 
@@ -328,16 +328,17 @@ class _Span:
         input: Optional[int] = None,
         output: Optional[int] = None,
     ) -> "_Span":
-        """Record token counts.  Returns *self* for chaining."""
+        """Update the supplied token counts. Omitted counts stay unchanged."""
         if isinstance(input, int) and not isinstance(input, bool) and input >= 0:
-            self._attrs.append(_otlp_attr("gen_ai.usage.input_tokens", input))
+            self.set("gen_ai.usage.input_tokens", input)
         if isinstance(output, int) and not isinstance(output, bool) and output >= 0:
-            self._attrs.append(_otlp_attr("gen_ai.usage.output_tokens", output))
+            self.set("gen_ai.usage.output_tokens", output)
         return self
 
     def set(self, key: str, value: Any) -> "_Span":
-        """Attach a custom span attribute.  Returns *self* for chaining."""
-        self._attrs.append(_otlp_attr(key, value))
+        """Set or replace one attribute. Returns *self* for chaining."""
+        if isinstance(key, str):
+            self._attrs[key] = _otlp_attr(key, value)
         return self
 
     # ── OTLP serialisation ────────────────────────────────────────────────
@@ -351,7 +352,7 @@ class _Span:
             "kind": 1,  # SPAN_KIND_INTERNAL
             "startTimeUnixNano": str(self._start_ns),
             "endTimeUnixNano": str(end_ns),
-            "attributes": self._attrs,
+            "attributes": list(self._attrs.values()),
             "status": {"code": 2 if self._error else 1},
         }
         if self._parent_span_id:
@@ -427,7 +428,7 @@ def tool_call(
     trace_id = stack[-1]._trace_id if stack else _rand_hex(16)
 
     sp = _Span(name, trace_id=trace_id, parent_span_id=parent_span_id)
-    sp._attrs.append(_otlp_attr("gen_ai.operation.name", "execute_tool"))
+    sp.set("gen_ai.operation.name", "execute_tool")
     sp.set("gen_ai.tool.name", name)
     if input is not None:
         try:
@@ -438,10 +439,10 @@ def tool_call(
             except Exception:
                 serialized = None
         if serialized is not None:
-            sp._attrs.append(_otlp_attr("gen_ai.tool.input", serialized))
+            sp.set("gen_ai.tool.input", serialized)
     if output is not None:
         try:
-            sp._attrs.append(_otlp_attr("gen_ai.tool.output", str(output)[:4096]))
+            sp.set("gen_ai.tool.output", str(output)[:4096])
         except Exception:
             pass
     if error is not None:
