@@ -77,6 +77,7 @@ _NON_OPENCLAW_RT_SET = frozenset((
     "lovable",
     "replit",
     "muse_code",
+    "muse",
     "openexecutive",
     "opendots",
 ))
@@ -1285,6 +1286,7 @@ _RUNTIME_PREFIXES = frozenset({
     "lovable",
     "replit",
     "muse_code",
+    "muse",
     "openexecutive",
     "opendots",
 })
