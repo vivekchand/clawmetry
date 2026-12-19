@@ -5,6 +5,7 @@
 - Muse (the personal agent, distinct from Muse Code) joins the runtime catalogue as a Pro-only paid runtime: trial, Pro and Enterprise unlock it, Starter does not. The adapter ships in clawmetry-pro; this package carries the catalogue entry, the loader spec, session-prefix registration and UI wiring. Muse sessions ingest in full by default instead of stopping at the most-recent-50 family cap, so detected sessions are not silently left out of the local store.
 - `GET /api/audit-log/export` downloads the audit log as JSONL or CSV behind the `audit_logs` entitlement, with secret-looking detail values redacted. The export itself is recorded, as are entitlement denials, runtime access decisions and Muse external actions (tool name and flags only, never arguments or content).
 - Role checks land in `clawmetry/rbac.py`: when an upstream auth layer names a principal, the audit routes require the admin or owner role. There is no human account system yet, so RBAC is not advertised as a standalone capability.
+- Verified: OSS wiring merged in #7142 with CI green; the matching Muse adapter merged in clawmetry-pro #478 with checks 22/22 green. Cloud pin, landing page and live cloud verification remain separate delivery steps.
 
 ### Governed trace feedback and versioned dataset contracts (#7083)
 
