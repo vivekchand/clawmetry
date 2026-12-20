@@ -280,6 +280,15 @@ class _AnyValue:
             self.string_value = str(_get(raw, "bytesValue", "bytes_value", default="") or "")
             self._present = "string_value"
 
+    @property
+    def nonfinite_double(self) -> str | None:
+        """Keep the ProtoJSON spelling separate from the finite double_value default."""
+        if self._present == "double_value" and isinstance(self._raw, dict):
+            value = _get(self._raw, "doubleValue", "double_value")
+            if value in ("NaN", "Infinity", "-Infinity"):
+                return value
+        return None
+
     def HasField(self, name: str) -> bool:  # noqa: N802 - mirrors the proto API
         return self._present == name
 

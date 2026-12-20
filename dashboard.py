@@ -4042,8 +4042,10 @@ def _otel_attr_value(val):
         # spelling in a diagnostic object so persisted identity readers cannot
         # mistake an invalid double for a genuine sender string named "NaN".
         # This shared decoder also covers event/link/resource/scope evidence.
+        spelling = getattr(val, "nonfinite_double", None)
         if not math.isfinite(number):
             spelling = "NaN" if math.isnan(number) else "Infinity" if number > 0 else "-Infinity"
+        if spelling is not None:
             return {"clawmetry.otel.nonfinite_double": spelling}
         return number
     if val.HasField("bool_value"):
