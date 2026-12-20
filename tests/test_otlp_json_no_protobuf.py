@@ -266,6 +266,30 @@ def test_array_and_kvlist_attributes_do_not_crash(app, no_proto):
     assert "tags" in attrs and "meta" in attrs
 
 
+@pytest.mark.parametrize("wire,expected", [
+    ("NaN", 7), ("Infinity", 7), ("-Infinity", 7), (0.0, 0),
+])
+def test_nonfinite_json_usage_does_not_mask_fallback(app, no_proto, wire, expected):
+    """AC-PHX-OI-101.1: an invalid counter allows a fallback. A measured zero wins."""
+    a, ls = app
+    payload = json.loads(_openllmetry_json())
+    span = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    span["attributes"] = [
+        {"key": "gen_ai.usage.input_tokens", "value": {"doubleValue": wire}},
+        {"key": "llm.token_count.prompt", "value": {"intValue": "7"}},
+        {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "3"}},
+        {"key": "gen_ai.usage.cost_usd", "value": {"doubleValue": wire}},
+    ]
+    assert _post_json(a.test_client(), ls, json.dumps(payload).encode()).status_code == 200
+    row = ls.get_store().query_spans(span_id=span["spanId"])[0]
+    assert row["tokens_input"] == expected
+    assert row["token_count"] == expected + 3
+    assert row["cost_usd"] == (0.0 if wire == 0.0 else None)
+    evidence = 0.0 if wire == 0.0 else {"clawmetry.otel.nonfinite_double": wire}
+    assert row["attributes"]["gen_ai.usage.input_tokens"] == evidence
+    json.dumps(row, allow_nan=False)
+
+
 def test_span_events_and_links_survive(app, no_proto):
     a, ls = app
     c = a.test_client()
