@@ -211,3 +211,43 @@ def test_target_calls_are_still_present_in_the_loop():
         f"found {sorted(found)}. Update TARGET_CALLS if these were "
         "intentionally renamed or removed."
     )
+
+
+def test_watchdog_names_the_ingest_call_in_progress():
+    """Run the cycle up to last_sync with probes in place of the I/O.
+
+    In particular, a stall in sync_backups used to implicate sync_crons,
+    and one in the final log readers blamed whichever timed step ran last.
+    """
+    from functools import partial
+    from types import SimpleNamespace
+
+    loop = _find_steady_state_loop(_find_run_daemon(_parse_sync_module()))
+    body = _find_cycle_try(loop).body
+    end = next(i for i, stmt in enumerate(body) if _sets_last_sync(stmt))
+    ingest = ast.Module(body=body[:end], type_ignores=[])
+    calls = {
+        node.func.id for node in ast.walk(ingest)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id.startswith(("sync_", "capture_", "load_state", "_dlq_replay"))
+    }
+    watch = {"current_step": None}
+    seen = {}
+
+    def probe(name, *args, **kwargs):
+        seen[name] = watch["current_step"]
+        if name == "load_state":
+            return {}
+        if name == "sync_openclaw_claude_sessions_via_index":
+            return 0, set()
+        return 0
+
+    # Make every interval due, including the nested VM usage and log passes.
+    env = dict(_STALL_WATCH=watch, config={}, paths={}, time=SimpleNamespace(time=lambda: 1))
+    for timer in ("snapshot", "family", "tool_policy", "log_sync"):
+        env["last_" + timer] = env[timer + "_interval"] = 0
+    env.update({name: partial(probe, name) for name in calls})
+    exec(compile(ingest, SYNC_PATH, "exec"), env)
+
+    assert {"sync_system_snapshot", "sync_backups", "sync_talk_lifecycle_from_logs"} <= calls
+    assert seen == {name: name for name in calls}
