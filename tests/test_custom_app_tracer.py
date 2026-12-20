@@ -444,6 +444,43 @@ def test_async_generator_resumes_open_span_in_another_task(tracer, close):
         assert spans["done"]["parentSpanId"] == spans[stream.__qualname__]["spanId"]
 
 
+def test_traced_generator_preserves_close_result(tracer):
+    receipt = object()
+
+    def stream():
+        try:
+            yield "chunk"
+        except GeneratorExit:
+            return receipt
+
+    plain = stream()
+    traced = tracer.trace(stream)()
+    assert next(plain) == next(traced) == "chunk"
+    # Python 3.13+ returns the generator's final value from close().
+    assert traced.close() is plain.close()
+    [root] = queued(tracer)
+    assert root["status"]["code"] == 1
+
+
+def test_traced_generator_can_handle_explicit_generator_exit(tracer):
+    signal = GeneratorExit()
+
+    @tracer.trace
+    def stream():
+        try:
+            yield "chunk"
+        except GeneratorExit as exc:
+            return exc
+
+    items = stream()
+    assert next(items) == "chunk"
+    with pytest.raises(StopIteration) as stopped:
+        items.throw(signal)
+    assert stopped.value.value is signal
+    [root] = queued(tracer)
+    assert root["status"]["code"] == 1
+
+
 def test_generator_cleanup_failure_still_marks_nested_span(tracer):
     problem = ValueError("private cleanup detail")
 

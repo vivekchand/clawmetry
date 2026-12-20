@@ -565,14 +565,9 @@ def trace(func: Any) -> Any:
                         _reset_stack(tok)
                     try:
                         sent = yield item
-                    except GeneratorExit:
-                        tok = _span_stack.set(resume_stack)
-                        try:
-                            gen.close()
-                        finally:
-                            _reset_stack(tok)
-                        raise
                     except BaseException as exc:
+                        # Forward GeneratorExit too. The caller's close() or
+                        # throw() determines how to surface the final value.
                         pending_exc = exc
             except GeneratorExit:
                 raise
