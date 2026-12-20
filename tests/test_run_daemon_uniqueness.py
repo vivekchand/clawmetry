@@ -19,23 +19,22 @@ import inspect
 
 
 def test_run_daemon_resolves_to_live_definition():
-    """``sync.run_daemon`` must resolve to the live def near the top of the
-    file (the one that acquires the PID lock, starts the relay thread, etc.),
-    not a shadow defined later in the file.
-    """
+    """The imported daemon must be defined before the module calls it."""
     from clawmetry import sync
 
+    # A definition after this guard can replace the CLI's entry point on
+    # import, but cannot be the one started by python -m clawmetry.sync.
+    assert inspect.getsourcefile(sync.run_daemon) == inspect.getsourcefile(sync)
+    lines = inspect.getsource(sync).splitlines()
+    guard = 'if __name__ == "__main__":'
+    main_line = next(
+        (i for i, text in enumerate(lines, 1) if text.startswith(guard)), None
+    )
+    assert main_line is not None, "Missing __main__ guard in clawmetry/sync.py"
     line = inspect.getsourcelines(sync.run_daemon)[1]
-    # Threshold bumped 2026-05-13 (#1135) when the v3 underscore parser
-    # added ~326 lines above run_daemon. Bumped again 2026-05-13 (#690)
-    # when the BOOTSTRAP.md capture helper added ~190 lines above
-    # run_daemon. The shadow that prompted this test lived at ~5281 in
-    # the pre-cleanup file, so we keep a generous margin above the live def.
-    assert line < 5400, (
-        f"sync.run_daemon resolves to line {line}, but the live def lives "
-        f"near the top of the file. A duplicate def has likely been "
-        f"re-introduced further down -- check `grep -n '^def run_daemon' "
-        f"clawmetry/sync.py` and delete the shadow."
+    assert line < main_line, (
+        f"sync.run_daemon resolves to line {line}, after the __main__ guard "
+        f"on line {main_line}. Check clawmetry/sync.py for a shadow definition."
     )
 
 
