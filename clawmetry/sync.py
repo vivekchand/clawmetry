@@ -27441,6 +27441,8 @@ def run_daemon() -> None:
             # STATE_FILE.exists() call that precedes it.  An OSError/
             # PermissionError there propagated to the outer "Sync cycle
             # error" handler, leaving last_sync unwritten every cycle.
+            # The watchdog samples this name mid-call, even between timed passes.
+            _STALL_WATCH["current_step"] = "load_state"
             try:
                 state = load_state()
             except Exception as _ls_e:
@@ -27451,6 +27453,7 @@ def run_daemon() -> None:
             # Best-effort; runs early in the tick so we snapshot the file
             # BEFORE any other helper notices OpenClaw has self-deleted it.
             # Idempotent — duplicate captures dedup at the local-store layer.
+            _STALL_WATCH["current_step"] = "capture_bootstrap_if_present"
             try:
                 capture_bootstrap_if_present(config, paths)
             except Exception as _be:
@@ -27482,6 +27485,7 @@ def run_daemon() -> None:
             snap = 0
             now_snap = time.time()
             if now_snap - last_snapshot > snapshot_interval:
+                _STALL_WATCH["current_step"] = "sync_system_snapshot"
                 try:
                     snap = sync_system_snapshot(config, state, paths)  # subagents + flow
                 except Exception as _snap_e:
@@ -27492,6 +27496,7 @@ def run_daemon() -> None:
             # Persists RSS/CPU into DuckDB every 30s (rate-capped + deduped
             # inside the helper) so the dashboard can render a 24h sparkline
             # of memory pressure, not just a live snapshot. Best-effort.
+            _STALL_WATCH["current_step"] = "capture_gateway_metric"
             try:
                 capture_gateway_metric(config)
             except Exception as _gm_e:
@@ -27502,6 +27507,7 @@ def run_daemon() -> None:
             # (e.g. a key rotation race). Cheap no-op when the queue is
             # empty (single COUNT(*) on a tiny table). Failure here is
             # non-fatal — bad rows stay parked and we try again next tick.
+            _STALL_WATCH["current_step"] = "_dlq_replay"
             try:
                 _dlq_replay(config.get("api_key"), config.get("encryption_key"))
             except Exception as _dlq_e:
@@ -27534,6 +27540,7 @@ def run_daemon() -> None:
                 _STALL_WATCH["current_step"] = "sync_family_runtimes"
                 try:
                     ev += sync_family_runtimes(config, state, paths)
+                    _STALL_WATCH["current_step"] = "sync_vm_usage_log"
                     try:
                         ev += sync_vm_usage_log(config, state, paths)
                     except Exception as _vu_e:
@@ -27607,23 +27614,28 @@ def run_daemon() -> None:
             # DuckDB so the dashboard's per-job timeline reads from the
             # columnar store. Failure is non-fatal — the legacy JSONL-read
             # fallback in routes/crons.py still works.
+            _STALL_WATCH["current_step"] = "sync_cron_runs"
             try:
                 cron_runs = sync_cron_runs(config, state, paths)
             except Exception as _e_cr:
                 log.debug("sync_cron_runs error (non-fatal): %s", _e_cr)
                 cron_runs = 0
             # OpenClaw run ledger (tasks/runs.sqlite) → DuckDB run_ledger.
+            _STALL_WATCH["current_step"] = "sync_run_ledger"
             try:
                 sync_run_ledger(config, state, paths)
+                _STALL_WATCH["current_step"] = "sync_openclaw_subagent_runs"
                 sync_openclaw_subagent_runs(config, state, paths)
             except Exception as _e_rl:
                 log.debug("sync_run_ledger error (non-fatal): %s", _e_rl)
             # Meeting library → meeting_transcripts (#5747).
+            _STALL_WATCH["current_step"] = "sync_meeting_transcripts"
             try:
                 sync_meeting_transcripts(config, state, paths)
             except Exception as _e_mt:
                 log.debug("sync_meeting_transcripts error (non-fatal): %s", _e_mt)
             # Issue #3696 — OpenClaw backup/snapshot lifecycle observability.
+            _STALL_WATCH["current_step"] = "sync_backups"
             try:
                 sync_backups(config, state, paths)
             except Exception as _e_bk:
@@ -27635,6 +27647,7 @@ def run_daemon() -> None:
             # every loop tick.
             now_tp = time.time()
             if now_tp - last_tool_policy > tool_policy_interval:
+                _STALL_WATCH["current_step"] = "sync_tool_policy"
                 try:
                     sync_tool_policy(config, state, paths)
                 except Exception as _e_tp:
@@ -27642,6 +27655,7 @@ def run_daemon() -> None:
                 last_tool_policy = now_tp
 
             # ── Trusted-proxy device pairing events (#4593) ──────────────
+            _STALL_WATCH["current_step"] = "sync_device_pairing_events"
             try:
                 sync_device_pairing_events(config, state, paths)
             except Exception as _e_dp:
@@ -27658,12 +27672,14 @@ def run_daemon() -> None:
                     log.warning("log sync error (non-fatal): %s", _lg_e)
                     lg = 0
                 last_log_sync = now_log
+            _STALL_WATCH["current_step"] = "sync_voice_log_events"
             try:
                 sync_voice_log_events(config, state, paths)
             except Exception as _ve:
                 log.debug("sync_voice_log_events tick error (non-fatal): %s", _ve)
 
             # ── External API call tracing (issue #883) ──────────────────
+            _STALL_WATCH["current_step"] = "sync_intercepted_events"
             try:
                 sync_intercepted_events(config, state, paths)
             except Exception as _ie:
@@ -27673,6 +27689,7 @@ def run_daemon() -> None:
             # Findings/denies from ~/.numbat/*.ndjson land in
             # security_events / guardrail_events + shadow events rows so
             # alert rules fire. Cheap byte-tail, idempotent ids, best-effort.
+            _STALL_WATCH["current_step"] = "sync_numbat_events"
             try:
                 sync_numbat_events(config, state, paths)
             except Exception as _ne:
@@ -27685,6 +27702,7 @@ def run_daemon() -> None:
             # parser tails those into ``channel_messages`` so the Brain
             # / Channels tabs render at least the outbound side. Cheap
             # (byte-tail), idempotent (PRIMARY KEY on id), best-effort.
+            _STALL_WATCH["current_step"] = "sync_telegram_from_gateway_log"
             try:
                 tg = sync_telegram_from_gateway_log(config, state, paths)
             except Exception as _e_tg:
@@ -27696,6 +27714,7 @@ def run_daemon() -> None:
             # ── Connector liveness (incident: node deaf ~37h, no alarm) ──
             # Tail both gateway logs for inbound-poll stall/disconnect/wedge
             # signals so health.py can flag a channel that stopped receiving.
+            _STALL_WATCH["current_step"] = "sync_connector_health_from_logs"
             try:
                 sync_connector_health_from_logs(config, state, paths)
             except Exception as _e_ch:
@@ -27705,6 +27724,7 @@ def run_daemon() -> None:
             # Tail the file logs for subsystem="talk" lifecycle records and
             # ingest them as talk.lifecycle events so the dashboard can
             # surface per-session voice activity. Best-effort, never fatal.
+            _STALL_WATCH["current_step"] = "sync_talk_lifecycle_from_logs"
             try:
                 sync_talk_lifecycle_from_logs(config, state, paths)
             except Exception as _e_tk:
