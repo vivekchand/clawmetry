@@ -406,6 +406,8 @@ def test_sync_generator_keeps_open_span_across_yield(tracer, close):
 
     spans = {s["name"]: s for s in queued(tracer)}
     assert spans["cleanup"]["parentSpanId"] == spans["read"]["spanId"]
+    assert spans["read"]["status"]["code"] == 1
+    assert not any(attr["key"] == "error.type" for attr in spans["read"]["attributes"])
     assert spans["outside"]["parentSpanId"] == spans["consumer"]["spanId"]
     if not close:
         assert spans["done"]["parentSpanId"] == spans[stream.__qualname__]["spanId"]
@@ -435,9 +437,34 @@ def test_async_generator_resumes_open_span_in_another_task(tracer, close):
     asyncio.run(consume())
     spans = {s["name"]: s for s in queued(tracer)}
     assert spans["cleanup"]["parentSpanId"] == spans["read"]["spanId"]
+    assert spans["read"]["status"]["code"] == 1
+    assert not any(attr["key"] == "error.type" for attr in spans["read"]["attributes"])
     assert "parentSpanId" not in spans["outside"]
     if not close:
         assert spans["done"]["parentSpanId"] == spans[stream.__qualname__]["spanId"]
+
+
+def test_generator_cleanup_failure_still_marks_nested_span(tracer):
+    problem = ValueError("private cleanup detail")
+
+    @tracer.trace
+    def stream():
+        with tracer.span("read"):
+            try:
+                yield "chunk"
+            except GeneratorExit:
+                raise problem
+
+    gen = stream()
+    assert next(gen) == "chunk"
+    with pytest.raises(ValueError) as caught:
+        gen.close()
+    assert caught.value is problem
+    child, root = queued(tracer)
+    assert child["parentSpanId"] == root["spanId"]
+    for item in (child, root):
+        assert item["status"]["code"] == 2
+        assert "private cleanup detail" not in json.dumps(item)
 
 
 def test_trace_decorator_handles_partial_and_callable_objects(tracer):

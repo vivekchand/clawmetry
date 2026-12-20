@@ -397,6 +397,9 @@ def span(
     token = _span_stack.set(stack + (sp,))
     try:
         yield sp
+    except GeneratorExit:
+        # close() and aclose() unwind spans across a yield on a normal stop.
+        raise
     except BaseException as exc:
         sp._error = True
         sp.set("error.type", type(exc).__name__)
