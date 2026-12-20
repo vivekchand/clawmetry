@@ -17346,6 +17346,9 @@ function _traceExtractMessages(s, full) {
     t = t.trim();
     if (t) out.push({role: role, text: t});
   }
+  function hasText(value) {
+    return typeof value === 'string' && value.trim().length > 0;
+  }
   function walk(val, fallbackRole) {
     if (val == null) return;
     if (Array.isArray(val)) { val.forEach(function(x) { walk(x, fallbackRole); }); return; }
@@ -17359,9 +17362,14 @@ function _traceExtractMessages(s, full) {
     });
     if (val.function_call) add('tool_call', val.function_call);
     if (val.tool_call_id) add('tool_result', {id: val.tool_call_id});
-    // Anthropic-style content list: [{type:'text',text:'...'},{type:'tool_use',...}]
-    if (Array.isArray(val.content)) {
-      val.content.forEach(function(b) {
+    // The receiver also accepts "contents". Read it only when no primary text or blocks exist.
+    var blocks = val.content;
+    if (Array.isArray(val.contents) && val.contents.length &&
+        !Array.isArray(blocks) && !hasText(blocks) && !hasText(val.text)) {
+      blocks = val.contents;
+    }
+    if (Array.isArray(blocks)) {
+      blocks.forEach(function(b) {
         if (b && typeof b === 'object' && typeof b.text === 'string') add(role, b.text);
         else if (typeof b === 'string') add(role, b);
         else if (b && typeof b === 'object') add('recorded_content', b);
