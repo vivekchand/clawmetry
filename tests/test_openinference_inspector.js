@@ -28,6 +28,22 @@ assert(messages.some(m=>m.role==='tool_call' && m.text.includes('search_docs')))
 assert(messages.some(m=>m.role==='tool_result' && m.text.includes('one')));
 assert(messages.some(m=>m.role==='assistant' && m.text==='Checking documentation'));
 assert(messages.some(m=>m.role==='recorded_content' && m.text.includes('example.invalid')));
+
+// OTLP detail can carry a block list under "contents". Keep roles and block order.
+const blocks = context._traceExtractMessages({kind:'llm'}, {
+  input: [{role:'user', contents:[{type:'text', text:'Which train?'}, 'After 8 AM.']}],
+  output: [{role:'assistant', content:'', contents:[{type:'text', text:'Route 4.'}]}]
+});
+assert.deepEqual(Array.from(blocks, m => [m.role, m.text]), [
+  ['user', 'Which train?'], ['user', 'After 8 AM.'], ['assistant', 'Route 4.']
+]);
+for (const primary of [{content:'Primary'}, {content:[{text:'Primary'}]}, {text:'Primary'}]) {
+  const mixed = context._traceExtractMessages({kind:'llm'}, {
+    input: [{role:'user', ...primary, contents:[{text:'Alternate'}]}]
+  });
+  assert.deepEqual(Array.from(mixed, m => m.text), ['Primary']);
+}
+
 context._traceSpanRenderDocuments();
 assert(pane.innerHTML.includes('&lt;img'));
 assert(!pane.innerHTML.includes('<img'));
