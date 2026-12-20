@@ -467,9 +467,15 @@ def trace(func: Any) -> Any:
             ...
     """
     span_name = _callable_name(func)
-    call_attr = getattr(func, "__call__", None)
+    # A partial's own __call__ hides whether the wrapped object awaits or yields.
+    # Inspect the target, but invoke func to keep the bound arguments.
+    target = func
+    while (isinstance(target, functools.partial)
+           and type(target).__call__ is functools.partial.__call__):
+        target = target.func
+    call_attr = getattr(target, "__call__", None)
 
-    if inspect.isasyncgenfunction(func) or inspect.isasyncgenfunction(call_attr):
+    if inspect.isasyncgenfunction(target) or inspect.isasyncgenfunction(call_attr):
         @functools.wraps(func)
         async def _agen_wrapper(*args: Any, **kwargs: Any) -> Any:
             _ensure_worker()
@@ -522,7 +528,7 @@ def trace(func: Any) -> Any:
                 _enqueue(sp._to_otlp())
         return _agen_wrapper
 
-    if inspect.isgeneratorfunction(func) or inspect.isgeneratorfunction(call_attr):
+    if inspect.isgeneratorfunction(target) or inspect.isgeneratorfunction(call_attr):
         @functools.wraps(func)
         def _gen_wrapper(*args: Any, **kwargs: Any) -> Any:
             _ensure_worker()
@@ -575,7 +581,7 @@ def trace(func: Any) -> Any:
                 _enqueue(sp._to_otlp())
         return _gen_wrapper
 
-    if inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(call_attr):
+    if inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(call_attr):
         @functools.wraps(func)
         async def _async_wrapper(*args: Any, **kwargs: Any) -> Any:
             with span(span_name):
