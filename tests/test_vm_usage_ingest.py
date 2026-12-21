@@ -31,11 +31,12 @@ def iso_sync(tmp_path, monkeypatch):
         pass
 
 
-def _write_log(path, n=3, session="telegram-chat42"):
+def _write_log(path, n=3, session="telegram-chat42", start=None):
     with open(path, "a") as fh:
         for i in range(n):
             fh.write(json.dumps({
-                "ts": time.time(), "model": "claude-haiku-4-5",
+                "ts": time.time() if start is None else start + i,
+                "model": "claude-haiku-4-5",
                 "input_tokens": 1000, "output_tokens": 200,
                 "cache_read_tokens": 100, "cache_write_tokens": 50,
                 "session": session}) + "\n")
@@ -123,3 +124,60 @@ def test_allowlist_blocks_self_reporting_runtimes(iso_sync, tmp_path, monkeypatc
     with patch.object(sync, "_sync_allowed", return_value=True), \
          patch.object(sync, "_post", return_value={}):
         assert sync.sync_vm_usage_log({"node_id": "n", "api_key": "k"}, {}, {}) == 2
+
+
+def test_vm_usage_summaries_count_calls_across_polls_and_replay(iso_sync, tmp_path, monkeypatch):
+    sync, ls = iso_sync
+    log = tmp_path / "llm-usage.jsonl"
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_LOG", str(log))
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_RUNTIME", "picoclaw")
+    monkeypatch.setattr(sync, "_sync_allowed", lambda: True)
+    posted = []
+    monkeypatch.setattr(sync, "_post", lambda path, body, key: posted.append(body["sessions"]))
+    config = {"node_id": "n1", "api_key": "k"}
+    state = {}
+    store = ls.get_store()
+
+    _write_log(log, n=2, session="a", start=1700000000)
+    assert sync.sync_vm_usage_log(config, state, {}) == 2
+    _write_log(log, n=1, session="b", start=1700000000)
+    _write_log(log, n=1, session="a", start=1700000002)
+    assert sync.sync_vm_usage_log(config, state, {}) == 2
+
+    expected = {"picoclaw:vmusage:a": (3, 3600), "picoclaw:vmusage:b": (1, 1200)}
+
+    def totals(rows):
+        return {r["session_id"]: (r["message_count"], r["total_tokens"]) for r in rows}
+
+    assert totals(posted[-1]) == expected
+    assert totals(store.query_sessions_table()) == expected
+    assert store._fetch(
+        "SELECT message_count, total_tokens FROM sessions WHERE session_id = ?",
+        ["picoclaw:vmusage:a"],
+    ) == [(3, 3600)]
+    assert sync.sync_vm_usage_log(config, state, {}) == 0
+    assert len(posted) == 2
+    assert sync.sync_vm_usage_log(config, {}, {}) == 4
+    assert totals(posted[-1]) == expected
+    assert totals(store.query_sessions_table()) == expected
+
+
+def test_vm_usage_retries_missing_summary_without_counting_twice(iso_sync, tmp_path, monkeypatch):
+    sync, ls = iso_sync
+    log = tmp_path / "llm-usage.jsonl"
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_LOG", str(log))
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_RUNTIME", "picoclaw")
+    monkeypatch.setattr(sync, "_sync_allowed", lambda: True)
+    store = ls.get_store()
+    config = {"node_id": "n1"}
+    state = {}
+    _write_log(log, n=2, start=1700000000)
+    assert sync.sync_vm_usage_log(config, state, {}) == 2
+    offset = state["vm_usage_log"]["offset"]
+    _write_log(log, n=1, start=1700000002)
+    with monkeypatch.context() as m:
+        m.setattr(store, "vm_usage_totals", lambda ids: {})
+        assert sync.sync_vm_usage_log(config, state, {}) == 0
+    assert state["vm_usage_log"]["offset"] == offset
+    assert sync.sync_vm_usage_log(config, state, {}) == 1
+    assert store._fetch("SELECT message_count, total_tokens FROM sessions", []) == [(3, 3600)]
