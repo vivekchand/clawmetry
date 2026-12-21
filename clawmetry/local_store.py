@@ -13058,6 +13058,21 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         except Exception:
             return {}
 
+    def vm_usage_totals(self, session_ids: Iterable[str]) -> dict[str, tuple[int, int]]:
+        """Count retained VM calls and their tokens for the sessions in one poll."""
+        rows = self._fetch(
+            """
+            SELECT session_id, COUNT(*), COALESCE(SUM(token_count), 0)
+            FROM events
+            WHERE session_id IN (SELECT UNNEST(?))
+              AND agent_type = 'openclaw' AND event_type = 'llm_usage'
+              AND starts_with(id, 'vmusage:')
+            GROUP BY session_id
+            """,
+            [list(session_ids)],
+        )
+        return {sid: (calls, tokens) for sid, calls, tokens in rows}
+
     def query_event_totals_by_session(
         self, session_ids: "Iterable[str]",
     ) -> dict[str, dict[str, Any]]:

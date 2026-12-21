@@ -15897,12 +15897,9 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
                                    "cache_creation_input_tokens": cw}},
             })
             meta = sessions.setdefault(
-                ns_sess, {"first": ts_iso, "last": ts_iso, "n": 0,
-                          "model": model, "tokens": 0})
+                ns_sess, {"first": ts_iso, "last": ts_iso, "model": model})
             meta["first"] = min(meta["first"], ts_iso)
             meta["last"] = max(meta["last"], ts_iso)
-            meta["n"] += 1
-            meta["tokens"] += ti + to
             meta["model"] = model
     if not rows:
         mark["offset"] = offset
@@ -15911,7 +15908,14 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
     cloud_session_rows = []
     try:
         store.ingest_many(rows)
+        # Session upserts replace counters. Read the deduplicated events after
+        # flushing so incremental polls and retries produce the same totals.
+        store.flush()
+        totals = store.vm_usage_totals(sessions)
+        if totals.keys() != sessions.keys():
+            raise RuntimeError("Incomplete VM usage totals after flush")
         for ns_sess, meta in sessions.items():
+            calls, tokens = totals[ns_sess]
             # One call: evaluating liveness twice could straddle the 120s
             # boundary and write a status that contradicts its own ended_at.
             _vm_status, _vm_ended = _session_liveness(meta["last"])
@@ -15926,9 +15930,9 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
                 # Liveness derived from the newest usage-log line, not assumed.
                 "ended_at": _vm_ended,
                 "status": _vm_status,
-                "total_tokens": int(meta["tokens"]),
+                "total_tokens": tokens,
                 "cost_usd": None,
-                "message_count": int(meta["n"]),
+                "message_count": calls,
                 "metadata": {"runtime": runtime, "source": "vm-usage-log",
                              "model": meta["model"],
                              "recent_model": meta["model"]},
@@ -15939,7 +15943,6 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
             crow["model"] = meta["model"]
             crow.pop("metadata", None)
             cloud_session_rows.append(crow)
-        store.flush()
     except Exception as exc:
         log.warning("vm-usage ingest failed (retry next tick): %s", exc)
         return 0
