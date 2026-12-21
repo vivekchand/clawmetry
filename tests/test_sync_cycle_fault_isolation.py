@@ -251,3 +251,26 @@ def test_watchdog_names_the_ingest_call_in_progress():
 
     assert {"sync_system_snapshot", "sync_backups", "sync_talk_lifecycle_from_logs"} <= calls
     assert seen == {name: name for name in calls}
+
+
+def test_watchdog_tracks_cycle_completion():
+    """A failed checkpoint must not leave the watchdog timing the previous step."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    loop = _find_steady_state_loop(_find_run_daemon(_parse_sync_module()))
+    body = _find_cycle_try(loop).body
+    start = next(i for i, stmt in enumerate(body) if _sets_last_sync(stmt))
+    # Run the real completion block up to the first guarded I/O (the store flush).
+    stop = next(i for i in range(start, len(body)) if isinstance(body[i], ast.Try))
+    completion = ast.Module(body=body[start:stop], type_ignores=[])
+
+    state = {"last_sync": "old"}
+    watch = {"last_sync": "old", "since_mono": 0.0, "current_step": "sync_crons"}
+    clock = SimpleNamespace(monotonic=lambda: 42.0, time=lambda: 9000.0)
+    env = dict(state=state, _STALL_WATCH=watch, time=clock, datetime=datetime, timezone=timezone)
+    exec(compile(completion, SYNC_PATH, "exec"), env)
+
+    assert watch["current_step"] is None
+    assert watch["last_sync"] == state["last_sync"] != "old"
+    assert watch["since_mono"] == 42.0
