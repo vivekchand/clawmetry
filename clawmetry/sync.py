@@ -15852,7 +15852,7 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
     if st.st_size <= offset:
         return 0
     rows: list = []
-    sessions: dict = {}
+    session_models: dict[str, str] = {}
     with open(log_path, "rb") as fh:
         fh.seek(offset)
         for _ in range(5000):
@@ -15896,11 +15896,7 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
                                    "cache_read_input_tokens": cr,
                                    "cache_creation_input_tokens": cw}},
             })
-            meta = sessions.setdefault(
-                ns_sess, {"first": ts_iso, "last": ts_iso, "model": model})
-            meta["first"] = min(meta["first"], ts_iso)
-            meta["last"] = max(meta["last"], ts_iso)
-            meta["model"] = model
+            session_models[ns_sess] = model
     if not rows:
         mark["offset"] = offset
         return 0
@@ -15908,25 +15904,25 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
     cloud_session_rows = []
     try:
         store.ingest_many(rows)
-        # Session upserts replace counters. Read the deduplicated events after
-        # flushing so incremental polls and retries produce the same totals.
+        # A late call can predate the last poll. Derive activity and counters
+        # from the same retained events after flushing the new calls.
         store.flush()
-        totals = store.vm_usage_totals(sessions)
-        if totals.keys() != sessions.keys():
+        totals = store.vm_usage_totals(session_models)
+        if totals.keys() != session_models.keys():
             raise RuntimeError("Incomplete VM usage totals after flush")
-        for ns_sess, meta in sessions.items():
-            calls, tokens = totals[ns_sess]
+        for ns_sess, model in session_models.items():
+            calls, tokens, first, last = totals[ns_sess]
             # One call: evaluating liveness twice could straddle the 120s
             # boundary and write a status that contradicts its own ended_at.
-            _vm_status, _vm_ended = _session_liveness(meta["last"])
+            _vm_status, _vm_ended = _session_liveness(last)
             srow = {
                 "agent_type": "openclaw",
                 "session_id": ns_sess,
                 "node_id": node_id,
                 "agent_id": "main",
                 "title": "Model usage (%s)" % runtime,
-                "started_at": meta["first"],
-                "last_active_at": meta["last"],
+                "started_at": first,
+                "last_active_at": last,
                 # Liveness derived from the newest usage-log line, not assumed.
                 "ended_at": _vm_ended,
                 "status": _vm_status,
@@ -15934,13 +15930,13 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
                 "cost_usd": None,
                 "message_count": calls,
                 "metadata": {"runtime": runtime, "source": "vm-usage-log",
-                             "model": meta["model"],
-                             "recent_model": meta["model"]},
+                             "model": model,
+                             "recent_model": model},
             }
             store.ingest_session(srow)
             crow = dict(srow)
             crow["runtime"] = runtime
-            crow["model"] = meta["model"]
+            crow["model"] = model
             crow.pop("metadata", None)
             cloud_session_rows.append(crow)
     except Exception as exc:

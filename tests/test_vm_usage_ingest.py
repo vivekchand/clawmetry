@@ -162,6 +162,37 @@ def test_vm_usage_summaries_count_calls_across_polls_and_replay(iso_sync, tmp_pa
     assert totals(store.query_sessions_table()) == expected
 
 
+@pytest.mark.parametrize("age,status", [(10, "active"), (300, "idle"), (900, "ended")])
+def test_late_vm_usage_does_not_move_last_activity_backwards(
+    iso_sync, tmp_path, monkeypatch, age, status
+):
+    sync, ls = iso_sync
+    log = tmp_path / "llm-usage.jsonl"
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_LOG", str(log))
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_RUNTIME", "picoclaw")
+    monkeypatch.setattr(sync, "_sync_allowed", lambda: True)
+    posted = []
+    monkeypatch.setattr(sync, "_post", lambda path, body, key: posted.extend(body["sessions"]))
+    config = {"node_id": "n1", "api_key": "k"}
+    store = ls.get_store()
+    state = {}
+    newest = int(time.time()) - age
+    earlier = newest - 3600
+    for ts in (newest, earlier):
+        _write_log(log, n=1, start=ts)
+        assert sync.sync_vm_usage_log(config, state, {}) == 1
+
+    last = sync._epoch_to_iso(newest)
+    ended = last if status == "ended" else None
+    assert store._fetch(
+        "SELECT last_active_at, status, ended_at FROM sessions", []
+    ) == [(last, status, ended)]
+    assert posted[-1]["started_at"] == sync._epoch_to_iso(earlier)
+    assert posted[-1]["last_active_at"] == last
+    assert posted[-1]["status"] == status
+    assert posted[-1]["ended_at"] == ended
+
+
 def test_vm_usage_retries_missing_summary_without_counting_twice(iso_sync, tmp_path, monkeypatch):
     sync, ls = iso_sync
     log = tmp_path / "llm-usage.jsonl"
