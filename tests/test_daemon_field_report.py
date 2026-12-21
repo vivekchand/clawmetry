@@ -469,21 +469,6 @@ def test_stall_report_includes_current_step_in_log(home, monkeypatch, sent):
         f"current_step must appear in the warning log; got: {warnings}"
 
 
-def test_current_step_is_none_after_cycle_completes(monkeypatch):
-    """The main loop resets current_step to None when a cycle finishes.
-
-    A step name that persists across cycles would mislead a future stall report
-    into naming the last step of the PREVIOUS cycle, not the hung step of the
-    current one.
-    """
-    import clawmetry.sync as sync
-
-    sync._STALL_WATCH["current_step"] = "sync_crons"
-    # Simulate what the main loop does on cycle completion.
-    sync._STALL_WATCH["current_step"] = None
-    assert sync._STALL_WATCH["current_step"] is None
-
-
 def test_stall_step_included_in_payload(home, monkeypatch, sent):
     """The hung ingest step is forwarded to the telemetry payload (#7041).
 
