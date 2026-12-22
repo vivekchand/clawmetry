@@ -72,6 +72,59 @@
 # desktop/requirements-dev.txt above what that file allows is the signal to
 # update that file too.
 #
+# PILLOW 13.0.0 CARRIES ONE ADVISORY THAT NO RELEASE FIXES, AND IS DECLARED IN
+# audit-acceptance.json. Most entries in that file say "a fix exists, but it
+# needs a newer Python than this job runs". This one, like the orjson entry in
+# ci-litellm-proxy.txt, says there is no fix to install at all:
+#
+#   GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940) -- ImageMath's integer divide and
+#       modulo macros guard against a zero divisor but not against INT32_MIN
+#       divided by -1, which overflows and raises a hardware divide exception.
+#       A mode-"I" image carrying INT32_MIN is obtainable from a crafted TIFF,
+#       so an application that runs an ImageMath divide or modulo against a -1
+#       operand can be crashed. MODERATE;
+#       CVSS:4.0/AV:L/AC:H/AT:P/PR:N/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N --
+#       local, high attack complexity, user interaction, availability only.
+#
+# Measured 2026-12-22, the day after the advisory was published. The OSV record
+# ends in `last_affected: 13.0.0` with NO `fixed` event, pip-audit reports no
+# fix_versions, and 13.0.0 is the newest Pillow PyPI publishes (uploaded
+# 2026-10-16) -- so this pin is already at the latest release and there is no
+# version to bump to. The audit's instruction is to "fix the pin if a fix is
+# installable on the interpreter this file serves"; here a fix is installable on
+# no interpreter, because none has been published. Upstream has merged the fix
+# (python-pillow/Pillow#10641), so this is a wait for a release, not for a
+# patch, and Pillow 13.0.0 already requires Python >=3.11 -- the interpreter
+# this file is scoped to -- so the next release will be installable here.
+#
+# HOW NARROW THE EXPOSURE IS, AND WHAT IS NOT NARROW ABOUT IT. Unlike the
+# CI-only acceptances elsewhere in audit-acceptance.json, this pin DOES reach
+# user machines: Pillow is frozen into the signed .dmg / .exe / .deb /
+# .AppImage by PyInstaller, which is the whole reason this file exists. What
+# makes it acceptable anyway is the call graph, not the blast radius. Pillow is
+# imported in exactly one place in this repository -- desktop/tray.py:102,
+# `from PIL import Image, ImageDraw` -- and used to construct the tray icon in
+# memory (`Image.new("RGBA", ...)` plus ImageDraw primitives). `ImageMath` is
+# imported nowhere in the tree, and `Image.open` is called nowhere: the desktop
+# shell decodes no image file of any kind, so neither the vulnerable module nor
+# the crafted TIFF that reaches mode "I" has a call site. The advisory needs
+# both.
+#
+# WHAT ENDS IT: the first Pillow release above 13.0.0 that OSV marks as fixing
+# GHSA-rr9w-vmjp-9cg9. Then bump the pin here, re-hash it, and DELETE the
+# pillow entry from .github/requirements/audit-acceptance.json.
+# tests/test_python_pin_audit_coverage.py holds every acceptance to the version
+# actually pinned, so the bump goes red until the declaration moves with it --
+# that guard, not a reviewer's memory, is what stops this acceptance outliving
+# its reason. Dependabot owns the bump (see "Updating" above), so the release
+# arrives as a pull request rather than needing to be noticed.
+#
+# If pip-audit's advisory source later assigns a PYSEC id to the same
+# GHSA/CVE pair, it will report that id instead and the audit will read it as a
+# new finding. Add the id to the same entry's `ids` -- it is the same advisory
+# under another source's name, which is why both the CVE and the GHSA id are
+# listed there already.
+#
 # Generated with:
 #   uv pip compile --generate-hashes --universal --python-version 3.11 \
 #       desktop/requirements-dev.txt
