@@ -33,8 +33,6 @@ import pytest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
 
-pytest.importorskip("yaml", reason="PyYAML is needed to read workflow run: blocks")
-
 import check_pip_pins  # noqa: E402
 
 
@@ -62,6 +60,27 @@ def test_discovery_finds_the_pip_commands_that_exist():
         "have many more, so discovery is broken"
     )
     assert any(r["pinned"] for r in records), "no hash-pinned install found at all"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("        run: pip install .", "pip install ."),
+        ("      - run: pip install -e .", "pip install -e ."),
+        ("    name: pip install (${{ matrix.os }}, py${{ matrix.python-version }})", None),
+        ("          key: pip-install-${{ hashFiles('setup.py') }}", None),
+        ("          pip install --require-hashes -r reqs.txt", "          pip install --require-hashes -r reqs.txt"),
+    ],
+)
+def test_only_a_run_key_carries_shell(line, expected):
+    """`name: pip install (...)` is a step label, not an install.
+
+    The scan is text-based rather than a yaml.safe_load because the
+    `action-refs` job in supply-chain.yml installs no packages: a PyYAML
+    import there would exit 1 rather than check anything. So the YAML keys it
+    must not confuse for a command are pinned here instead.
+    """
+    assert check_pip_pins._yaml_command_text(line) == expected
 
 
 def test_every_unpinned_pip_install_is_declared():

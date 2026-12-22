@@ -69,11 +69,6 @@ import os
 import re
 import sys
 
-try:
-    import yaml
-except ImportError:  # pragma: no cover - exercised only on a bare interpreter
-    yaml = None
-
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXCEPTIONS_PATH = os.path.join(".github", "requirements", "pip-pin-exceptions.json")
 
@@ -217,12 +212,16 @@ def _logical_lines(text):
     return out
 
 
-def _scan_text(text):
+def _scan_text(text, yaml_aware=False):
     """Every pip install in `text`, as (line_number, command_text)."""
     found = []
     for lineno, line in _logical_lines(text):
         if line.lstrip().startswith("#"):
             continue
+        if yaml_aware:
+            line = _yaml_command_text(line)
+            if line is None:
+                continue
         for seg in _segments(line):
             if _is_pip_install(seg):
                 found.append((lineno, seg))
@@ -250,41 +249,40 @@ def _shell_and_docker_files():
     return sorted(set(paths))
 
 
-def _run_blocks(path):
-    """Every `run:` script in a workflow or action definition."""
-    if yaml is None:
-        return []
-    try:
-        with open(path, encoding="utf-8") as handle:
-            doc = yaml.safe_load(handle)
-    except Exception:
-        # check_action_refs.py owns "this YAML does not parse". Staying quiet
-        # here keeps one failure from being reported by two gates.
-        return []
-    blocks = []
+# A workflow line can carry pip text in a key that is not a command: `name:
+# pip install (ubuntu-latest, py3.11)` is a step label. Only `run:` holds a
+# script, so a line that opens a mapping key is scanned ONLY when that key is
+# `run`; a line with no key at all is inside a block scalar and is scanned as
+# written.
+#
+# This is a text scan rather than a yaml.safe_load for the same reason
+# check_action_refs.py scans text: the `action-refs` job in supply-chain.yml
+# installs no packages, so a PyYAML import there is an ERROR exit, not a
+# check. A gate that cannot run on the runner it is wired into is not a gate.
+_YAML_KEY = re.compile(r"^\s*-?\s*(?P<key>[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(?P<rest>.*)$")
 
-    def walk(node):
-        if isinstance(node, dict):
-            run = node.get("run")
-            if isinstance(run, str):
-                blocks.append(run)
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
 
-    walk(doc)
-    return blocks
+def _yaml_command_text(line):
+    """The part of a workflow line that is shell, or None when it is metadata."""
+    match = _YAML_KEY.match(line)
+    if not match:
+        return line
+    if match.group("key").lower() == "run":
+        return match.group("rest")
+    return None
 
 
 def discover():
     """Every pip install this repository runs, as a list of records."""
     records = []
     for path in _workflow_and_action_files():
-        for block in _run_blocks(path):
-            for _, cmd in _scan_text(block):
-                records.append({"file": path, "command": cmd})
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        for _, cmd in _scan_text(text, yaml_aware=True):
+            records.append({"file": path, "command": cmd})
     for path in _shell_and_docker_files():
         try:
             with open(path, encoding="utf-8", errors="replace") as handle:
@@ -350,9 +348,6 @@ def main():
     args = parser.parse_args()
 
     os.chdir(REPO_ROOT)
-    if yaml is None:
-        print("ERROR: PyYAML is required to read workflow `run:` blocks", file=sys.stderr)
-        return 1
 
     undeclared, stale, matched, records = audit()
     pinned = [r for r in records if r["pinned"]]
