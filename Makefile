@@ -102,7 +102,7 @@ moat-check:
 moat-check-drive:
 	@python3 scripts/accuracy_harness/keystone_e2e.py
 
-lint: lint-py lint-py39 lint-js lint-daemon-allowlist lint-runtime-count lint-ac-coverage lint-module-map lint-framework-coverage lint-ci-test-coverage
+lint: lint-py lint-py39 lint-js lint-daemon-allowlist lint-runtime-count lint-ac-coverage lint-module-map lint-framework-coverage lint-ci-test-coverage lint-pip-pins
 
 # Issue #1267: every `local_store_via_daemon("X")` / `_ls_call("X")` call
 # in routes/ must reference a method that's in the daemon's allowlist
@@ -152,6 +152,14 @@ lint-framework-coverage:
 #   python3 scripts/check_ci_test_coverage.py --update-baseline
 lint-ci-test-coverage:
 	@python3 scripts/check_ci_test_coverage.py --check
+
+# Every `pip install` this repo runs is `--require-hashes` pinned, or declared
+# in .github/requirements/pip-pin-exceptions.json with the reason a pin would
+# defeat its job. Fails an undeclared one, and a declaration that no longer
+# matches the tree. See what it found with:
+#   python3 scripts/check_pip_pins.py --list
+lint-pip-pins:
+	@python3 scripts/check_pip_pins.py
 
 ci-test-coverage-report:
 	@python3 scripts/check_ci_test_coverage.py --report

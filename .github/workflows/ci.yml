@@ -544,6 +544,20 @@ jobs:
       - name: Action references stay pinned to a commit SHA
         run: python3 -m pytest tests/test_action_refs_pinned.py -q
 
+      # The other half of the same contract: the `pip install` commands those
+      # jobs run. 33 of them are deliberately unpinned -- a wheel just built
+      # into dist/, the PUBLISHED release a canary exists to smoke, `-e .`, a
+      # sibling repository's requirements file, the end-user installers -- and
+      # each is declared in .github/requirements/pip-pin-exceptions.json with
+      # the reason a pin would defeat its job. Scorecard reports all of them at
+      # one severity and reads neither install.sh nor the published composite
+      # action, so a 14th that is NOT deliberate looked exactly like the 13.
+      # This gate fails an undeclared one, and fails a declaration that no
+      # longer matches the tree. Named explicitly because this job runs FILE
+      # LISTS.
+      - name: Every pip install is hash-pinned or declared
+        run: python3 -m pytest tests/test_pip_pins_declared.py -q
+
       # The pinning ratchet above can only see a reference that parses as
       # `owner/repo@ref`. A value that is none of the four valid shapes -- a
       # local path missing its `./`, a `$/` self-repository ref carrying an

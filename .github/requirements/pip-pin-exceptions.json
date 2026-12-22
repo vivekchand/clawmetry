@@ -1,0 +1,235 @@
+{
+  "_README": [
+    "Machine-readable companion to scripts/check_pip_pins.py, which holds the",
+    "`pip install` half of this repository's pinning contract -- the half",
+    "scripts/check_action_refs.py does not cover.",
+    "",
+    "Every `pip install` this repository runs is hash-pinned (`--require-hashes`",
+    "against a set in .github/requirements/) or it is declared here, with the",
+    "reason a pin would defeat the job it belongs to. Those reasons fall into",
+    "four kinds, and each already appeared as an inline comment beside its",
+    "command before this file existed:",
+    "",
+    "  code-under-test   -- `.`, `-e .`, or a wheel just built into dist/. The",
+    "    artefact IS this repository's working tree, so there is no upstream",
+    "    release whose hash could describe it.",
+    "  release-under-test -- the PUBLISHED package, installed from PyPI by a job",
+    "    whose entire purpose is to smoke what users actually get. Pinning it",
+    "    would mean the job tested a frozen version rather than the live one.",
+    "  foreign-manifest  -- a requirements file belonging to a DIFFERENT",
+    "    repository, checked out beside this one. No file here can carry its",
+    "    hashes, and it moves whenever that repository moves.",
+    "  user-install      -- an installer or published action that runs on",
+    "    somebody else's machine and is expected to fetch the current release.",
+    "    A hash pin here would freeze every user at the release the installer",
+    "    was written against.",
+    "",
+    "A `==` version is NOT a pin for this purpose. It fixes which release is",
+    "fetched, not that the bytes are the ones reviewed, and several entries below",
+    "exist precisely because the version is the variable the job is testing.",
+    "",
+    "Both directions are enforced on every run: an unpinned install with no entry",
+    "FAILS, and an entry matching nothing in the tree FAILS. The second rule is",
+    "the one that keeps this file honest -- an acceptance that has rotted into a",
+    "description of a repository that has moved on reads as cover for whatever",
+    "took its place. Same contract audit-acceptance.json is held to by",
+    "tests/test_python_pin_audit_coverage.py.",
+    "",
+    "`match` is a substring of the command, not a line number: line numbers rot",
+    "on the first edit above them. One entry covers every occurrence of its match",
+    "in that file."
+  ],
+  "unpinned": {
+    ".github/workflows/api-latency-smoke.yml": [
+      {
+        "match": "pip install --no-cache-dir clawmetry",
+        "kind": "release-under-test",
+        "reason": "The `pypi` cell of the latency matrix smokes the PUBLISHED wheel; the `wheel` cell the one just built into dist/. Pinning either is what the two-cell matrix exists to avoid."
+      },
+      {
+        "match": "pip install dist/clawmetry-*.whl",
+        "kind": "code-under-test",
+        "reason": "The `wheel` cell installs the artefact this branch just built. There is no released hash for a wheel that does not exist outside this run."
+      }
+    ],
+    ".github/workflows/ci.yml": [
+      {
+        "match": "pip install --no-deps dist/clawmetry-*.whl",
+        "kind": "code-under-test",
+        "reason": "Wheel-install smoke: the artefact built earlier in the same run. `--no-deps` is deliberate -- the pinned set installed on the line above supplies them, so this line contributes exactly the wheel."
+      },
+      {
+        "match": "pip install -e .",
+        "kind": "code-under-test",
+        "reason": "The eval-suite job installs this repository's working tree as the code under test. Its third-party closure is hash-pinned on the line above, so `-e .` resolves nothing itself."
+      },
+      {
+        "match": "pip install .",
+        "kind": "code-under-test",
+        "reason": "The pip-install matrix asserts that `pip install .` alone -- exactly what a user runs -- produces a working console script on all 3 OS. Adding anything to that command is what the gate exists to catch."
+      }
+    ],
+    ".github/workflows/conformance-heartbeat.yml": [
+      {
+        "match": "pip install --no-cache-dir clawmetry",
+        "kind": "release-under-test",
+        "reason": "Both heartbeat jobs install the published release and then import it; 0.12.753 resolved perfectly and died at import. The released version is the variable, so it cannot be pinned. The pip bootstrap each job runs first IS hash-pinned."
+      }
+    ],
+    ".github/workflows/cross-repo-handoff.yml": [
+      {
+        "match": "pip install -r cloud/requirements.txt",
+        "kind": "foreign-manifest",
+        "reason": "cloud/requirements.txt belongs to the clawmetry-cloud checkout, not to this repository, so no file here could carry its hashes and it moves whenever that repository moves. Best-effort already (`|| true`): the suite stubs what it cannot import."
+      },
+      {
+        "match": "pip install \"$(python cloud/tests/e2e_browser/oss_pin.py)\"",
+        "kind": "foreign-manifest",
+        "reason": "oss_pin.py reads the OSS pin out of cloud's Dockerfile and returns `clawmetry==X.Y.Z`. The version is derived from the sibling repository on purpose -- require_pinned_oss() verifies against that exact value."
+      }
+    ],
+    ".github/workflows/oss-golden-path.yml": [
+      {
+        "match": "pip install dist/clawmetry-*.whl",
+        "kind": "code-under-test",
+        "reason": "The golden-path job walks a user through the wheel this branch built. Its pip bootstrap and third-party closure are both hash-pinned above."
+      }
+    ],
+    ".github/workflows/overhead-bench.yml": [
+      {
+        "match": "pip install --no-deps -e .",
+        "kind": "code-under-test",
+        "reason": "The daemon whose CPU and memory overhead is being measured is this working tree. `--no-deps` keeps the measured closure the hash-pinned one installed above."
+      }
+    ],
+    ".github/workflows/release-canary.yml": [
+      {
+        "match": "pip install --no-cache-dir \"clawmetry==${VERSION}\"",
+        "kind": "release-under-test",
+        "reason": "The canary installs the version just published, retrying for CDN propagation. That version is the subject of the check; a hash pin would make the canary verify a release other than the one under test."
+      }
+    ],
+    ".github/workflows/release-on-merge.yml": [
+      {
+        "match": "pip install --quiet dist/*.whl",
+        "kind": "code-under-test",
+        "reason": "Pre-publish smoke of the wheel this release just built, in a throwaway venv whose pip is hash-pinned on the line above."
+      },
+      {
+        "match": "pip install --quiet --no-cache-dir \"clawmetry==$NEW\"",
+        "kind": "release-under-test",
+        "reason": "Post-publish propagation poll: confirms PyPI is serving the version just uploaded before the tag and bump PR follow. The version is the thing being confirmed."
+      }
+    ],
+    ".github/workflows/robotics-contracts.yml": [
+      {
+        "match": "pip install --no-deps -e .",
+        "kind": "code-under-test",
+        "reason": "Contract tests run against this working tree; the test closure is hash-pinned on the line above and `--no-deps` keeps it that way."
+      }
+    ],
+    ".github/workflows/supply-chain.yml": [
+      {
+        "match": "pip install --quiet -r requirements.txt",
+        "kind": "code-under-test",
+        "reason": "Deliberately NOT hash-pinned, unlike the scanner install in the same workflow: this is the live resolve of requirements.txt, which is the thing the CycloneDX SBOM is published to describe. An SBOM of a frozen environment would describe the pin file instead of what `pip install clawmetry` produces today."
+      }
+    ],
+    ".github/workflows/sync-test.yml": [
+      {
+        "match": "pip install --no-deps -e .",
+        "kind": "code-under-test",
+        "reason": "The sync daemon under test is this working tree; its closure is hash-pinned above."
+      }
+    ],
+    ".github/workflows/windows-enterprise-tls.yml": [
+      {
+        "match": "pip install --quiet .",
+        "kind": "code-under-test",
+        "reason": "Installs this working tree on Windows to exercise the OS trust-store path. The mitmproxy side of the test IS hash-pinned, on the line below."
+      }
+    ],
+    "Dockerfile": [
+      {
+        "match": "pip install --no-cache-dir -e .",
+        "kind": "code-under-test",
+        "reason": "The image installs the source copied in above. All three third-party layers in this Dockerfile are hash-pinned (docker-runtime.txt, docker-otel.txt, docker-package.txt), so this line adds the application alone."
+      }
+    ],
+    "deploy/self-hosted/Dockerfile.release": [
+      {
+        "match": "pip install --no-cache-dir \"$1[otel]\"",
+        "kind": "code-under-test",
+        "reason": "Installs the one locally built clawmetry wheel, after a guard that fails the build unless dist/ holds exactly one. The runtime and OTLP layers above are hash-pinned and the base image is pinned by digest."
+      }
+    ],
+    "clawhub-plugin/install.sh": [
+      {
+        "match": "pip install --quiet --upgrade clawmetry",
+        "kind": "user-install",
+        "reason": "End-user plugin installer: it runs on the user's machine and is expected to fetch the current release. A hash pin would freeze every installation at whatever was current when this script was written."
+      }
+    ],
+    "install.sh": [
+      {
+        "match": "pip install --python",
+        "kind": "user-install",
+        "reason": "The uv path of the end-user installer, under `_step`. Installs the current release into the app venv; `--refresh` is there because the PyPI index can lag a just-published version."
+      },
+      {
+        "match": "pip\" install --upgrade pip",
+        "kind": "user-install",
+        "reason": "Bootstraps pip itself inside the freshly created app venv, before anything is installed into it."
+      },
+      {
+        "match": "pip\" install --no-cache-dir --upgrade clawmetry",
+        "kind": "user-install",
+        "reason": "The pip path of the end-user installer (the fallback when uv is unavailable). Fetches the current release, as a user installer must."
+      },
+      {
+        "match": "-m pip install --no-cache-dir --force-reinstall --no-deps clawmetry",
+        "kind": "user-install",
+        "reason": "Entry-point repair path: reinstalls the same release to rewrite a broken console script. `--no-deps` keeps it from touching the resolved closure."
+      },
+      {
+        "match": "pip install --break-system-packages --quiet --upgrade clawmetry",
+        "kind": "user-install",
+        "reason": "Upgrades clawmetry inside an OpenShell sandbox container, over `docker exec ... kubectl exec`. The target is the user's sandbox, not this repository's CI."
+      },
+      {
+        "match": "pip install --break-system-packages --quiet supervisor",
+        "kind": "user-install",
+        "reason": "Installs supervisord inside that sandbox container when it is missing. Same boundary: a container on the user's machine, not a job this repository runs."
+      }
+    ],
+    "install-clawmetry.sh": [
+      {
+        "match": "pip\" install --upgrade pip",
+        "kind": "user-install",
+        "reason": "Bootstraps pip in the app venv this installer creates, before clawmetry goes into it."
+      },
+      {
+        "match": "pip\" install --no-cache-dir clawmetry",
+        "kind": "user-install",
+        "reason": "The short end-user installer: fetches the current release onto the user's machine."
+      }
+    ],
+    "integrations/github-action/action.yml": [
+      {
+        "match": "pip install --quiet \"$CM_FROM\"",
+        "kind": "user-install",
+        "reason": "PUBLISHED composite action. `install-from` is the caller's own input -- a local path, a VCS ref, a wheel they built -- and exists so a consumer can point the action at something other than PyPI. This repository cannot carry a hash for an artefact chosen in someone else's workflow."
+      },
+      {
+        "match": "pip install --quiet \"$CM_VERSION\"",
+        "kind": "user-install",
+        "reason": "PUBLISHED composite action: installs the version the CALLER pinned via the `clawmetry-version` input. Pinning it here would override the consumer's choice."
+      },
+      {
+        "match": "pip install --quiet clawmetry",
+        "kind": "user-install",
+        "reason": "PUBLISHED composite action, default branch of the three: a consumer who pinned nothing gets the current release, which is what an action's default should do."
+      }
+    ]
+  }
+}
