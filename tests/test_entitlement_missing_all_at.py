@@ -264,7 +264,7 @@ def test_missing_all_at_oss_denies_paid_feature(ent):
 
 
 def test_missing_all_at_oss_denies_paid_runtime(ent):
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.missing_all_at("oss", runtimes=[paid_r])
     assert out["runtimes"] == [paid_r]
 
@@ -286,7 +286,7 @@ def test_missing_all_at_oss_denies_big_nodes(ent):
 
 def test_missing_all_at_cloud_pro_admits_paid_bundle(ent):
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.missing_all_at(
         "cloud_pro",
         features=[paid_f],
@@ -304,7 +304,7 @@ def test_missing_all_at_cloud_pro_admits_paid_bundle(ent):
 
 def test_missing_all_at_enterprise_admits_paid_bundle(ent):
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.missing_all_at(
         "enterprise",
         features=[paid_f],
@@ -322,7 +322,7 @@ def test_missing_all_at_enterprise_admits_paid_bundle(ent):
 
 def test_missing_all_at_oss_denies_every_axis_on_full_paid_bundle(ent):
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.missing_all_at(
         "oss",
         features=[paid_f],
@@ -353,7 +353,7 @@ def test_missing_all_at_grace_vs_enforce_byte_identical_on_oss(
     importlib.reload(e)
     e.invalidate()
     paid_f = next(iter(e.PAID_FEATURES))
-    paid_r = next(iter(e.PAID_RUNTIMES))
+    paid_r = min(e.PAID_RUNTIMES - e.PRO_ONLY_RUNTIMES)
     grace = e.missing_all_at(
         "oss",
         features=[paid_f],
@@ -388,7 +388,7 @@ def test_missing_all_at_grace_vs_enforce_byte_identical_on_cloud_pro(
     importlib.reload(e)
     e.invalidate()
     paid_f = next(iter(e.PAID_FEATURES))
-    paid_r = next(iter(e.PAID_RUNTIMES))
+    paid_r = min(e.PAID_RUNTIMES - e.PRO_ONLY_RUNTIMES)
     grace = e.missing_all_at(
         "cloud_pro", features=[paid_f], runtimes=[paid_r], channels=5
     )

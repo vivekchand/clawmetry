@@ -515,7 +515,7 @@ def test_endpoint_runtime_at_batch_returns_rows_and_envelope(client, ent):
 
 def test_endpoint_runtime_at_batch_perspective_shifts_lock(client, ent):
     """A PAID runtime is locked at OSS but allowed at Cloud Pro."""
-    paid_rt = next(iter(ent.PAID_RUNTIMES))
+    paid_rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     at_oss = client.get(
         f"/api/entitlement/runtime-spec-at-batch?tier={ent.TIER_OSS}&runtimes={paid_rt}"
     )

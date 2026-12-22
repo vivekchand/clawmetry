@@ -231,7 +231,7 @@ def test_has_all_mixed_free_bundle_still_true_after_enforcement(enforced):
 
 def test_has_all_mixed_paid_bundle_true_in_grace(ent):
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     assert (
         ent.has_all(
             features=[paid_f],
@@ -246,7 +246,7 @@ def test_has_all_mixed_paid_bundle_true_in_grace(ent):
 
 def test_has_all_mixed_paid_bundle_false_after_enforcement(enforced):
     paid_f = next(iter(enforced.PAID_FEATURES))
-    paid_r = next(iter(enforced.PAID_RUNTIMES))
+    paid_r = min(enforced.PAID_RUNTIMES - enforced.PRO_ONLY_RUNTIMES)
     assert (
         enforced.has_all(
             features=[paid_f],
@@ -263,7 +263,7 @@ def test_has_all_mixed_free_features_but_paid_runtime_false_after_enforcement(
     enforced,
 ):
     free_f = next(iter(enforced.FREE_FEATURES))
-    paid_r = next(iter(enforced.PAID_RUNTIMES))
+    paid_r = min(enforced.PAID_RUNTIMES - enforced.PRO_ONLY_RUNTIMES)
     assert (
         enforced.has_all(features=[free_f], runtimes=[paid_r], channels=1)
         is False
@@ -669,7 +669,7 @@ def test_documented_divergence_from_required_tier_batch_on_no_axes(client):
 
 def test_grace_invariant_full_known_paid_bundle_reports_true(ent):
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     assert (
         ent.has_all(
             features=[paid_f],
@@ -684,7 +684,7 @@ def test_grace_invariant_full_known_paid_bundle_reports_true(ent):
 
 def test_enforce_full_known_paid_bundle_locked_on_oss(enforced):
     paid_f = next(iter(enforced.PAID_FEATURES))
-    paid_r = next(iter(enforced.PAID_RUNTIMES))
+    paid_r = min(enforced.PAID_RUNTIMES - enforced.PRO_ONLY_RUNTIMES)
     assert (
         enforced.has_all(
             features=[paid_f],

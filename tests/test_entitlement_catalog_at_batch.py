@@ -371,7 +371,7 @@ def test_runtime_batch_unknown_ids_echoed_in_unknown(ent):
 
 
 def test_runtime_batch_paid_runtime_locked_at_oss_allowed_at_pro(ent):
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     body = ent.runtime_catalog_at_batch([ent.TIER_OSS, ent.TIER_CLOUD_PRO])
     by_tier = {row["tier"]: row for row in body["tiers"]}
     at_oss = {r["id"]: r for r in by_tier[ent.TIER_OSS]["runtimes"]}

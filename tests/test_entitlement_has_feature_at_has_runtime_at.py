@@ -249,7 +249,7 @@ def test_has_runtime_at_free_on_every_tier(ent):
 def test_has_runtime_at_paid_only_on_paid_tiers(ent):
     """A paid runtime is granted only from tiers in
     :data:`_TIER_PAID_RUNTIMES`."""
-    paid = next(iter(ent.PAID_RUNTIMES))
+    paid = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     for tier in ent._TIER_ORDER:
         granted = tier in ent._TIER_PAID_RUNTIMES
         assert ent.has_runtime_at(tier, paid) is granted, (tier, paid)

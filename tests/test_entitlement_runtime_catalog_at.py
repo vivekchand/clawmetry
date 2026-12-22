@@ -185,7 +185,7 @@ def test_helper_ignores_grace_mode(ent, monkeypatch):
     monkeypatch.delenv("CLAWMETRY_ENFORCE", raising=False)
     ent.invalidate()
     rows = {r["id"]: r for r in ent.runtime_catalog_at(ent.TIER_OSS)}
-    paid_rt = next(iter(ent.PAID_RUNTIMES))
+    paid_rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     assert rows[paid_rt]["locked"] is True
     assert rows[paid_rt]["allowed"] is False
 
@@ -197,7 +197,7 @@ def test_helper_ignores_cloud_plan_cache(ent, monkeypatch, tmp_path):
     cache.write_text(json.dumps({"plan": "cloud_pro"}))
     ent.invalidate()
     rows = {r["id"]: r for r in ent.runtime_catalog_at(ent.TIER_OSS)}
-    paid_rt = next(iter(ent.PAID_RUNTIMES))
+    paid_rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     assert rows[paid_rt]["locked"] is True
     assert rows[paid_rt]["allowed"] is False
 

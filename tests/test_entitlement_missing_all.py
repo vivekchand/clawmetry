@@ -177,7 +177,7 @@ def test_scalar_grace_paid_bundle_is_empty(ent):
     """While grace is on, even a paid bundle reports empty per-axis slots
     -- matches the ``has_all=True`` grace answer on the same bundle."""
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.missing_all(
         features=[paid_f],
         runtimes=[paid_r],
@@ -365,7 +365,7 @@ def test_symmetry_grace_free_bundle(ent):
 
 def test_symmetry_enforce_paid_bundle(enforced):
     paid_f = next(iter(enforced.PAID_FEATURES))
-    paid_r = next(iter(enforced.PAID_RUNTIMES))
+    paid_r = min(enforced.PAID_RUNTIMES - enforced.PRO_ONLY_RUNTIMES)
     kwargs = dict(
         features=[paid_f],
         runtimes=[paid_r],
@@ -554,7 +554,7 @@ def test_endpoint_paid_bundle_denied_after_enforcement(monkeypatch, tmp_path):
     c = app.test_client()
 
     paid_f = next(iter(e.PAID_FEATURES))
-    paid_r = next(iter(e.PAID_RUNTIMES))
+    paid_r = min(e.PAID_RUNTIMES - e.PRO_ONLY_RUNTIMES)
     body = _get_json(
         c,
         f"/api/entitlement/missing-all?"

@@ -238,7 +238,7 @@ def test_paid_runtime_locked_on_oss_unlocked_on_starter(ent):
 
 
 def test_kind_can_be_inferred_for_runtime(ent):
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     inferred = ent.lock_reason_at(ent.TIER_OSS, rt)
     explicit = ent.lock_reason_at(ent.TIER_OSS, rt, kind="runtime")
     assert inferred == explicit
@@ -431,7 +431,7 @@ def test_endpoint_feature_unlocked_at_enterprise(client, ent):
 
 
 def test_endpoint_runtime_axis(client, ent):
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     resp = client.get(
         f"/api/entitlement/lock-reason-at?tier={ent.TIER_OSS}&runtime={rt}"
     )

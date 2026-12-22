@@ -185,7 +185,7 @@ def test_next_helper_byte_equal_to_lock_reasons_at_batch_at_target(ent):
     drift from the full helper.
     """
     fid = next(iter(ent.PRO_ONLY_FEATURES))
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     for src in ent._PURCHASABLE_TIERS:
         target = ent._next_purchasable_tier_after(src)
         if target is None:
@@ -251,7 +251,7 @@ def test_paid_feature_unlocked_from_starter_next_rung_is_pro(ent):
 
 
 def test_next_helper_paid_runtime_locked_from_oss_next_rung(ent):
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.next_tier_lock_reason_at_batch(ent.TIER_OSS, runtimes=[rt])
     row = out["runtimes"][0]
     assert row["locked"] is False
@@ -320,7 +320,7 @@ def test_next_helper_at_ceiling_emits_grace_rows(ent):
     with ``reason=null`` / ``locked=false`` / ``allowed=true``."""
     assert ent._next_purchasable_tier_after(ent.TIER_ENTERPRISE) is None
     fid = next(iter(ent.PRO_ONLY_FEATURES))
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.next_tier_lock_reason_at_batch(
         ent.TIER_ENTERPRISE,
         features=[fid],
@@ -430,7 +430,7 @@ def test_previous_helper_empty_tier_returns_none(ent):
 
 def test_previous_helper_byte_equal_to_lock_reasons_at_batch_at_target(ent):
     fid = next(iter(ent.PRO_ONLY_FEATURES))
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     for src in ent._PURCHASABLE_TIERS:
         target = ent._previous_purchasable_tier_before(src)
         if target is None:
@@ -469,7 +469,7 @@ def test_previous_helper_at_floor_emits_grace_rows(ent):
     """OSS as source has no rung below; rows must still render."""
     assert ent._previous_purchasable_tier_before(ent.TIER_OSS) is None
     fid = next(iter(ent.PRO_ONLY_FEATURES))
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.previous_tier_lock_reason_at_batch(
         ent.TIER_OSS,
         features=[fid],
