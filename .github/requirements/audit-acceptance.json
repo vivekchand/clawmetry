@@ -202,6 +202,20 @@
         ],
         "reason": "Measured on the 3.9 band of this universally-resolved set, which the audit did not previously look at: pip-audit resolves markers against the interpreter running it, and the audit runs on 3.11. ci.yml installs this file on an ubuntu-latest 3.9 cell, so the pin is real. No fix is reachable on this band, and the wall is cffi rather than Requires-Python. The earliest release fixing any of these ids is 46.0.5, and from 46.0.4 onward cryptography requires cffi>=2.0.0 for python_full_version >=3.9 (46.0.0 asks only for cffi>=1.14, which is why it is the pin). On 3.9 that ceiling is unmovable: cffi 2.0.0 has the Python 3.9 finalizer SIGSEGV, and cffi 2.1.0 and later publish no cp39 wheels at all (measured on PyPI: zero cp39 artifacts for 2.1.0 and 2.1.1). So 46.0.0 remains the newest installable release in this band, as this file's header already stated. The 3.10+ half of the same file pins cryptography 51.0.1, above every fix. Exposure is narrow: the two tests this set installs for (tests/test_trial_extension.py, tests/test_license_write_races.py) exercise offline Ed25519 signature verification and local license-file writes, with no TLS peer, no X.509 path building, no PKCS#7 decryption and no non-contiguous buffers -- which is what these seven advisories are about. CI-only: this pin set is in no published wheel and not in the self-hosted image (the wheel's own floor is a RANGE in setup.py, a separate surface this entry makes no claim about). Ends at the first cryptography release that fixes these ids while still installable against cffi<2 on 3.9 -- in practice, when the repository drops Python 3.9."
       }
+    ],
+    ".github/requirements/desktop-bundle.txt": [
+      {
+        "package": "pillow",
+        "version": "13.0.0",
+        "ids": [
+          "CVE-2026-137940",
+          "GHSA-rr9w-vmjp-9cg9"
+        ],
+        "ghsa_aliases": [
+          "GHSA-rr9w-vmjp-9cg9"
+        ],
+        "reason": "desktop-bundle.txt pins pillow 13.0.0, which is the NEWEST release PyPI publishes for it (uploaded 2026-10-16, measured 2026-12-22), so there is no bump available from inside this file. The OSV record for GHSA-rr9w-vmjp-9cg9 ends in `last_affected: 13.0.0` with no `fixed` event and pip-audit reports no fix_versions: upstream has merged the fix (python-pillow/Pillow#10641) but published no release carrying it, on any interpreter. That makes this the same shape as the orjson entry in ci-litellm-proxy.txt -- not \"the fix needs a newer Python\" but \"no fix exists yet\" -- and it ends at the first pillow release above 13.0.0 that OSV marks as fixing this id, at which point the pin moves and this entry is deleted. Unlike the CI-only acceptances in this file, this pin does reach user machines: PyInstaller freezes pillow into the signed desktop bundles. What makes it acceptable is the call graph. Pillow is imported in exactly one place in this repository, desktop/tray.py:102 (`from PIL import Image, ImageDraw`), and used to draw the tray icon in memory; `ImageMath` is imported nowhere and `Image.open` is called nowhere, so the desktop shell decodes no image file and neither the vulnerable module nor the crafted TIFF that reaches mode \"I\" has a call site. The advisory needs both. Severity is MODERATE (CVSS:4.0/AV:L/AC:H/AT:P/PR:N/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N): local, high attack complexity, user interaction, availability only -- a crash, with no confidentiality or integrity impact. Both the CVE and the GHSA id are listed because pip-audit's advisory source reports the CVE today and the OSV source reports the GHSA; they are one advisory. Long form in the pin file's header."
+      }
     ]
   },
   "unauditable": {
