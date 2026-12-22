@@ -212,7 +212,7 @@ def test_free_runtime_unlocked_everywhere(ent):
 
 
 def test_paid_runtime_locked_on_oss(ent):
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.lock_reasons_at_batch(ent.TIER_OSS, runtimes=[rt])
     row = out["runtimes"][0]
     assert row["locked"] is True
@@ -220,7 +220,7 @@ def test_paid_runtime_locked_on_oss(ent):
 
 
 def test_paid_runtime_unlocked_at_paid_tier(ent):
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     out = ent.lock_reasons_at_batch(ent.TIER_CLOUD_STARTER, runtimes=[rt])
     row = out["runtimes"][0]
     assert row["locked"] is False

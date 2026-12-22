@@ -250,7 +250,7 @@ def test_has_runtimes_mixed_free_and_paid_is_false_after_enforcement(enforced):
     """Post-enforcement, a mixed bundle collapses to False."""
     mixed = [
         next(iter(enforced.FREE_RUNTIMES)),
-        next(iter(enforced.PAID_RUNTIMES)),
+        min(enforced.PAID_RUNTIMES - enforced.PRO_ONLY_RUNTIMES),
     ]
     assert enforced.has_runtimes(mixed) is False
 

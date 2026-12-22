@@ -278,7 +278,7 @@ def test_missing_runtimes_all_paid_lists_all_after_enforcement(enforced):
 def test_missing_runtimes_mixed_free_and_paid_after_enforcement(enforced):
     """Post-enforcement, only the paid runtime lands in ``missing``."""
     free = next(iter(enforced.FREE_RUNTIMES))
-    paid = next(iter(enforced.PAID_RUNTIMES))
+    paid = min(enforced.PAID_RUNTIMES - enforced.PRO_ONLY_RUNTIMES)
     assert enforced.missing_runtimes([free, paid]) == [paid]
 
 

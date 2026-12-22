@@ -314,7 +314,7 @@ def test_scalar_grace_enforce_byte_identical(monkeypatch, tmp_path):
     importlib.reload(e)
     e.invalidate()
     paid_f = next(iter(e.PAID_FEATURES))
-    paid_r = next(iter(e.PAID_RUNTIMES))
+    paid_r = min(e.PAID_RUNTIMES - e.PRO_ONLY_RUNTIMES)
     bundle = dict(
         features=[paid_f],
         runtimes=[paid_r],

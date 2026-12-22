@@ -253,7 +253,7 @@ def test_helper_batch_per_row_parity_with_has_all(ent):
 def test_helper_batch_paid_bundle_true_in_grace(ent):
     """Grace pass-through contract: paid bundle -> True in grace."""
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     bundle = {"features": [paid_f], "runtimes": [paid_r], "channels": 999}
     assert ent.has_all_bundle_batch([bundle])[0]["has_all"] is True
 
@@ -261,7 +261,7 @@ def test_helper_batch_paid_bundle_true_in_grace(ent):
 def test_helper_batch_paid_bundle_false_after_enforcement(enforced):
     """Post-enforcement: paid bundle -> False (matches has_all)."""
     paid_f = next(iter(enforced.PAID_FEATURES))
-    paid_r = next(iter(enforced.PAID_RUNTIMES))
+    paid_r = min(enforced.PAID_RUNTIMES - enforced.PRO_ONLY_RUNTIMES)
     bundle = {"features": [paid_f], "runtimes": [paid_r], "channels": 999}
     assert enforced.has_all_bundle_batch([bundle])[0]["has_all"] is False
 
@@ -297,7 +297,7 @@ def test_helper_at_batch_free_bundle_true_at_every_tier(ent, perspective):
 
 def test_helper_at_batch_paid_bundle_true_at_cloud_pro(ent):
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     rows = ent.has_all_bundle_batch_at(
         "cloud_pro",
         [{"features": [paid_f], "runtimes": [paid_r]}],

@@ -186,7 +186,7 @@ def test_free_runtime_unlocked_at_every_tier(ent):
 def test_oss_tier_locks_a_paid_runtime(ent):
     if not ent.PAID_RUNTIMES:
         pytest.skip("no paid runtimes defined")
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     row = ent.runtime_spec_at(ent.TIER_OSS, rt)
     assert row["locked"] is True
     assert row["allowed"] is False
@@ -207,7 +207,7 @@ def test_helper_ignores_grace_mode(ent, monkeypatch):
         pytest.skip("no paid runtimes defined")
     monkeypatch.delenv("CLAWMETRY_ENFORCE", raising=False)
     ent.invalidate()
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     row = ent.runtime_spec_at(ent.TIER_OSS, rt)
     assert row["locked"] is True
     assert row["allowed"] is False
@@ -221,7 +221,7 @@ def test_helper_ignores_cloud_plan_cache(ent, monkeypatch, tmp_path):
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps({"plan": "cloud_pro"}))
     ent.invalidate()
-    rt = next(iter(ent.PAID_RUNTIMES))
+    rt = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     row = ent.runtime_spec_at(ent.TIER_OSS, rt)
     assert row["locked"] is True
     assert row["allowed"] is False

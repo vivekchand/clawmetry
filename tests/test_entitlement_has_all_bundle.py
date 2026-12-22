@@ -195,7 +195,7 @@ def test_helper_scalar_non_dict_bundle_is_stable_row(ent):
 def test_helper_scalar_paid_bundle_true_in_grace(ent):
     """Grace pass-through contract: paid bundle -> True in grace."""
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     bundle = {"features": [paid_f], "runtimes": [paid_r], "channels": 999}
     assert ent.has_all_bundle(bundle)["has_all"] is True
 
@@ -227,7 +227,7 @@ def test_helper_scalar_at_shapes_by_perspective(ent):
 def test_helper_scalar_at_enterprise_grants_everything(ent):
     """Enterprise perspective grants every axis in the catalog."""
     paid_f = next(iter(ent.PAID_FEATURES))
-    paid_r = next(iter(ent.PAID_RUNTIMES))
+    paid_r = min(ent.PAID_RUNTIMES - ent.PRO_ONLY_RUNTIMES)
     bundle = {
         "features": [paid_f],
         "runtimes": [paid_r],
