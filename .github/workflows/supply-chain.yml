@@ -225,6 +225,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/check_action_refs.py
 
+      # A `pip install` is a supply-chain dependency for the same reason a
+      # `uses:` is, and the pinning contract covers both. Scorecard's
+      # Pinned-Dependencies probe below reports the unpinned ones, but scores
+      # every one at the same severity and does not read install.sh or the
+      # published composite action at all -- so the deliberate exceptions and a
+      # new accident are indistinguishable in its output. This names the file
+      # and the command, and fails on an undeclared install or a declaration
+      # that has rotted. Offline: no token, no network.
+      - name: Every `pip install` is hash-pinned or declared
+        run: python3 scripts/check_pip_pins.py
+
   actions-security:
     name: Security audit (workflows, package-lock, Python source)
     runs-on: ubuntu-24.04
