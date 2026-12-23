@@ -243,11 +243,7 @@ def test_idle_process_is_not_tool_call_stuck():
 
 
 def test_waiting_is_counted_and_excluded_from_success_rate():
-    """A label with no bucket in ``aggregate_outcomes`` is counted as SUCCESS.
-
-    That fallthrough is why every new label must be added there in the same
-    change: silently, ``waiting`` would have inflated the headline rate.
-    """
+    """Waiting sessions have their own count and do not affect the success rate."""
     agg = aggregate_outcomes([
         {"outcome": "success"}, {"outcome": "failed"},
         {"outcome": "waiting"}, {"outcome": "waiting"},

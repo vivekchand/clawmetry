@@ -7992,23 +7992,9 @@ def api_outcomes():
         runtime=(request.args.get("runtime") or None),
         limit=int(request.args.get("limit") or 1000),
     )
-    if rows is None:
-        # Daemon proxy unreachable AND no in-process fallback succeeded.
-        # Return a zeroed shell so the UI degrades gracefully.
-        return jsonify({
-            "window": window,
-            "total": 0,
-            "success": 0,
-            "failed": 0,
-            "escalated": 0,
-            "ongoing": 0,
-            "success_rate": 0.0,
-            "needed_human_rate": 0.0,
-            "_source": "unavailable",
-        })
-    agg = aggregate_outcomes(rows)
+    agg = aggregate_outcomes(rows or [])
     agg["window"] = window
-    agg["_source"] = "local_store"
+    agg["_source"] = "unavailable" if rows is None else "local_store"
     return jsonify(agg)
 
 

@@ -905,5 +905,24 @@ def test_aggregate_outcomes_normalizes_case_whitespace_and_guards_malformed_rows
         "not-a-dict",
     ])
     assert agg["failed"] == 1
-    assert agg["success"] == 2
+    assert agg["success"] == 1
+    assert agg["unclassified"] == 1
     assert agg["total"] == 3
+    assert agg["success_rate"] == 0.5
+
+
+def test_unclassified_sessions_stay_in_total_but_do_not_finish_a_period():
+    from clawmetry.outcome_classifier import outcome_trend
+
+    pending = [{"outcome": label, "cost_usd": 1} for label in (None, " ", "unknown")]
+    previous = [{"outcome": "success"}] * 3
+    trend = outcome_trend(pending + [{}, {"outcome": "escalated"}], previous)
+    period = trend["current"]
+    assert period["total"] == 5
+    assert period["unclassified"] == 4
+    assert period["needed_human_rate"] == 0.2
+    assert period["finished"] == period["success"] == 0
+    assert period["success_rate"] == 0.0
+    assert period["cost_usd"] == 3
+    assert period["cost_per_finished"] is None
+    assert trend["direction"] == "unknown"

@@ -60,6 +60,35 @@ def store_rows(monkeypatch):
 # ── period split ────────────────────────────────────────────────────────────
 
 
+def test_outcome_summary_sources_and_delayed_label(store_rows):
+    with _app().test_client() as client:
+        def summary():
+            return client.get("/api/outcomes?window=1d").get_json()
+
+        store_rows["rows"] = None
+        unavailable = summary()
+        assert unavailable["_source"] == "unavailable"
+        assert unavailable["total"] == unavailable["unclassified"] == 0
+
+        store_rows["rows"] = []
+        empty = summary()
+        assert empty["_source"] == "local_store"
+        assert empty["total"] == empty["unclassified"] == 0
+
+        row = _row(None, 0.1, sid="pending")
+        store_rows["rows"] = [row, _row("failed", 0.1, sid="failed")]
+        pending = summary()
+        assert pending["total"] == 2
+        assert pending["unclassified"] == 1
+        assert pending["success"] == pending["success_rate"] == 0
+
+        row["outcome"] = "success"
+        settled = summary()
+        assert settled["total"] == 2
+        assert settled["unclassified"] == 0
+        assert settled["success_rate"] == 0.5
+
+
 def test_rows_land_in_the_period_their_timestamp_belongs_to(store_rows):
     """3 days ago is this week; 10 days ago is the week before it."""
     store_rows["rows"] = [
