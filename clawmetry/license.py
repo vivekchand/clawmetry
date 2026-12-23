@@ -1136,7 +1136,7 @@ def auto_provision_pro(api_key: str, node_id: str | None = None, *, background: 
     account)."""
     try:
         key = (api_key or "").strip()
-        if not key.startswith("cm_"):
+        if not key.startswith(("cm_", "cmnode_")):
             return False, ""
         if _offline_mode():
             return False, (
@@ -1219,7 +1219,7 @@ def sync_pro_from_config(config: dict | None = None) -> tuple[str, str, str, str
         key = str(cfg.get("api_key") or "").strip()
         if not key:
             key = os.environ.get("CLAWMETRY_API_KEY", "").strip()
-        if not key.startswith("cm_"):
+        if not key.startswith(("cm_", "cmnode_")):
             # No cloud account. A self-hosted signed license takes the other
             # path — `clawmetry license activate` provisions the wheel itself.
             return "none", "", "", ""

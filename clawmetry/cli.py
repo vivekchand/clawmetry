@@ -8754,6 +8754,8 @@ def main() -> None:
     )
 
     p_connect = sub.add_parser("connect", help="Activate cloud sync")
+    p_connect.add_argument("--device", action="store_true", help="Pair a new collector from a signed-in browser")
+    p_connect.add_argument("--cloud-managed", action="store_true", help="Request Cloud key custody for a new paired collector")
     p_connect.add_argument("--key", metavar="cm_xxx", help="API key (skip prompt)")
     p_connect.add_argument(
         "--enc-key",
@@ -9912,7 +9914,13 @@ def main() -> None:
         elif args.cmd == "login":
             _cmd_login(args)
         elif args.cmd == "connect":
-            _cmd_connect(args)
+            if args.device:
+                from clawmetry.device_connect import connect
+                connect(args)
+            elif args.cloud_managed:
+                parser.error("--cloud-managed requires --device")
+            else:
+                _cmd_connect(args)
         elif args.cmd == "disconnect":
             _cmd_disconnect(args)
         elif args.cmd == "sync":
