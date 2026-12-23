@@ -79,3 +79,28 @@ def test_scoped_egress(monkeypatch):
     assert sync._post("/ingest/logs", {}, "cmnode_example") == {
         "_outside_collector_scope": True
     }
+
+
+def test_real_transport_keeps_polling_after_pending(monkeypatch):
+    from clawmetry.cli import _post_json
+    import urllib.request
+    import io
+
+    replies = iter(
+        [
+            b'{"code":"ABCDE-FGHIJ"}',
+            b'{"error":"authorization_pending"}',
+            b'{"mode":"denied"}',
+        ]
+    )
+    waits = []
+
+    def transport(*a, **kw):
+        stream = io.BytesIO(next(replies))
+        stream.status = 202 if len(waits) == 1 else 200
+        return stream
+
+    monkeypatch.setattr(urllib.request, "urlopen", transport)
+    with pytest.raises(SystemExit, match="declined"):
+        device.authorize("test", _post_json, sleep=waits.append)
+    assert waits == [5, 5]

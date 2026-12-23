@@ -55,7 +55,9 @@ def authorize(label, post, *, managed=False, sleep=time.sleep, clock=time.monoto
         if status in (0, 429, 503):
             interval = min(30, interval + 5)
             continue
-        if status == 202:
+        if status == 202 or (
+            status == 200 and result.get("error") == "authorization_pending"
+        ):
             continue
         if status != 200 or result.get("mode") != mode:
             raise SystemExit("Pairing expired or was declined. Start a new connection.")
