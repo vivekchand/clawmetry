@@ -93,6 +93,17 @@ PY39_NOT_INSTALLED_DESPITE_39_JOB = (
 # the pin is split in the file (both versions behind mutually exclusive
 # python_full_version markers) and the name comes OUT of this list -- which is
 # what gives Dependabot a marker to preserve on the bump after that.
+#
+# `idna` left this list on 2026-12-23. The measurement above was taken on
+# 2026-11-25 and idna 3.21, the first release declaring Requires-Python
+# >= 3.10, shipped after it: the list went stale rather than wrong, and
+# nothing re-reads PyPI to notice. The weekly `ci-scanners` group bump then
+# wrote idna==3.22 over the unsplit pin and took the 3.9 cell of
+# `Assessment privacy` red (#7197), wedging the directory's security-update
+# stream behind a PR that could not go green. The pin is now split in
+# `ci-api-tests.txt`, and
+# test_measured_names_do_not_contradict_the_py39_dependabot_ceilings below
+# closes the staleness gap with the one check that can be made offline.
 MEASURED_NO_PY39_BOUNDARY = frozenset(
     {
         # ci-api-tests.txt
@@ -101,7 +112,6 @@ MEASURED_NO_PY39_BOUNDARY = frozenset(
         "charset-normalizer",
         "colorama",
         "flask",
-        "idna",
         "itsdangerous",
         "jinja2",
         "markupsafe",
@@ -289,6 +299,65 @@ def test_every_py39_install_site_is_accounted_for():
         "These sets are declared here as 3.9-related but no job with a 3.9 "
         "cell reaches them any more: %s. Remove them from the list, so what "
         "is left describes the repo as it is." % ", ".join(stale)
+    )
+
+
+def test_measured_names_do_not_contradict_the_py39_dependabot_ceilings():
+    """A name ceilinged for 3.9 in dependabot.yml cannot be "no boundary" here.
+
+    MEASURED_NO_PY39_BOUNDARY is a snapshot of PyPI, and a snapshot goes stale
+    silently: the release that crosses the boundary lands weeks later and no
+    check in this repo re-reads the index. `idna` sat in the list from
+    2026-11-25 until 3.21 shipped, and the first thing that noticed was a red
+    `Assessment privacy` on the group bump that rewrote the pin (#7197).
+
+    There is one place the repository already writes down which names have
+    crossed: the `ignore` rules on the `/.github/requirements/py39` Dependabot
+    entry, each one a ceiling with the boundary release in its comment. Those
+    rules are maintained for the same reason and by the same reading of PyPI,
+    so the two must not disagree. When they do -- a name ceilinged there and
+    claimed boundary-free here -- the claim is the stale one, because a
+    ceiling is only ever added after the crossing release is observed.
+
+    This is not a substitute for measuring. It catches exactly the case where
+    the repository already knew and one of its two records had not caught up,
+    which is the case that cost a wedged security-update stream.
+    """
+    config = yaml.safe_load(_read(os.path.join(".github", "dependabot.yml")))
+    ceilinged = set()
+    for entry in config.get("updates") or []:
+        if entry.get("directory") != "/.github/requirements/py39":
+            continue
+        for rule in entry.get("ignore") or []:
+            name = rule.get("dependency-name")
+            if name:
+                ceilinged.add(_normalise(name))
+
+    assert ceilinged, (
+        "No `ignore` rules were read from the /.github/requirements/py39 "
+        "Dependabot entry. That entry carries the 3.10+ ceilings for the "
+        "3.9-resolved sets, so an empty read means this check passes "
+        "vacuously -- the entry was renamed or removed, not emptied."
+    )
+
+    measured = {_normalise(name) for name in MEASURED_NO_PY39_BOUNDARY}
+    contradicted = sorted(measured & ceilinged)
+
+    assert not contradicted, (
+        "These names are ceilinged below Python 3.10 in .github/dependabot.yml's "
+        "/.github/requirements/py39 entry, and are also listed in "
+        "MEASURED_NO_PY39_BOUNDARY as having no release above their pin that "
+        "drops 3.9: %s.\n\n"
+        "Both cannot hold. A ceiling is added only after the crossing release "
+        "is observed on PyPI, so the measurement is the stale record. Split "
+        "the name's pin in every set in PY39_INSTALLED_SETS that pins it "
+        "unsplit -- both versions behind mutually exclusive "
+        "python_full_version markers -- and remove it from "
+        "MEASURED_NO_PY39_BOUNDARY, the way idna was handled in #7197's "
+        "follow-up. Leaving it is what lets the weekly group bump rewrite the "
+        "pin above the boundary and wedge this directory's security-update "
+        "stream behind a PR that cannot go green."
+        % ", ".join(contradicted)
     )
 
 
