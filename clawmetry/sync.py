@@ -1990,6 +1990,10 @@ def _post(path: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
     # nothing leaves the machine until `clawmetry login`/`connect`.
     if not api_key:
         return {"_no_account": True, "sync_allowed": False}
+    if api_key.startswith("cmnode_") and path not in (
+        "/ingest/heartbeat", "/ingest/sessions", "/ingest/system-snapshot"
+    ):
+        return {"_outside_collector_scope": True}
     url = INGEST_URL.rstrip("/") + path
     # INGEST_URL is operator configuration (CLAWMETRY_ENDPOINT >
     # CLAWMETRY_INGEST_URL > the "endpoint" key in ~/.clawmetry/config.json >

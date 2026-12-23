@@ -1,0 +1,81 @@
+import base64
+import hashlib
+
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+from clawmetry import device_connect as device
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_pairing_keeps_secrets_local(managed, capsys):
+    starts = []
+    waits = []
+
+    def post(url, body):
+        if url.endswith("/start"):
+            starts.append(body)
+            return {"code": "ABCDE-FGHIJ"}, 200
+        assert (
+            hashlib.sha256(body["device"].encode()).hexdigest()
+            == starts[0]["device_hash"]
+        )
+        if len(waits) == 1:
+            return {}, 429
+        if len(waits) == 2:
+            return {}, 202
+        public = serialization.load_der_public_key(
+            base64.b64decode(starts[0]["public"])
+        )
+        sealed = public.encrypt(
+            bytes(range(32)),
+            padding.OAEP(
+                mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None
+            ),
+        )
+        return {
+            "node_id": "collector-test",
+            "sealed": base64.b64encode(sealed).decode(),
+            "mode": starts[0]["mode"],
+        }, 200
+
+    cfg = device.authorize("test", post, managed=managed, sleep=waits.append)
+    assert waits == [5, 10, 10]
+    assert cfg["key_mode"] == ("managed" if managed else "private")
+    assert (
+        hashlib.sha256(cfg["api_key"].encode()).hexdigest() == starts[0]["token_hash"]
+    )
+    assert base64.urlsafe_b64decode(cfg["encryption_key"] + "=") == bytes(range(32))
+    out = capsys.readouterr().out
+    assert "ABCDE-FGHIJ" in out
+    for secret in (cfg["api_key"], cfg["encryption_key"]):
+        assert secret not in out and secret not in str(starts)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        ({}, 410),
+        ({"mode": "managed"}, 200),
+        ({"mode": "private", "sealed": "invalid"}, 200),
+    ],
+)
+def test_bad_response_cannot_change_private_mode(reply):
+    with pytest.raises(SystemExit):
+        device.authorize(
+            "test",
+            lambda url, body: (
+                ({"code": "ABCDE-FGHIJ"}, 200) if url.endswith("/start") else reply
+            ),
+            sleep=lambda _: None,
+        )
+
+
+def test_scoped_egress(monkeypatch):
+    from clawmetry import config, sync
+
+    monkeypatch.setattr(config, "is_cloud_disabled", lambda: False)
+    assert sync._post("/ingest/logs", {}, "cmnode_example") == {
+        "_outside_collector_scope": True
+    }
