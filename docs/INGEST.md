@@ -65,7 +65,7 @@ The receiver keeps no intake queue of its own. It answers 200 only after the loc
 
 | Path | Identity |
 | - | - |
-| `/v1/logs` | A hash of the sender's ``service.name``, the session, the event name, the record's own ``time_unix_nano`` and ``observed_time_unix_nano``, its body and every attribute. A retried record replaces itself. Two model calls that differ in their own time or in any attribute (a request id, for example) are two records and both are counted; two that are identical in all of these are one. |
+| `/v1/logs` | A hash of the sender's ``service.name``, the session, the event name, the record's own ``time_unix_nano`` and ``observed_time_unix_nano``, its valid nonzero trace and span IDs, its body and every attribute. A retried record replaces itself. Two model calls that differ in their own time or in any attribute (a request id, for example) are two records and both are counted; two that are identical in all of these are one. **Upgrade note (#7166)** Drain pending retries before switching to or from a version that ignores trace and span IDs. Older rows lack those IDs, so replaying a contextual log across versions can count it again. Logs without valid IDs retain their original identity. |
 | `/v1/traces` | The span's ``span_id``. A re-delivered span replaces the stored one, so a later delivery carrying a corrected end time or status overwrites the first. The live tiles count a span once per ``trace_id`` and ``span_id``. |
 | `/v1/metrics` | Runtime-profile metrics are stored keyed by a hash of the sender, the session, the metric name, the data point's own time, its attributes and its value. Other metrics count once per data point that carries its own time; a point with no time cannot be told apart from a new one. |
 

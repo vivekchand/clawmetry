@@ -5683,7 +5683,16 @@ def _otlp_repo_key(value):
     return raw or None
 
 
-def _otlp_record_id(service_name, session_id, event_name, rec, attrs):
+def _otlp_log_id(value, width):
+    """Normalize protobuf bytes and OTLP JSON hex. Zero IDs mean absent."""
+    value = _hex(value).lower()
+    if (len(value) == width and value != "0" * width
+            and _re.fullmatch("[0-9a-f]+", value)):
+        return value
+    return ""
+
+
+def _otlp_record_id(service_name, session_id, event_name, rec, attrs, trace_id, span_id):
     """Deterministic id for one log record, so a retried batch REPLACEs
     instead of double-counting.
 
@@ -5692,7 +5701,7 @@ def _otlp_record_id(service_name, session_id, event_name, rec, attrs):
     delivery is a second $4.10, and spend that inflates on a network blip is
     worse than no spend number at all. The record carries no id of its own, so
     we hash what identifies it: emitter, session, event name, its own
-    nanosecond timestamp, body, and every attribute.
+    nanosecond timestamp, trace context, body, and every attribute.
     """
     # Two decoders reach here: the protobuf message (``HasField``) and the
     # OTLP/JSON shim (a plain object with a ``body`` attribute and no
@@ -5722,6 +5731,10 @@ def _otlp_record_id(service_name, session_id, event_name, rec, attrs):
     except Exception:
         pass
     joined = "\x1f".join(parts).encode("utf-8", "replace")
+    # Keep the original key byte-for-byte for context-free logs. A separate
+    # prefix prevents ordinary attribute names from mimicking context fields.
+    if trace_id or span_id:
+        joined = b"otlp-log-context:" + trace_id.encode() + b":" + span_id.encode() + b":" + joined
     return hashlib.sha256(joined).hexdigest()[:32]
 
 
@@ -5920,8 +5933,10 @@ def _process_otlp_logs(pb_data, content_encoding=None, content_type=None, runtim
                     event_name = str(_f(attrs, "event.name") or "")
                 suffix = _otlp_event_suffix(event_name)
 
+                trace_id = _otlp_log_id(getattr(rec, "trace_id", None), 32)
+                span_id = _otlp_log_id(getattr(rec, "span_id", None), 16)
                 record_id = _otlp_record_id(
-                    service_name, ledger_session_id, event_name, rec, attrs
+                    service_name, ledger_session_id, event_name, rec, attrs, trace_id, span_id
                 )
                 # The tiles must not count a retried batch twice. The DuckDB
                 # write below is idempotent on record_id; this is the same
@@ -6066,7 +6081,9 @@ def _process_otlp_logs(pb_data, content_encoding=None, content_type=None, runtim
                     "tool_name": tool_name,
                     "decision": decision,
                     "success": success,
+                    "trace_id": trace_id or None,
                     "attributes": {
+                        **({"span_id": span_id} if span_id else {}),
                         "resource": resource_attrs,
                         "record": attrs,
                         "repo_raw": repo_raw,

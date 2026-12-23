@@ -606,6 +606,66 @@ def test_redelivered_log_export_changes_no_total_and_no_tile(client, store, tile
     assert otlp_intake.snapshot()["signals"]["logs"]["items"]["already_stored"] == 2
 
 
+@pytest.mark.parametrize("vary", ["trace_id", "span_id"])
+def test_distinct_log_context_survives_cross_format_retry(client, store, tiles, vary):
+    t = int(time.time()) - 1
+    calls = [_api_request(t), _api_request(t)]
+    for call in calls:
+        call.trace_id = b"\xab" * 16
+        call.span_id = b"\xcd" * 8
+    setattr(calls[1], vary, b"\xef" * len(getattr(calls[1], vary)))
+    wire = _logs(calls)
+    assert _post(client, "logs", wire).status_code == 200
+    assert _cost_by_team(store)["cost_usd"] == pytest.approx(8.20)
+
+    # Protobuf JSON uses base64 for bytes. OTLP JSON requires hex IDs.
+    from google.protobuf.json_format import MessageToDict
+    data = MessageToDict(logs_service_pb2.ExportLogsServiceRequest.FromString(wire))
+    records = data["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+    for row, call in zip(records, calls):
+        row.update(traceId=call.trace_id.hex().upper(), spanId=call.span_id.hex())
+    assert _post(client, "logs", json.dumps(data), "application/json").status_code == 200
+    rows = store.query_otlp_records(session_id="sess-oia")
+    assert len(rows) == 2
+    assert {(r["trace_id"], r["attributes"]["span_id"]) for r in rows} == {
+        (c.trace_id.hex(), c.span_id.hex()) for c in calls
+    }
+    assert _cost_by_team(store)["cost_usd"] == pytest.approx(8.20)
+    assert [c for c, _ in tiles].count("cost") == 2
+
+
+def test_log_context_after_reopen_preserves_legacy_rows(client, store, ls, monkeypatch):
+    # Old receivers stored contextual logs exactly like context-free logs.
+    call = _api_request(int(time.time()))
+    legacy = _logs([call])
+    assert _post(client, "logs", legacy).status_code == 200
+    call.span_id = b"\xab" * 8
+    contextual = _logs([call])
+    assert _post(client, "logs", contextual).status_code == 200
+    store.stop()
+    _d._otlp_seen_ids.clear()
+    _d._otlp_seen_order.clear()
+    reopened = ls.LocalStore()
+    monkeypatch.setattr(ls, "get_store", lambda read_only=False: reopened)
+    try:
+        for body in (contextual, legacy):
+            assert _post(client, "logs", body).status_code == 200
+        assert _cost_by_team(reopened)["cost_usd"] == pytest.approx(8.20)
+        assert len(reopened.query_otlp_records(session_id="sess-oia")) == 2
+    finally:
+        reopened.stop()
+
+
+def test_invalid_log_context_keeps_contextless_identity(client, store):
+    call = _api_request(int(time.time()))
+    for trace, span in [(b"", b""), (bytes(16), bytes(8)), (b"bad", b"bad")]:
+        call.trace_id, call.span_id = trace, span
+        assert _post(client, "logs", _logs([call])).status_code == 200
+    rows = store.query_otlp_records(session_id="sess-oia")
+    assert len(rows) == 1
+    assert not rows[0]["trace_id"]
+
+
 def test_two_distinct_model_calls_are_two_charges(client, store):
     """A provider retry the sender billed again is a different call: its own
     time, its own request id. It must stay a second charge."""

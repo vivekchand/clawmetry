@@ -11670,7 +11670,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         "agent_type", "service_name", "model", "provider", "cost_usd",
         "tokens_input", "tokens_output", "token_count", "duration_ms",
         "tool_name", "decision", "success", "attributes",
-        # REQ-OBS-GWY-001: NULL on agent rows, set on gateway usage rows.
+        # REQ-OBS-GWY-001: gateway fields. Agent logs may also supply trace_id.
         "source", "cost_source", "trace_id", "response_id", "key_alias",
         "team_alias",
     )
