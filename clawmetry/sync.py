@@ -15853,6 +15853,7 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
         return 0
     rows: list = []
     session_models: dict[str, str] = {}
+    malformed = 0
     with open(log_path, "rb") as fh:
         fh.seek(offset)
         for _ in range(5000):
@@ -15863,12 +15864,21 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
             try:
                 line = json.loads(raw)
             except Exception:
+                malformed += 1
+                continue
+            if not isinstance(line, dict):
+                malformed += 1
                 continue
             model = str(line.get("model") or "")
-            ti = int(line.get("input_tokens") or 0)
-            to = int(line.get("output_tokens") or 0)
-            cr = int(line.get("cache_read_tokens") or 0)
-            cw = int(line.get("cache_write_tokens") or 0)
+            try:
+                ti = int(line.get("input_tokens") or 0)
+                to = int(line.get("output_tokens") or 0)
+                cr = int(line.get("cache_read_tokens") or 0)
+                cw = int(line.get("cache_write_tokens") or 0)
+            except (TypeError, ValueError, OverflowError):
+                # Pricing a partial set of counters would understate the cost.
+                malformed += 1
+                continue
             if not model or not (ti or to or cr or cw):
                 continue
             sess = str(line.get("session") or "").strip() or "unknown"
@@ -15897,6 +15907,8 @@ def sync_vm_usage_log(config: dict, state: dict, paths: dict) -> int:
                                    "cache_creation_input_tokens": cw}},
             })
             session_models[ns_sess] = model
+    if malformed:
+        log.warning("vm-usage skipped malformed records (count=%d)", malformed)
     if not rows:
         mark["offset"] = offset
         return 0

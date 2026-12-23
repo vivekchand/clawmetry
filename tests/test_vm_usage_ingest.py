@@ -110,6 +110,50 @@ def test_offset_advances_and_rotation_resets(iso_sync, tmp_path, monkeypatch):
         assert sync.sync_vm_usage_log({"node_id": "n"}, state, {}) == 1
 
 
+def test_vm_usage_skips_malformed_rows_between_calls(iso_sync, tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    sync, ls = iso_sync
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_LOG", str(log))
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_RUNTIME", "picoclaw")
+    monkeypatch.setattr(sync, "_sync_allowed", lambda: True)
+    _write_log(log, n=1, start=1700000000)
+    with log.open("a") as fh:
+        fh.write('{"model":"demo","input_tokens":"unknown","output_tokens":1}\n')
+        fh.write('{"model":"demo","input_tokens":1,"output_tokens":[2]}\n')
+        fh.write('{"model":"demo","input_tokens":1,"cache_read_tokens":1e400}\n')
+        fh.write('{"model":"demo","input_tokens":1,"cache_write_tokens":"N/A"}\n')
+        fh.write('null\nnot JSON\n')
+    _write_log(log, n=1, start=1700000001)
+
+    state = {}
+    with patch.object(sync.log, "warning") as warn:
+        assert sync.sync_vm_usage_log({"node_id": "n1"}, state, {}) == 2
+        warn.assert_called_once_with("vm-usage skipped malformed records (count=%d)", 6)
+    assert state["vm_usage_log"]["offset"] == log.stat().st_size
+    assert sync.sync_vm_usage_log({"node_id": "n1"}, state, {}) == 0
+    assert ls.get_store()._fetch(
+        "SELECT message_count, total_tokens FROM sessions", []
+    ) == [(2, 2400)]
+
+
+def test_vm_usage_skips_bad_record_but_retries_partial_tail(iso_sync, tmp_path, monkeypatch):
+    sync, _ = iso_sync
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_LOG", str(log))
+    monkeypatch.setenv("CLAWMETRY_VM_USAGE_RUNTIME", "picoclaw")
+    monkeypatch.setattr(sync, "_sync_allowed", lambda: True)
+    log.write_bytes(b'[]\n{"model":"demo","input_tokens":"')
+    state = {}
+    assert sync.sync_vm_usage_log({"node_id": "n1"}, state, {}) == 0
+    assert state["vm_usage_log"]["offset"] == len(b"[]\n")
+    with log.open("ab") as fh:
+        fh.write(b'10"}\n')
+    assert sync.sync_vm_usage_log({"node_id": "n1"}, state, {}) == 1
+    assert state["vm_usage_log"]["offset"] == log.stat().st_size
+
+
 def test_allowlist_blocks_self_reporting_runtimes(iso_sync, tmp_path, monkeypatch):
     sync, ls = iso_sync
     log = tmp_path / "llm-usage.jsonl"
