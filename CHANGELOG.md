@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Usage accounting for OTLP and VM imports
+
+- OTLP logs with different valid trace or span IDs now count separately when timestamps and other fields match (#7177). Retries still count once. Drain pending exporter retries before upgrading or rolling back because older records lack those IDs and can be counted again across the change.
+- A malformed token counter no longer blocks later VM usage imports (#7172). Complete malformed records are skipped with a count-only warning. Partial lines wait for the next poll.
+- Verified with cross-format retries, a DuckDB restart, a clean install without protobuf and VM importer regression tests.
+
 ### Muse runtime wiring, audit export, and role checks
 
 - Muse (the personal agent, distinct from Muse Code) joins the runtime catalogue as a Pro-only paid runtime: trial, Pro and Enterprise unlock it, Starter does not. The adapter ships in clawmetry-pro; this package carries the catalogue entry, the loader spec, session-prefix registration and UI wiring. Muse sessions ingest in full by default instead of stopping at the most-recent-50 family cap, so detected sessions are not silently left out of the local store.
