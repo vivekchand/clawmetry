@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Browser approval for unattended collectors (#7179)
+
+- Run `clawmetry connect --device` in a new profile and match the fingerprint in the signed-in browser. The machine receives a credential limited to one new collector, without copying an account key into chat.
+- Private encryption is the default. Keep a backup of the collector key before clearing browser storage. Adding `--cloud-managed` and approving managed recovery lets ClawMetry recover the new key and read that node’s data. Existing nodes keep their encryption settings.
+- Verified both pairing modes with isolated PostgreSQL and Cloud KMS, including pending polls and rejection of mismatched responses. The feature passed the required CI gate. Production managed recovery needs the matching Cloud image.
+
 ### Usage accounting for OTLP and VM imports
 
 - OTLP logs with different valid trace or span IDs now count separately when timestamps and other fields match (#7177). Retries still count once. Drain pending exporter retries before upgrading or rolling back because older records lack those IDs and can be counted again across the change.
