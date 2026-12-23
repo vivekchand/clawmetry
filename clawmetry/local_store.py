@@ -6537,11 +6537,9 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
     ) -> list[dict[str, Any]]:
         """Read per-session outcome rows for the dashboard tile / drill-down.
 
-        For sessions where ``outcome`` is NULL (classifier hasn't run yet),
-        we run it inline so the API never returns "unlabeled" — first-load
-        of the dashboard would otherwise show 0% success rate on fresh
-        installs. The inline classification persists the result so the
-        next call is a pure SELECT.
+        Try to classify up to 200 missing or stale outcomes inline and
+        persist the results. A missing outcome can remain NULL until a
+        later read, so callers must handle unclassified sessions.
 
         ``since`` / ``until`` filter on ``last_active_at`` (ISO strings).
         """
