@@ -400,6 +400,89 @@ updates:
     cooldown:
       default-days: 7
 
+  # pip -- desktop/requirements-dev.txt, the desktop shell's build/dev set.
+  #
+  # This file had NEITHER half of the dependency-freshness story. It gets no
+  # advisory verdict: it is declared UNAUDITABLE in
+  # .github/requirements/audit-acceptance.json because PyGObject's sdist
+  # metadata generation needs the girepository-2.0 system library, which a
+  # bare runner does not carry, so pip cannot resolve the set and
+  # scripts/audit_python_pins.py records "no verdict available" rather than a
+  # clean bill. And until this entry it was under no Dependabot stream either,
+  # so nothing moved its floors forward on a schedule.
+  #
+  # The file's own header is explicit that the first gap has already cost
+  # something: its floors "were last written on 2026-10-25 as whatever was
+  # current that day, and drifted", and it names the drift it found when
+  # somebody eventually looked by hand. The bundle jobs install the
+  # hash-pinned .github/requirements/desktop-bundle.txt instead, so no build
+  # ever exercised these floors -- but README.md documents
+  # `pip install -r desktop/requirements-dev.txt` as the local path, which is
+  # the exposure that header describes.
+  #
+  # This entry closes the UPDATE half only, and it is worth stating plainly
+  # that the audit half stays open: an advisory naming a version inside these
+  # floors still produces no verdict in CI. What changes is that the floors
+  # stop sitting still between the hand inspections -- Dependabot resolves pip
+  # requirements from registry metadata rather than by building the set, so it
+  # can propose a bump on a file the advisory gate cannot resolve. If it
+  # cannot resolve this one either it opens nothing and says so on the
+  # repository's Dependabot page, which is no worse than the silence here now.
+  #
+  # Not grouped: this set is five floors, and a desktop bundler bump
+  # (pyinstaller) is a different review from a TLS-trust bump (certifi) --
+  # the three bundle jobs are what re-prove the first and nothing re-proves
+  # the second.
+  - package-ecosystem: "pip"
+    directory: "/desktop"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+    cooldown:
+      default-days: 7
+
+  # pip -- examples/otel/support-bot/requirements.txt, the OTLP support-bot
+  # recipe users copy out of the public repository.
+  #
+  # Already inside the advisory gate (scripts/audit_python_pins.py names it
+  # directly), so unlike the desktop set above this one does get a verdict;
+  # what it lacked was anything to act on that verdict. Its floors are ranges
+  # (`flask>=3.1,<4`), so an advisory fix inside the range is already
+  # installable for anyone who copies the file today -- the reason to move the
+  # floor anyway is that the recipe is published guidance, and a floor below a
+  # fixed version is guidance to install a vulnerable one.
+  #
+  # `directory` is the LEAF, deliberately, not `/examples/otel`. Dependabot
+  # scans subdirectories under a configured directory, and the sibling recipe
+  # examples/otel/langgraph/requirements.txt must not be scanned: it is one
+  # leg of a three-way coupling (tests/test_otel_recipe_langgraph.py carries
+  # the versions in its own PINS dict and asserts the recipe file, the
+  # hash-pinned .github/requirements/otel-recipe-langgraph.txt and
+  # docs/OTEL_RECIPE_LANGGRAPH.md all agree). Dependabot can only write inside
+  # the directory it is configured for, so a bump there moves one leg of three
+  # and fails "Syntax & Lint" by construction. That is the same breakage the
+  # `otel-recipe-langgraph.txt` exclusion above was added to stop, reached
+  # from the other side. Lift this when that coupling is what changes.
+  #
+  # Two manifests are still deliberately uncovered: integrations/nat
+  # declares `dependencies = []` (stdlib only; its extras are an optional
+  # nvidia-nat and pytest), and the repository-root package.json declares no
+  # dependencies at all and has no lockfile -- it carries two shell-script
+  # aliases. Neither has anything for an update stream to move.
+  - package-ecosystem: "pip"
+    directory: "/examples/otel/support-bot"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+    cooldown:
+      default-days: 7
+
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"

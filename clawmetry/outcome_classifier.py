@@ -817,7 +817,7 @@ def aggregate_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
     Output matches the ``/api/outcomes`` contract:
 
         {
-            "total":           247,
+            "total":           248,
             "success":         220,
             "failed":           18,
             "escalated":         9,
@@ -825,9 +825,13 @@ def aggregate_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "ongoing":           0,
             "waiting":           0,
             "tool_call_stuck":   0,
-            "success_rate":   0.880,   # success / (success + failed + loop + stuck)
-            "needed_human_rate": 0.036,  # escalated / total
+            "unclassified":      1,
+            "success_rate":  0.9244,   # success / (success + failed + loop + stuck)
+            "needed_human_rate": 0.0363,  # escalated / total
         }
+
+    Sessions without a recognized label count toward ``total`` and
+    ``unclassified``. They do not contribute to the success rate.
 
     ``success_rate`` deliberately excludes ``ongoing`` and ``waiting`` (both
     still in flight — see ``IN_FLIGHT_OUTCOMES``) and
@@ -845,18 +849,14 @@ def aggregate_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
         OUTCOME_ONGOING: 0,
         OUTCOME_WAITING: 0,
         OUTCOME_TOOL_CALL_STUCK: 0,
+        "unclassified": 0,
     }
     for r in rows or []:
         if not isinstance(r, dict):
             continue
         raw_outcome = r.get("outcome")
-        o = raw_outcome.strip().lower() if isinstance(raw_outcome, str) else ""
-        # An unrecognised label lands in ``success`` (below), so every label
-        # this module can emit MUST have a bucket here.
-        if o in counts:
-            counts[o] += 1
-        else:
-            counts[OUTCOME_SUCCESS] += 1
+        label = raw_outcome.strip().lower() if isinstance(raw_outcome, str) else ""
+        counts[label if label in counts else "unclassified"] += 1
     total = sum(counts.values())
     finished = (
         counts[OUTCOME_SUCCESS]
@@ -868,13 +868,7 @@ def aggregate_outcomes(rows: list[dict[str, Any]]) -> dict[str, Any]:
     needed_human = (counts[OUTCOME_ESCALATED] / total) if total else 0.0
     return {
         "total": total,
-        "success": counts[OUTCOME_SUCCESS],
-        "failed": counts[OUTCOME_FAILED],
-        "escalated": counts[OUTCOME_ESCALATED],
-        "cognitive_loop": counts[OUTCOME_COGNITIVE_LOOP],
-        "ongoing": counts[OUTCOME_ONGOING],
-        "waiting": counts[OUTCOME_WAITING],
-        "tool_call_stuck": counts[OUTCOME_TOOL_CALL_STUCK],
+        **counts,
         "success_rate": round(success_rate, 4),
         "needed_human_rate": round(needed_human, 4),
     }
