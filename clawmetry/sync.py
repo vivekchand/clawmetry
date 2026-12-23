@@ -1990,6 +1990,10 @@ def _post(path: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
     # nothing leaves the machine until `clawmetry login`/`connect`.
     if not api_key:
         return {"_no_account": True, "sync_allowed": False}
+    if api_key.startswith("cmnode_") and path not in (
+        "/ingest/heartbeat", "/ingest/sessions", "/ingest/system-snapshot"
+    ):
+        return {"_outside_collector_scope": True}
     url = INGEST_URL.rstrip("/") + path
     # INGEST_URL is operator configuration (CLAWMETRY_ENDPOINT >
     # CLAWMETRY_INGEST_URL > the "endpoint" key in ~/.clawmetry/config.json >
@@ -9720,7 +9724,8 @@ def record_local_heartbeat(config: dict) -> None:
             "ts": datetime.now(timezone.utc).isoformat(),
             "platform": platform.system(),
             "version": _get_version(),
-            "e2e": bool(config.get("encryption_key")),
+            "encrypted": bool(config.get("encryption_key")),
+            "e2e": bool(config.get("encryption_key")) and config.get("key_mode") != "managed",
             "local_only": True,
         }
         try:
@@ -9777,7 +9782,8 @@ def send_heartbeat(config: dict) -> bool:
         "ts": datetime.now(timezone.utc).isoformat(),
         "platform": platform.system(),
         "version": _get_version(),
-        "e2e": bool(config.get("encryption_key")),
+        "encrypted": bool(config.get("encryption_key")),
+        "e2e": bool(config.get("encryption_key")) and config.get("key_mode") != "managed",
         "ollama": _detect_ollama_for_heartbeat(),
         "node_meta": _build_node_meta(),
         # Persistent per-install identity (~/.clawmetry/install_id) so the
@@ -26705,7 +26711,9 @@ def run_daemon() -> None:
     except Exception as _cw:
         log.debug("claim-watcher start skipped: %s", _cw)
     paths = detect_paths()
-    enc = "🔒 E2E encrypted" if config.get("encryption_key") else "⚠️  unencrypted"
+    enc = "⚠️  unencrypted"
+    if config.get("encryption_key"):
+        enc = "🔒 Cloud-managed encryption" if config.get("key_mode") == "managed" else "🔒 E2E encrypted"
     try:
         from clawmetry.config import is_cloud_disabled as _is_cd
         _local_only = _is_cd()
