@@ -9,7 +9,15 @@ from clawmetry import device_connect as device
 
 
 @pytest.mark.parametrize("managed", [True, False])
-def test_pairing_keeps_secrets_local(managed, capsys):
+def test_pairing_keeps_secrets_local(managed, capsys, monkeypatch):
+    # Known protocol test vector for a random bearer identifier.
+    samples = iter(["d" * 43, "t" * 43])
+
+    def sample(size):
+        assert size == 32
+        return next(samples)
+
+    monkeypatch.setattr(device.secrets, "token_urlsafe", sample)
     starts = []
     waits = []
 
@@ -43,8 +51,9 @@ def test_pairing_keeps_secrets_local(managed, capsys):
     cfg = device.authorize("test", post, managed=managed, sleep=waits.append)
     assert waits == [5, 10, 10]
     assert cfg["key_mode"] == ("managed" if managed else "private")
-    assert (
-        hashlib.sha256(cfg["api_key"].encode()).hexdigest() == starts[0]["token_hash"]
+    assert cfg["api_key"] == "cmnode_" + "t" * 43
+    assert starts[0]["token_hash"] == (
+        "38d233c0706dca906f7a7d35978e2d2e831acf308fe09bddc6b4fe75fab73ea6"
     )
     assert base64.urlsafe_b64decode(cfg["encryption_key"] + "=") == bytes(range(32))
     out = capsys.readouterr().out
