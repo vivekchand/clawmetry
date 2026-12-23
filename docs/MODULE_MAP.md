@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-395 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+396 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -233,6 +233,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/detector_swarm.py` | medium | Are sessions that should be independent behaving as if they're coordinated? |
 | `clawmetry/detectors.py` | large | research-backed, judge-free, CPU-cheap trajectory anomaly detectors over a session's recent event sequence (issue #2999). |
 | `clawmetry/deterministic_evaluators.py` | medium | cheap, code-based checks on sessions. |
+| `clawmetry/device_connect.py` | small | Owner-approved connection for a new, unattended cloud collector. |
 | `clawmetry/distinfo_cleanup.py` | small | prune stale dist-info left by partial upgrades. |
 | `clawmetry/dives_prompt.py` | medium | prompt template + schema descriptor for Dives. |
 | `clawmetry/dives_sql_safety.py` | medium | SQL safety validator for ClawMetry Dives (AI SQL -> chart over local DuckDB). |
