@@ -333,6 +333,23 @@ def test_api_outcomes_endpoint_returns_aggregate(isolated_store):
     assert body["_source"] == "local_store"
 
 
+@pytest.mark.parametrize("rows, source", [(None, "unavailable"), ([], "local_store")])
+def test_outcome_details_distinguish_unavailable_from_empty(monkeypatch, rows, source):
+    from flask import Flask
+    import routes.sessions as sessions
+
+    monkeypatch.setattr(sessions, "_ls_call", lambda *a, **kw: rows)
+    app = Flask(__name__)
+    app.register_blueprint(sessions.bp_sessions)
+    client = app.test_client()
+    for outcome in ("failed", "escalated"):
+        response = client.get(f"/api/outcomes/sessions?outcome={outcome}&window=1d")
+        assert response.status_code == 200
+        assert response.get_json() == {
+            "outcome": outcome, "window": "1d", "count": 0, "sessions": [], "_source": source,
+        }
+
+
 def test_outcome_drilldown_scopes_before_limiting(isolated_store, monkeypatch):
     from flask import Flask
     import routes.sessions as sessions

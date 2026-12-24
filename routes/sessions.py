@@ -7976,9 +7976,8 @@ def api_outcomes():
       ``agent_type`` — default ``openclaw``.
 
     Returns the shape ``clawmetry.outcome_classifier.aggregate_outcomes``
-    produces plus a ``window`` echo + ``_source`` tag. On total-failure
-    paths (DuckDB unreachable + no fallback) we still 200 with zeros so
-    the tile renders "No completed tasks yet" instead of a JS error.
+    produces plus a ``window`` echo + ``_source`` tag. An unavailable store
+    returns HTTP 200 with zero counts and ``_source: unavailable``.
     """
     from clawmetry.outcome_classifier import aggregate_outcomes
     window = (request.args.get("window") or "1d").lower()
@@ -8163,8 +8162,8 @@ def api_outcomes_sessions():
         since=since,
         runtime=request.args.get("runtime") or None,
         limit=2000,
-    ) or []
-    filtered = [r for r in rows if (r.get("outcome") or "") == outcome][:limit]
+    )
+    filtered = [r for r in (rows or []) if (r.get("outcome") or "") == outcome][:limit]
     # Slim the payload — the drill-down UI needs id/title/cost/timestamp only.
     out = [
         {
@@ -8184,7 +8183,7 @@ def api_outcomes_sessions():
         "window":  window,
         "count":   len(out),
         "sessions": out,
-        "_source": "local_store",
+        "_source": "unavailable" if rows is None else "local_store",
     })
 
 

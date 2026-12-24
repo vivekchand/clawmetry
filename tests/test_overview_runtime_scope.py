@@ -446,3 +446,65 @@ async function fetchJsonWithTimeout(url) {
 """
     result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_outcome_read_failures_never_look_like_empty_results():
+    src = _src(_APP_JS)
+    start = src.index("async function loadOutcomeTile()")
+    script = src[start:src.index("async function loadReliabilityCard()", start)]
+    script += """
+const assert = require('node:assert/strict');
+const summary = {}, detail = {style: {display: 'none'}}, body = {};
+const els = {'outcome-tile-summary': summary, 'outcome-drilldown': detail, 'outcome-drilldown-body': body};
+const document = {getElementById: id => els[id]};
+const t = (key, args, fallback) => fallback, escapeHtml = s => s;
+let totals, replies;
+const _cmTileFetch = async () => totals;
+const fetchJsonWithTimeout = async () => {
+  const reply = replies.shift();
+  if (reply instanceof Error) throw reply;
+  return reply;
+};
+async function expand(...results) {
+  if (detail.style.display !== 'none') await toggleOutcomeDrilldown();
+  replies = results;
+  await toggleOutcomeDrilldown();
+  return body.innerHTML;
+}
+(async () => {
+  totals = {total: 0, _source: 'unavailable'};
+  await loadOutcomeTile();
+  assert.match(summary.innerHTML, /Retry/);
+  totals = {total: 0, _source: 'local_store'};
+  await loadOutcomeTile();
+  assert.match(summary.textContent, /No completed tasks/);
+
+  const empty = {sessions: []}, missing = {sessions: [], _source: 'unavailable'};
+  const ok = {sessions: [{title: 'real row'}]};
+  assert.match(await expand(empty, empty), /Nothing flagged/);
+  for (const results of [[missing, empty], [empty, missing], [missing, missing], [{}, empty]]) {
+    assert.match(await expand(...results), /Could not load/);
+  }
+  for (const [first, second, label] of [[missing, ok, /Failures/], [ok, new Error('timeout'), /Escalations/]]) {
+    const html = await expand(first, second);
+    assert.match(html, label);
+    assert.match(html, /real row/);
+    assert.match(html, /Could not load/);
+  }
+  assert.doesNotMatch(await expand(ok, empty), /Could not load/);
+
+  // Closing and reopening the same filter must invalidate the previous read.
+  await toggleOutcomeDrilldown();
+  let finish;
+  replies = [new Promise(resolve => { finish = resolve; })];
+  const stale = toggleOutcomeDrilldown();
+  const fresh = await expand(empty, ok);
+  finish(missing);
+  await stale;
+  assert.match(fresh, /real row/);
+  assert.equal(body.innerHTML, fresh);
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
