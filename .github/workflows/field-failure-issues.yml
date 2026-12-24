@@ -162,21 +162,26 @@ jobs:
             if [ -z "$EXISTING" ] || [ "$EXISTING" = "null" ]; then
               CLOSED=$(gh issue list --repo "$REPO" \
                 --search "\"$TITLE\" in:title state:closed" \
-                --json number,closedAt --jq '.[0]' || echo "")
+                --json number,closedAt,updatedAt --jq '.[0]' || echo "")
               if [ -n "$CLOSED" ] && [ "$CLOSED" != "null" ]; then
                 cnum=$(jq -r .number <<<"$CLOSED")
                 cat=$(jq -r .closedAt <<<"$CLOSED")
-                cage=$(( $(date -u +%s) - $(date -u -d "$cat" +%s 2>/dev/null || echo 0) ))
+                now=$(date -u +%s)
+                cage=$(( now - $(date -u -d "$cat" +%s 2>/dev/null || echo 0) ))
                 # One aggregate window. Inside it the signature cannot yet have
                 # stopped, so a report proves nothing about whether the fix worked.
                 if [ "$cage" -lt "$(( ${window:-30} * 86400 ))" ]; then
-                  if [ "$cage" -gt 86400 ]; then
+                  # Comments advance updatedAt but never closedAt. Keep the
+                  # daily refresh clock separate from the aggregate window.
+                  updated=$(jq -r .updatedAt <<<"$CLOSED")
+                  if updated_ts=$(date -u -d "$updated" +%s 2>/dev/null) &&
+                     [ "$((now - updated_ts))" -gt 86400 ]; then
                     gh issue comment "$cnum" --repo "$REPO" --body \
                       "Still in the aggregate: $installs distinct install(s), $events event(s) in the last ${window} days (last seen $last, latest shell ${ver:-unknown}). This issue is closed and the signature has not aged out yet, so this is not evidence the fix failed. Reopen only if it is still reported after $(date -u -d "$cat +${window} days" +%Y-%m-%d 2>/dev/null || echo 'the window closes')." \
                       || echo "could not comment on #$cnum"
                     echo "noted on recently-closed #$cnum ($TITLE)"
                   else
-                    echo "skip: recently closed #$cnum, noted less than a day ago ($TITLE)"
+                    echo "skip refresh on recently closed #$cnum ($TITLE)"
                   fi
                   continue
                 fi
