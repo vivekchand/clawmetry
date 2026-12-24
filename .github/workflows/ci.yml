@@ -399,6 +399,23 @@ jobs:
       - name: Requirement sets installed on 3.9 carry their marker splits
         run: python3 -m pytest tests/test_requirements_py39_unsplit_pins.py -q
 
+      # The same class of silent stream failure, one layer out: not a bump that
+      # cannot go green, but an entry whose pull request is never created at all.
+      # Every update job for the npm entry at /.github/actions/setup-openclaw is
+      # refused after the updater has already resolved the version and written
+      # the files -- 400 "The request contains invalid or unauthorized changes",
+      # job ends `dependency_file_not_supported`. Two of the four measured
+      # failures were SECURITY updates (domutils and hono, 2026-12-22) whose fix
+      # #7169 then had to raise by hand.
+      #
+      # Nothing required reads a red Dependabot job, so the only signal is one
+      # nobody looks at. This asserts no NEW npm entry is rooted under .github/,
+      # that the one that cannot move is declared with its measurement, and that
+      # the npm audit sweep still reaches its lockfile -- the one control that
+      # still surfaces an advisory Dependabot cannot fix there.
+      - name: No npm Dependabot entry sits where it cannot open a pull request
+        run: python3 -m pytest tests/test_dependabot_npm_github_dir.py -q
+
       # The LiteLLM pin set raises several packages by hand, above what litellm
       # itself pins, because the resolved version carries an open advisory. The
       # file's header lists those floors as prose -- spelled `Name==Version`,
