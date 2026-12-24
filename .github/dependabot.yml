@@ -157,7 +157,7 @@ updates:
       - ".github/requirements/otel-recipe-langgraph.txt"
     # Releases below cannot be installed by the jobs that install these sets,
     # and a hash-pinned install fails the whole job rather than the one
-    # package. The first four are Requires-Python / wheel walls at the
+    # package. The first five are Requires-Python / wheel walls at the
     # interpreter the jobs run (3.11); the 2026-09-12 group bump broke E2E
     # Browser Tests (the required E2E Gate leg, so every OSS PR), Fuzz and
     # Python dependency audit on main at once. Lift each of those when its job
@@ -171,6 +171,8 @@ updates:
         versions: [">=6"]
       - dependency-name: "expression"    # 6.x requires Python >= 3.12
         versions: [">=6"]
+      - dependency-name: "numpy"         # 2.5.x requires Python >= 3.12
+        versions: [">=2.5"]
       # tornado -- a DEPENDENCY cap, not a Requires-Python wall, which is why
       # its rationale is spelled out rather than fitted onto the line above.
       #
