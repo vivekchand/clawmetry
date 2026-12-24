@@ -236,6 +236,23 @@ jobs:
       - name: Every `pip install` is hash-pinned or declared
         run: python3 scripts/check_pip_pins.py
 
+      # The third strand of the same contract: not "is it pinned" but "do the
+      # hashes beside the pin still describe the version beside them". #7214
+      # advanced six pins in ci-litellm-proxy.txt and kept the previous
+      # release's digests, so pip died with "THESE PACKAGES DO NOT MATCH THE
+      # HASHES FROM THE REQUIREMENTS FILE" -- indistinguishable, from the log,
+      # from a tampered index. It also turns this directory's Dependabot
+      # SECURITY-update stream red, the #6912 / #6914 / #6919 failure mode.
+      # Pull requests only: the check is a comparison, and a push to main has
+      # no base to compare against. Offline: no token, no network.
+      - name: Pinned requirement hashes describe their own version
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --depth=1 origin "$BASE_SHA"
+          python3 scripts/check_pin_hash_drift.py --base "$BASE_SHA"
+
   actions-security:
     name: Security audit (workflows, package-lock, Python source)
     runs-on: ubuntu-24.04
