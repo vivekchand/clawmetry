@@ -239,3 +239,53 @@ def test_the_note_does_not_claim_the_fix_failed():
     src = _filing_script()
     assert "not evidence the fix failed" in src
     assert "Reopen only if" in src
+
+@pytest.mark.parametrize("closed_days, updated_hours, expected", [
+    (5, 6, []),          # The last six-hour tick already commented.
+    (5, 24, []),         # At most once a day.
+    (5, 25, ["comment 6492"]),
+    (5, None, []),       # No timestamp to establish that a refresh is due.
+    (31, 6, ["create"]),  # A comment cannot extend the dedupe window.
+])
+def test_closed_refresh_uses_last_activity(tmp_path, closed_days, updated_hours, expected):
+    """Run the filing step with one signature and a previously closed issue."""
+    # Use epoch seconds for the fake clock so this also works without GNU date.
+    now = 10_000_000
+    stubs = r"""
+        curl() {
+            echo '{"window_days":30,"signatures":[{"installs":1,"failure_class":"no_distribution"}]}'
+        }
+        date() {
+            case "$*" in
+                "-u +%s") echo "$NOW" ;;
+                *+%s) [[ "$3" != null ]] || return 1; echo "$3" ;;
+                *) echo "later" ;;
+            esac
+        }
+        gh() {
+            case "$1 $2" in
+                "issue list")
+                    if [[ "$*" == *state:closed* ]]; then
+                        if [[ "$*" == *updatedAt* ]]; then
+                            echo "$CLOSED_ISSUE"
+                        else
+                            jq 'del(.updatedAt)' <<<"$CLOSED_ISSUE"
+                        fi
+                    fi ;;
+                "issue comment") echo "comment $3" >> actions ;;
+                "issue create") echo "create" >> actions ;;
+            esac
+        }
+    """
+    issue = {"number": 6492, "closedAt": now - closed_days * 86400}
+    if updated_hours is not None:
+        issue["updatedAt"] = now - updated_hours * 3600
+    actions = tmp_path / "actions"
+    actions.touch()
+    script = stubs + _filing_script().replace("/tmp/live-", "live-")
+    env = dict(os.environ, NOW=str(now), CLOSED_ISSUE=json.dumps(issue), REPO="test/repo",
+               MIN_INSTALLS="1", FAILURES_URL="unused")
+    proc = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert actions.read_text().splitlines() == expected
