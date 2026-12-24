@@ -1382,6 +1382,7 @@ jobs:
             tests/test_alert_evaluator_unit.py \
             tests/test_review_queue.py \
             tests/test_review_surface.py \
+            tests/test_quality_outcome_line.py \
             tests/test_outcome_classifier.py \
             tests/test_session_live_state.py \
             tests/test_outcome_trend.py \

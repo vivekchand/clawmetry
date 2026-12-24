@@ -23,6 +23,8 @@ from __future__ import annotations
 import pytest
 from flask import Flask
 
+from tests._quality_tab import render_evals_tab
+
 
 def _app():
     from routes.review import bp_review
@@ -141,19 +143,8 @@ def test_an_unknown_verdict_is_rejected(store):
 # ── the live template ───────────────────────────────────────────────────────
 
 
-def _render_evals_tab():
-    from pathlib import Path
-    from flask import render_template
-
-    package = Path(__file__).resolve().parents[1] / "clawmetry"
-    app = Flask(__name__, template_folder=str(package / "templates"),
-                static_folder=str(package / "static"), static_url_path="/static")
-    with app.test_request_context("/"):
-        return render_template("tabs/evals.html", version="unit-fixture", asset_version="unit-fixture")
-
-
 def test_spot_check_panel_is_in_the_rendered_tab():
-    html = _render_evals_tab()
+    html = render_evals_tab()
     for marker in ('id="q-spot"', 'id="q-spot-list"', 'id="q-spot-score"'):
         assert marker in html, f"{marker} missing from the live Quality tab"
 
@@ -161,13 +152,13 @@ def test_spot_check_panel_is_in_the_rendered_tab():
 def test_spot_check_starts_hidden():
     """It reveals itself only once the store answers, so a hosted user does
     not get told their queue is empty when we simply cannot read it."""
-    html = _render_evals_tab()
+    html = render_evals_tab()
     section = html[html.index('id="q-spot"'):]
     assert "hidden" in section[: section.index(">")]
 
 
 def test_quality_assets_use_the_live_flask_static_endpoint():
-    html = _render_evals_tab()
+    html = render_evals_tab()
     assert 'href="/static/css/quality-workspace.css?v=unit-fixture"' in html
     assert 'src="/static/js/quality-workspace.js?v=unit-fixture"' in html
 

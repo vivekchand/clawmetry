@@ -17,6 +17,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from tests._quality_tab import render_evals_tab
+
 
 def _iso(days_ago: float) -> str:
     return (
@@ -108,15 +110,8 @@ def test_snapshot_payload_carries_the_trend_keys(sync_mod):
 # ── the live template ───────────────────────────────────────────────────────
 
 
-def _render_evals_tab():
-    from jinja2 import Environment, FileSystemLoader
-
-    env = Environment(loader=FileSystemLoader("clawmetry/templates"))
-    return env.get_template("tabs/evals.html").render()
-
-
 def test_marks_line_exists_in_the_rendered_tab():
-    html = _render_evals_tab()
+    html = render_evals_tab()
     for marker in ('id="q-outcomes"', 'id="q-oc-cells"', 'id="q-oc-note"'):
         assert marker in html, f"{marker} missing from the live Quality tab"
 
@@ -124,7 +119,7 @@ def test_marks_line_exists_in_the_rendered_tab():
 def test_marks_line_starts_hidden():
     """It reveals itself only once there is a finished task to report, so a
     fresh install sees the report card rather than a row of dashes."""
-    html = _render_evals_tab()
+    html = render_evals_tab()
     section = html[html.index('id="q-outcomes"'):]
     assert "hidden" in section[: section.index(">")]
 
@@ -133,7 +128,7 @@ def test_export_endpoint_is_findable_on_the_tab():
     """"Export instead of compete": if a buyer already runs an evaluation
     platform, the way to send them these runs has to be visible in the
     product, not only in the docs."""
-    html = _render_evals_tab()
+    html = render_evals_tab()
     assert "/api/otel/export?shape=sessions" in html
     assert "qCopyExportUrl" in html
 
@@ -142,6 +137,6 @@ def test_export_line_is_outside_the_judge_footer():
     """The judge nudge hides once a key is set (``_qRenderFooter``). The
     export line must not be inside it, or it disappears for exactly the
     users most likely to want it."""
-    html = _render_evals_tab()
+    html = render_evals_tab()
     footer_end = html.index("</footer>")
     assert html.index('class="q-export"') > footer_end
