@@ -575,6 +575,20 @@ jobs:
       - name: Every pip install is hash-pinned or declared
         run: python3 -m pytest tests/test_pip_pins_declared.py -q
 
+      # The third strand of the pinning contract: whether the hashes beside a
+      # pin still describe the version beside them. Dependabot's ci-scanners
+      # group bump (#7214) advanced six pins in ci-litellm-proxy.txt -- the
+      # opentelemetry-* train and python-multipart -- and left main's hash
+      # block byte-for-byte, so the file declared 1.46.2 next to 1.46.1's
+      # digests. pip refused the install with "THESE PACKAGES DO NOT MATCH THE
+      # HASHES FROM THE REQUIREMENTS FILE", which reads as a tampered index
+      # and took a PyPI lookup per candidate to tell apart from one. The
+      # comparison against the base ref runs in supply-chain.yml, which has a
+      # base to compare against; this line keeps the guard's own logic under
+      # test on every PR. Named explicitly because this job runs FILE LISTS.
+      - name: Pinned requirement hashes describe their own version
+        run: python3 -m pytest tests/test_pin_hash_drift.py -q
+
       # The pinning ratchet above can only see a reference that parses as
       # `owner/repo@ref`. A value that is none of the four valid shapes -- a
       # local path missing its `./`, a `$/` self-repository ref carrying an
