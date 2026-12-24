@@ -387,3 +387,62 @@ function fetch(url) {
     assert "openclaw" in out["nemoclaw"]["html"] and "claude_code" not in out["nemoclaw"]["html"]
     assert out["all"]["url"] == "/api/health-timeline"
     assert "claude_code" in out["all"]["html"] and "codex" in out["all"]["html"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_outcome_drilldown_follows_the_tile_across_runtime_switches():
+    src = _src(_APP_JS)
+    start = src.index("async function loadOutcomeTile()")
+    script = src[start:src.index("async function loadReliabilityCard()", start)]
+    script += "\n" + _function_body(src, "async function loadAll()")
+    script += "\n" + _function_body(src, "function _cmSetRuntimeFilter(v, reload)")
+    script += """
+const assert = require('node:assert/strict');
+const detail = {style: {display: 'none'}}, body = {}, summary = {};
+const els = {'outcome-tile-summary': summary, 'outcome-drilldown': detail,
+             'outcome-drilldown-body': body, 'outcome-tile-chevron': {}};
+const document = {getElementById: id => els[id]};
+let runtime = 'codex', calls = [], release;
+const window = {}, _cmRuntimeFilterUrlPin = () => null;
+const localStorage = {setItem: (key, value) => { runtime = value; }};
+let _cmCurrentTab = 'overview', _loadAllInFlight = Promise.resolve();
+const _cmRuntimeFilter = () => runtime;
+const t = (key, args, fallback) => fallback;
+const escapeHtml = s => s;
+const _cmTileFetch = async url => { calls.push(url); return {total: 1}; };
+async function fetchJsonWithTimeout(url) {
+  calls.push(url);
+  const title = runtime;
+  if (runtime === 'codex') await new Promise(resolve => { release = resolve; });
+  return {sessions: [{title}]};
+}
+(async () => {
+  await loadOutcomeTile();
+  assert.deepEqual(calls, ['/api/outcomes?window=1d&runtime=codex']);
+  const late = toggleOutcomeDrilldown();
+  // A selection on another tab must take effect even when the previous
+  // Overview refresh is still in flight as we return.
+  _cmCurrentTab = 'sessions';
+  _cmSetRuntimeFilter('openclaw');
+  assert.equal(calls.length, 2);
+  _cmCurrentTab = 'overview';
+  await loadAll();
+  assert.equal(detail.style.display, 'none');
+  await toggleOutcomeDrilldown();
+  release();
+  await late;
+  assert.match(body.innerHTML, /openclaw/);
+  assert.doesNotMatch(body.innerHTML, /codex/);
+  assert.deepEqual(calls.slice(-2), [
+    '/api/outcomes/sessions?outcome=failed&window=1d&limit=10&runtime=openclaw',
+    '/api/outcomes/sessions?outcome=escalated&window=1d&limit=10&runtime=openclaw',
+  ]);
+  // The automatic selection also uses this setter, without a tab switch.
+  _cmSetRuntimeFilter('all');
+  assert.equal(detail.style.display, 'none');
+  await toggleOutcomeDrilldown();
+  assert.ok(calls.slice(-3).every(url => !url.includes('runtime=')));
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

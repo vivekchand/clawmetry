@@ -2468,10 +2468,17 @@ async function loadActivityToday() {
 async function loadOutcomeTile() {
   var summaryEl = document.getElementById('outcome-tile-summary');
   if (!summaryEl) return;
-  var _ocRt = (typeof _cmRuntimeFilter === 'function') ? _cmRuntimeFilter() : 'all';
-  var _ocQ = (_ocRt && _ocRt !== 'all') ? ('&runtime=' + encodeURIComponent(_ocRt)) : '';
+  var query = _outcomeRuntimeQuery();
+  if (summaryEl._cmOutcomeQuery !== query) {
+    summaryEl._cmOutcomeQuery = query;
+    summaryEl.textContent = t("app.loading", null, "Loading...");
+    // Details are lazy. Do not leave the previous runtime's list open.
+    var dd = document.getElementById('outcome-drilldown');
+    if (dd && dd.style.display !== 'none' && dd._cmOutcomeQuery !== query) toggleOutcomeDrilldown();
+  }
   try {
-    var d = await _cmTileFetch('/api/outcomes?window=1d' + _ocQ);
+    var d = await _cmTileFetch('/api/outcomes?window=1d' + query);
+    if (query !== _outcomeRuntimeQuery()) return;
     if (!d || d.total === 0) {
       summaryEl.textContent = t("app.no_completed_tasks_yet_today_outcomes_will_appear_", null, "No completed tasks yet today. Outcomes will appear once sessions finish.");
       return;
@@ -2491,6 +2498,7 @@ async function loadOutcomeTile() {
       return '<span style="' + color + '">' + p + '</span>';
     }).join('  ·  ');
   } catch (e) {
+    if (query !== _outcomeRuntimeQuery()) return;
     // #5935: never leave the template's "Loading task outcomes..." on screen
     // for a read that has already failed — an unending spinner reads as a
     // broken product. A sentence, and a way to ask again.
@@ -2500,6 +2508,17 @@ async function loadOutcomeTile() {
       + 'color:var(--text-secondary);border-radius:4px;padding:1px 8px;font-size:11px;cursor:pointer;">'
       + escapeHtml(t('common.retry', null, 'Retry')) + '</button>';
   }
+}
+
+function _outcomeRuntimeQuery() {
+  var rt = typeof _cmRuntimeFilter === 'function' ? _cmRuntimeFilter() : 'all';
+  return rt && rt !== 'all' ? '&runtime=' + encodeURIComponent(rt) : '';
+}
+
+function _refreshOutcomeScope() {
+  if (_cmCurrentTab !== 'overview' || window.CM_ARCHIVE_ONLY) return;
+  var summary = document.getElementById('outcome-tile-summary');
+  if (summary && summary._cmOutcomeQuery !== _outcomeRuntimeQuery()) loadOutcomeTile();
 }
 
 // Drill-down: lazy-load failed + escalated lists when the user clicks the tile.
@@ -2512,14 +2531,25 @@ async function toggleOutcomeDrilldown() {
     if (chev) chev.textContent = t("app.show_details", null, "show details");
     return;
   }
+  var query = _outcomeRuntimeQuery();
+  dd._cmOutcomeQuery = query;
+  function stillOpen() {
+    return dd.style.display !== 'none' && query === _outcomeRuntimeQuery();
+  }
   dd.style.display = 'block';
   if (chev) chev.textContent = t("app.hide_details", null, "hide details");
   var body = document.getElementById('outcome-drilldown-body');
   if (!body) return;
   body.textContent = t("app.loading", null, "Loading...");
   try {
-    var failed = await fetchJsonWithTimeout('/api/outcomes/sessions?outcome=failed&window=1d&limit=10', 3000).catch(function(){return {sessions:[]};});
-    var esc    = await fetchJsonWithTimeout('/api/outcomes/sessions?outcome=escalated&window=1d&limit=10', 3000).catch(function(){return {sessions:[]};});
+    var failed = await fetchJsonWithTimeout(
+      '/api/outcomes/sessions?outcome=failed&window=1d&limit=10' + query, 3000
+    ).catch(function(){return {sessions:[]};});
+    if (!stillOpen()) return;
+    var esc = await fetchJsonWithTimeout(
+      '/api/outcomes/sessions?outcome=escalated&window=1d&limit=10' + query, 3000
+    ).catch(function(){return {sessions:[]};});
+    if (!stillOpen()) return;
     function row(s) {
       var title = s.title || s.session_id || 'untitled';
       var when = s.last_active_at ? (s.last_active_at.slice(11, 16)) : '';
@@ -2540,6 +2570,7 @@ async function toggleOutcomeDrilldown() {
     }
     body.innerHTML = html;
   } catch (e) {
+    if (!stillOpen()) return;
     body.textContent = t("app.could_not_load_drill_down", null, "Could not load drill-down.");
   }
 }
@@ -4971,8 +5002,11 @@ function _renderOverviewHero() {
 
 async function loadAll() {
   if (window.CM_ARCHIVE_ONLY) return;
-  if (_loadAllInFlight) return _loadAllInFlight;
-  if (Date.now() - _loadAllLastFinishedMs < _LOADALL_COALESCE_MS) return;
+  if (_loadAllInFlight || Date.now() - _loadAllLastFinishedMs < _LOADALL_COALESCE_MS) {
+    // The runtime may have changed on another tab since this refresh began.
+    _refreshOutcomeScope();
+    return _loadAllInFlight;
+  }
   _loadAllInFlight = (async function () {
   try {
     // Runtime scope banner on first paint (showTab only fires on tab switch).
@@ -12677,6 +12711,8 @@ function _cmSetRuntimeFilter(v, reload) {
   } else {
     try { localStorage.setItem('cm-runtime-filter', v); } catch (e) {}
   }
+  // A single detected runtime is selected without a tab switch.
+  _refreshOutcomeScope();
   if (typeof reload === 'function') reload();
 }
 function _cmRuntimeLabel(rt) { return _CM_RT_LABEL[rt] || rt; }
