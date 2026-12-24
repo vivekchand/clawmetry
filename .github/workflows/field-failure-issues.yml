@@ -144,9 +144,12 @@ jobs:
               "" \
               "_Auto-filed by field-failure-issues.yml (Requirement: Field Failure Reporting and Auto-Triage, AC-FFR-002)._")
 
-            EXISTING=$(gh issue list --repo "$REPO" \
+            if ! EXISTING=$(gh issue list --repo "$REPO" \
               --search "\"$TITLE\" in:title state:open" \
-              --json number,updatedAt --jq '.[0]' || echo "")
+              --json number,updatedAt --jq '.[0]'); then
+              echo "Could not check open issues for $TITLE. Deferring this signature until the next run." >&2
+              continue
+            fi
 
             # A signature stays in the 30-day aggregate long after its fix
             # ships, so an issue closed on the strength of a fix is STILL being
@@ -160,9 +163,12 @@ jobs:
             # there instead of opening a duplicate. Older closures still get a
             # new issue: a signature returning after the window really is news.
             if [ -z "$EXISTING" ] || [ "$EXISTING" = "null" ]; then
-              CLOSED=$(gh issue list --repo "$REPO" \
+              if ! CLOSED=$(gh issue list --repo "$REPO" \
                 --search "\"$TITLE\" in:title state:closed" \
-                --json number,closedAt,updatedAt --jq '.[0]' || echo "")
+                --json number,closedAt,updatedAt --jq '.[0]'); then
+                echo "Could not check closed issues for $TITLE. Deferring this signature until the next run." >&2
+                continue
+              fi
               if [ -n "$CLOSED" ] && [ "$CLOSED" != "null" ]; then
                 cnum=$(jq -r .number <<<"$CLOSED")
                 cat=$(jq -r .closedAt <<<"$CLOSED")

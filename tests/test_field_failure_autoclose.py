@@ -289,3 +289,35 @@ def test_closed_refresh_uses_last_activity(tmp_path, closed_days, updated_hours,
                           capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert actions.read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize("failed_state", ["open", "closed"])
+def test_failed_lookup_defers_only_that_signature(tmp_path, failed_state):
+    """A failed search does not prove that a signature needs a new issue."""
+    stubs = r"""
+        curl() {
+            echo '{"window_days":30,"signatures":[
+                {"installs":1,"failure_class":"no_distribution","os":"Windows","bootstrap_python":"3.11"},
+                {"installs":1,"failure_class":"compiler_demand","os":"Windows","bootstrap_python":"3.14"}
+            ]}'
+        }
+        gh() {
+            case "$1 $2" in
+                "issue list")
+                    if [[ "$*" == *no_distribution* && "$*" == *"state:$FAIL_STATE"* ]]; then
+                        return 1
+                    fi
+                    echo null ;;
+                "issue create"|"issue comment") echo "$2 $TITLE" >> actions ;;
+            esac
+        }
+    """
+    script = stubs + _filing_script().replace("/tmp/live-", "live-")
+    env = dict(os.environ, FAIL_STATE=failed_state, REPO="test/repo",
+               MIN_INSTALLS="1", FAILURES_URL="unused")
+    proc = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # Both signatures must still be visible to the subsequent close step.
+    assert (tmp_path / "live-titles.txt").read_text().splitlines() == [LIVE_5739, LIVE_5628]
+    assert (tmp_path / "actions").read_text().splitlines() == [f"create {LIVE_5628}"]
