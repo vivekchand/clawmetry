@@ -333,6 +333,39 @@ def test_api_outcomes_endpoint_returns_aggregate(isolated_store):
     assert body["_source"] == "local_store"
 
 
+def test_outcome_drilldown_scopes_before_limiting(isolated_store, monkeypatch):
+    from flask import Flask
+    import routes.sessions as sessions
+
+    _, store = isolated_store
+    monkeypatch.setattr("routes.local_query.local_store_via_daemon", lambda *a, **kw: None)
+    for prefix, offset in [("codex:", 60), ("", 120)]:
+        for outcome in ("failed", "escalated"):
+            sid = prefix + outcome
+            store.ingest_session({
+                "session_id": sid, "agent_type": "openclaw",
+                "started_at": _recent_iso(0), "last_active_at": _recent_iso(offset),
+                "status": "errored" if outcome == "failed" else "completed",
+            })
+            if outcome == "escalated":
+                store.ingest_approval({"id": sid, "requestor_session_id": sid})
+
+    app = Flask(__name__)
+    app.register_blueprint(sessions.bp_sessions)
+    client = app.test_client()
+    for outcome in ("failed", "escalated"):
+        url = f"/api/outcomes/sessions?outcome={outcome}&window=1d"
+
+        def ids(q):
+            return [s["session_id"] for s in client.get(url + q).get_json()["sessions"]]
+
+        # The newer OpenClaw row would hide the Codex row if we limited first.
+        assert ids("") == ids("&runtime=all") == [outcome, "codex:" + outcome]
+        assert ids("&runtime=codex&limit=1") == ["codex:" + outcome]
+        assert ids("&runtime=openclaw&limit=1") == [outcome]
+        assert ids("&runtime=goose") == []
+
+
 # ── 5. Reclassification on new events ──────────────────────────────────────
 
 

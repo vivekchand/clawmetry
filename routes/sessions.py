@@ -8146,6 +8146,7 @@ def api_outcomes_sessions():
       ``outcome`` — filter to one outcome (``failed`` / ``escalated`` /
         ``ongoing`` / ``success``). Default ``failed``.
       ``window`` — same shorthand as /api/outcomes (default ``1d``).
+      ``runtime`` scopes the list to the same runtime as the summary.
       ``limit``  — cap (default 50).
     """
     outcome = (request.args.get("outcome") or "failed").lower()
@@ -8160,6 +8161,7 @@ def api_outcomes_sessions():
         "query_outcomes",
         agent_type=agent_type,
         since=since,
+        runtime=request.args.get("runtime") or None,
         limit=2000,
     ) or []
     filtered = [r for r in rows if (r.get("outcome") or "") == outcome][:limit]
