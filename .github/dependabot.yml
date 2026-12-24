@@ -637,6 +637,43 @@ updates:
   #
   # The one move that WOULD need a Node major is 2026.9.7. Nothing forces it:
   # the tree is already clean at 2026.9.2.
+  #
+  # THIS ENTRY DELIVERS NOTHING ON THIS ACCOUNT, AND IS KEPT ANYWAY. Read the
+  # paragraph before raising a bump here by hand and wondering why Dependabot
+  # did not.
+  #
+  # Every update job this entry has produced has failed. The updater resolves
+  # the version and writes the files, then the pull-request call is refused:
+  #
+  #     Remote response: {"errors":[{"status":400,"title":"Bad Request",
+  #       "detail":"The request contains invalid or unauthorized changes"}]}
+  #     Handled error whilst updating openclaw: dependency_file_not_supported
+  #
+  # Measured 2026-12-24 across the last 100 `dynamic` runs: four jobs for this
+  # directory, four failures, and the only failing Dependabot jobs in the
+  # window. Two of them were SECURITY updates -- `for domutils` and `for hono`,
+  # both 2026-12-22 -- generated against real advisories and then refused, so
+  # no fix was ever proposed. #7169 moved those two pins by hand and cleared
+  # five high advisories: work this entry was supposed to do and silently
+  # could not.
+  #
+  # It is the same refusal the /ci-node/visual-diff entry below records, and
+  # that set was MOVED out from under .github/ to escape it. This one cannot
+  # follow: a composite action's package.json has to sit beside the action.yml
+  # that uses it, so relocating is a change to six callers and to
+  # clawmetry-cloud's copy of the action, not a move. The entry stays so the
+  # stream resumes by itself if the refusal is ever lifted.
+  #
+  # What covers the lockfile meanwhile: the `npm audit` sweep in
+  # supply-chain.yml, which discovers every committed package-lock.json with an
+  # unrestricted `find` and so reads this one. Dependabot cannot FIX an
+  # advisory here; that sweep is the only thing that makes one visible, and
+  # the fix is then raised by hand (#7169 is the worked example, including the
+  # gateway boot gate the comment above requires for this lockfile).
+  #
+  # tests/test_dependabot_npm_github_dir.py pins all of it: no NEW npm entry
+  # may be rooted under .github/, this one is declared there as the single
+  # known-dead exception, and the audit sweep must keep reaching its lockfile.
   - package-ecosystem: "npm"
     directory: "/.github/actions/setup-openclaw"
     schedule:
