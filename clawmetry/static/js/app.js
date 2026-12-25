@@ -2479,7 +2479,8 @@ async function loadOutcomeTile() {
   try {
     var d = await _cmTileFetch('/api/outcomes?window=1d' + query);
     if (query !== _outcomeRuntimeQuery()) return;
-    if (!d || d.total === 0) {
+    if (!d || d._source === 'unavailable' || d.total == null) throw new Error('Outcomes unavailable');
+    if (d.total === 0) {
       summaryEl.textContent = t("app.no_completed_tasks_yet_today_outcomes_will_appear_", null, "No completed tasks yet today. Outcomes will appear once sessions finish.");
       return;
     }
@@ -2504,7 +2505,7 @@ async function loadOutcomeTile() {
     // broken product. A sentence, and a way to ask again.
     summaryEl.innerHTML = escapeHtml(t("app.task_outcomes_unavailable_right_now", null,
         "Task outcomes could not be read. Select Retry."))
-      + ' <button onclick="loadOutcomeTile()" style="background:transparent;border:1px solid var(--border-primary);'
+      + ' <button onclick="event.stopPropagation();loadOutcomeTile()" style="background:transparent;border:1px solid var(--border-primary);'
       + 'color:var(--text-secondary);border-radius:4px;padding:1px 8px;font-size:11px;cursor:pointer;">'
       + escapeHtml(t('common.retry', null, 'Retry')) + '</button>';
   }
@@ -2533,22 +2534,30 @@ async function toggleOutcomeDrilldown() {
   }
   var query = _outcomeRuntimeQuery();
   dd._cmOutcomeQuery = query;
+  // Closing and reopening the same runtime can leave an earlier read in flight.
+  var load = {};
+  dd._cmOutcomeLoad = load;
   function stillOpen() {
-    return dd.style.display !== 'none' && query === _outcomeRuntimeQuery();
+    return dd._cmOutcomeLoad === load && dd.style.display !== 'none' && query === _outcomeRuntimeQuery();
   }
   dd.style.display = 'block';
   if (chev) chev.textContent = t("app.hide_details", null, "hide details");
   var body = document.getElementById('outcome-drilldown-body');
   if (!body) return;
   body.textContent = t("app.loading", null, "Loading...");
+  async function readSessions(outcome) {
+    try {
+      var data = await fetchJsonWithTimeout(
+        '/api/outcomes/sessions?outcome=' + outcome + '&window=1d&limit=10' + query, 3000
+      );
+      if (data && data._source !== 'unavailable' && Array.isArray(data.sessions)) return data.sessions;
+    } catch (e) { /* Keep the other list if it loaded. */ }
+    return null;
+  }
   try {
-    var failed = await fetchJsonWithTimeout(
-      '/api/outcomes/sessions?outcome=failed&window=1d&limit=10' + query, 3000
-    ).catch(function(){return {sessions:[]};});
+    var failed = await readSessions('failed');
     if (!stillOpen()) return;
-    var esc = await fetchJsonWithTimeout(
-      '/api/outcomes/sessions?outcome=escalated&window=1d&limit=10' + query, 3000
-    ).catch(function(){return {sessions:[]};});
+    var esc = await readSessions('escalated');
     if (!stillOpen()) return;
     function row(s) {
       var title = s.title || s.session_id || 'untitled';
@@ -2556,16 +2565,23 @@ async function toggleOutcomeDrilldown() {
       return '<div style="padding:4px 0;border-bottom:1px dashed var(--border-secondary);"><span style="color:var(--text-primary);">' + escapeHtml(title) + '</span> <span style="color:var(--text-muted);font-size:11px;">' + when + '</span></div>';
     }
     var html = '';
-    if ((failed.sessions || []).length === 0 && (esc.sessions || []).length === 0) {
+    if (failed && esc && !failed.length && !esc.length) {
       html = '<div style="color:var(--text-muted);">Nothing flagged today. Everything ran clean.</div>';
     } else {
-      if ((failed.sessions || []).length > 0) {
-        html += '<div style="font-weight:700;color:#ef4444;margin-bottom:4px;">Failed (' + failed.sessions.length + ')</div>';
-        html += failed.sessions.map(row).join('');
+      if (!failed || !esc) {
+        var label = !failed && !esc ? '' : !failed
+          ? t('alerts.type_failures', null, 'Failures')
+          : t('alerts.type_escalations', null, 'Escalations');
+        html += '<div role="status">' + (label ? '<strong>' + escapeHtml(label) + '</strong> ' : '')
+          + escapeHtml(t('app.could_not_load_sessions', null, 'Could not load sessions.')) + '</div>';
       }
-      if ((esc.sessions || []).length > 0) {
-        html += '<div style="font-weight:700;color:#f59e0b;margin:8px 0 4px;">Needed a human (' + esc.sessions.length + ')</div>';
-        html += esc.sessions.map(row).join('');
+      if (failed && failed.length) {
+        html += '<div style="font-weight:700;color:#ef4444;margin-bottom:4px;">Failed (' + failed.length + ')</div>';
+        html += failed.map(row).join('');
+      }
+      if (esc && esc.length) {
+        html += '<div style="font-weight:700;color:#f59e0b;margin:8px 0 4px;">Needed a human (' + esc.length + ')</div>';
+        html += esc.map(row).join('');
       }
     }
     body.innerHTML = html;
