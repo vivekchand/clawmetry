@@ -309,6 +309,30 @@ def test_query_outcomes_classifies_unlabeled_rows(isolated_store):
     assert by_id["sess-bad"]["outcome"] == "failed"
 
 
+def test_overview_counts_one_session_with_two_requests(isolated_store, monkeypatch):
+    from flask import Flask
+    from routes.sessions import bp_sessions
+
+    _, store = isolated_store
+    monkeypatch.setattr("routes.local_query.local_store_via_daemon", lambda *a, **kw: None)
+    _seed_finished_session(store, sid="two-prompts")
+    for i in (1, 2):
+        store.ingest({
+            "id": f"prompt-{i}", "agent_type": "openclaw", "node_id": "n",
+            "agent_id": "main", "session_id": "two-prompts",
+            "event_type": "prompt.submitted", "ts": _recent_iso(i),
+            "data": {"text": f"Request {i}"},
+        })
+    store.flush()
+    assert len(store.query_events(session_id="two-prompts", event_type="prompt.submitted")) == 2
+
+    app = Flask(__name__)
+    app.register_blueprint(bp_sessions)
+    body = app.test_client().get("/api/outcomes?window=1d").get_json()
+    assert body["window"] == "1d"
+    assert body["total"] == body["success"] == 1
+
+
 def test_api_outcomes_endpoint_returns_aggregate(isolated_store):
     """End-to-end: GET /api/outcomes returns the aggregator output."""
     _ls, store = isolated_store

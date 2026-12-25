@@ -2178,11 +2178,6 @@ function _friendlyBytes(n) {
 }
 
 // ── Autonomy: how independently your agent runs ──────────────────────────────
-// Issue #1614 — outcome tile loader. Reads /api/outcomes for the "today"
-// window and renders the 1-line summary (Today: N tasks, X% success, Y
-// escalated, Z failed). Drill-down is lazy-loaded on click. Per memory
-// `feedback_no_em_dashes_in_user_facing_copy.md`, copy uses commas not
-// em-dashes.
 // UI-coverage audit: today's activity counters strip. Reads /api/activity-today
 // (local: cached DuckDB rollup; cloud: cm-cloud-activity serves it from the
 // snapshot's activityToday slice). Hidden until there is any activity today.
@@ -2471,44 +2466,64 @@ async function loadOutcomeTile() {
   var query = _outcomeRuntimeQuery();
   if (summaryEl._cmOutcomeQuery !== query) {
     summaryEl._cmOutcomeQuery = query;
+    summaryEl._cmOutcomeData = undefined;
     summaryEl.textContent = t("app.loading", null, "Loading...");
     // Details are lazy. Do not leave the previous runtime's list open.
     var dd = document.getElementById('outcome-drilldown');
     if (dd && dd.style.display !== 'none' && dd._cmOutcomeQuery !== query) toggleOutcomeDrilldown();
   }
+  var data;
   try {
-    var d = await _cmTileFetch('/api/outcomes?window=1d' + query);
-    if (query !== _outcomeRuntimeQuery()) return;
-    if (!d || d._source === 'unavailable' || d.total == null) throw new Error('Outcomes unavailable');
-    if (d.total === 0) {
-      summaryEl.textContent = t("app.no_completed_tasks_yet_today_outcomes_will_appear_", null, "No completed tasks yet today. Outcomes will appear once sessions finish.");
-      return;
-    }
-    var pct = Math.round((d.success_rate || 0) * 100);
-    var parts = [];
-    parts.push(d.total + ' tasks');
-    parts.push(pct + '% success');
-    if (d.escalated > 0) parts.push(d.escalated + ' needed human');
-    if (d.failed > 0) parts.push(d.failed + ' failed');
-    if (d.ongoing > 0) parts.push(d.ongoing + ' working');
-    if (d.waiting > 0) parts.push(d.waiting + ' gone quiet');
-    summaryEl.innerHTML = parts.map(function(p, i){
-      // First chip = primary, success% gets the colored chip.
-      var color = '';
-      if (i === 1) color = pct >= 80 ? 'color:#22c55e;font-weight:700;' : pct >= 60 ? 'color:#f59e0b;font-weight:700;' : 'color:#ef4444;font-weight:700;';
-      return '<span style="' + color + '">' + p + '</span>';
-    }).join('  ·  ');
+    data = await _cmTileFetch('/api/outcomes?window=1d' + query);
   } catch (e) {
-    if (query !== _outcomeRuntimeQuery()) return;
-    // #5935: never leave the template's "Loading task outcomes..." on screen
-    // for a read that has already failed — an unending spinner reads as a
-    // broken product. A sentence, and a way to ask again.
-    summaryEl.innerHTML = escapeHtml(t("app.task_outcomes_unavailable_right_now", null,
-        "Task outcomes could not be read. Select Retry."))
-      + ' <button onclick="event.stopPropagation();loadOutcomeTile()" style="background:transparent;border:1px solid var(--border-primary);'
-      + 'color:var(--text-secondary);border-radius:4px;padding:1px 8px;font-size:11px;cursor:pointer;">'
-      + escapeHtml(t('common.retry', null, 'Retry')) + '</button>';
+    data = null;
   }
+  if (query !== _outcomeRuntimeQuery()) return;
+  if (!data || data._source === 'unavailable' || data.total == null) {
+    summaryEl._cmOutcomeData = undefined;
+    summaryEl.innerHTML = '<span data-i18n="overview.outcome_unavailable">'
+      + escapeHtml(t('overview.outcome_unavailable', null, 'Session outcomes could not be read.')) + '</span>'
+      + ' <button type="button" data-i18n="common.retry" onclick="event.stopPropagation();loadOutcomeTile()"'
+      + ' style="background:transparent;border:1px solid var(--border-primary);color:var(--text-secondary);'
+      + 'border-radius:4px;padding:1px 8px;font-size:11px;cursor:pointer;">'
+      + escapeHtml(t('common.retry', null, 'Retry')) + '</button>';
+    return;
+  }
+  summaryEl._cmOutcomeData = data;
+  _renderOutcomeSummary(summaryEl, data);
+}
+
+function _renderOutcomeSummary(summaryEl, d) {
+  if (d.total === 0) {
+    summaryEl.textContent = t('overview.outcome_empty', null, 'No sessions in the last 24 hours.');
+    return;
+  }
+  // The summary reads at most 1000 sessions. The two detail lists are
+  // separate, capped samples and cannot tell us the overall success rate.
+  var total = d.total >= 1000
+    ? t('overview.outcome_recent', {count: d.total}, 'Most recent {count} sessions')
+    : t('overview.outcome_count', {count: d.total}, d.total === 1 ? '{count} session' : '{count} sessions');
+  var parts = [escapeHtml(total)];
+  // aggregate_outcomes returns zero both without a denominator and when
+  // every finished session failed. Only the latter is a zero success rate.
+  var finished = d.success > 0 || d.failed > 0 || d.cognitive_loop > 0 || d.tool_call_stuck > 0;
+  if (finished && Number.isFinite(d.success_rate)) {
+    var pct = Math.round(d.success_rate * 100);
+    var color = pct >= 80 ? '#22c55e' : pct >= 60 ? '#f59e0b' : '#ef4444';
+    parts.push('<span style="color:' + color + ';font-weight:700;">'
+      + escapeHtml(t('overview.outcome_rate', {pct: pct}, '{pct}% success')) + '</span>');
+  }
+  function add(count, key, fallback) {
+    if (count > 0) parts.push(escapeHtml(t(key, {count: count}, fallback)));
+  }
+  add(d.unclassified, 'overview.outcome_unclassified', '{count} unclassified');
+  add(d.escalated, 'overview.outcome_human', '{count} needed a human');
+  add(d.failed, 'overview.outcome_failed', '{count} failed');
+  add(d.cognitive_loop, 'overview.outcome_loop', '{count} stuck in a loop');
+  add(d.tool_call_stuck, 'overview.outcome_stuck', '{count} stuck on a tool');
+  add(d.ongoing, 'overview.outcome_working', '{count} working');
+  add(d.waiting, 'overview.outcome_waiting', '{count} gone quiet');
+  summaryEl.innerHTML = parts.join('  ·  ');
 }
 
 function _outcomeRuntimeQuery() {
@@ -2525,11 +2540,12 @@ function _refreshOutcomeScope() {
 // Drill-down: lazy-load failed + escalated lists when the user clicks the tile.
 async function toggleOutcomeDrilldown() {
   var dd = document.getElementById('outcome-drilldown');
-  var chev = document.getElementById('outcome-tile-chevron');
   if (!dd) return;
-  if (dd.style.display !== 'none') {
+  var opening = dd.style.display === 'none';
+  _setOutcomeToggle(opening);
+  if (!opening) {
     dd.style.display = 'none';
-    if (chev) chev.textContent = t("app.show_details", null, "show details");
+    dd._cmOutcomeLoad = null;
     return;
   }
   var query = _outcomeRuntimeQuery();
@@ -2541,7 +2557,6 @@ async function toggleOutcomeDrilldown() {
     return dd._cmOutcomeLoad === load && dd.style.display !== 'none' && query === _outcomeRuntimeQuery();
   }
   dd.style.display = 'block';
-  if (chev) chev.textContent = t("app.hide_details", null, "hide details");
   var body = document.getElementById('outcome-drilldown-body');
   if (!body) return;
   body.textContent = t("app.loading", null, "Loading...");
@@ -2559,36 +2574,74 @@ async function toggleOutcomeDrilldown() {
     if (!stillOpen()) return;
     var esc = await readSessions('escalated');
     if (!stillOpen()) return;
-    function row(s) {
-      var title = s.title || s.session_id || 'untitled';
-      var when = s.last_active_at ? (s.last_active_at.slice(11, 16)) : '';
-      return '<div style="padding:4px 0;border-bottom:1px dashed var(--border-secondary);"><span style="color:var(--text-primary);">' + escapeHtml(title) + '</span> <span style="color:var(--text-muted);font-size:11px;">' + when + '</span></div>';
-    }
-    var html = '';
-    if (failed && esc && !failed.length && !esc.length) {
-      html = '<div style="color:var(--text-muted);">Nothing flagged today. Everything ran clean.</div>';
-    } else {
-      if (!failed || !esc) {
-        var label = !failed && !esc ? '' : !failed
-          ? t('alerts.type_failures', null, 'Failures')
-          : t('alerts.type_escalations', null, 'Escalations');
-        html += '<div role="status">' + (label ? '<strong>' + escapeHtml(label) + '</strong> ' : '')
-          + escapeHtml(t('app.could_not_load_sessions', null, 'Could not load sessions.')) + '</div>';
-      }
-      if (failed && failed.length) {
-        html += '<div style="font-weight:700;color:#ef4444;margin-bottom:4px;">Failed (' + failed.length + ')</div>';
-        html += failed.map(row).join('');
-      }
-      if (esc && esc.length) {
-        html += '<div style="font-weight:700;color:#f59e0b;margin:8px 0 4px;">Needed a human (' + esc.length + ')</div>';
-        html += esc.map(row).join('');
-      }
-    }
-    body.innerHTML = html;
+    load.lists = {failed: failed, escalated: esc};
+    _renderOutcomeLists(body, failed, esc);
   } catch (e) {
     if (!stillOpen()) return;
     body.textContent = t("app.could_not_load_drill_down", null, "Could not load drill-down.");
   }
+}
+
+function _renderOutcomeLists(body, failed, esc) {
+  function row(s) {
+    var title = s.title || s.session_id || t('trail.untitled', null, 'Untitled session');
+    var when = s.last_active_at ? (s.last_active_at.slice(11, 16)) : '';
+    return '<div style="padding:4px 0;border-bottom:1px dashed var(--border-secondary);"><span style="color:var(--text-primary);">' + escapeHtml(title) + '</span> <span style="color:var(--text-muted);font-size:11px;">' + when + '</span></div>';
+  }
+  var html = '';
+  if (failed && esc && !failed.length && !esc.length) {
+    html = escapeHtml(t('overview.outcome_none', null, 'No failed or escalated sessions in these lists.'));
+  } else {
+    if (!failed || !esc) {
+      var label = !failed && !esc ? '' : !failed
+        ? t('alerts.type_failures', null, 'Failures')
+        : t('alerts.type_escalations', null, 'Escalations');
+      html += '<div role="status">' + (label ? '<strong>' + escapeHtml(label) + '</strong> ' : '')
+        + escapeHtml(t('app.could_not_load_sessions', null, 'Could not load sessions.')) + '</div>';
+    }
+    if ((failed && failed.length) || (esc && esc.length)) {
+      html += '<div>' + escapeHtml(t('overview.outcome_limit', null,
+        'Showing up to 10 per group from the most recent 2000 sessions in the last 24 hours.')) + '</div>';
+    }
+    if (failed && failed.length) {
+      html += '<div style="font-weight:700;color:#ef4444;margin-bottom:4px;">'
+        + escapeHtml(t('trail.outcome_failed', null, 'Failed')) + ' (' + failed.length + ')</div>';
+      html += failed.map(row).join('');
+    }
+    if (esc && esc.length) {
+      html += '<div style="font-weight:700;color:#f59e0b;margin:8px 0 4px;">'
+        + escapeHtml(t('alerts.type_escalations', null, 'Escalations')) + ' (' + esc.length + ')</div>';
+      html += esc.map(row).join('');
+    }
+  }
+  body.innerHTML = html;
+}
+
+function _setOutcomeToggle(open) {
+  var button = document.getElementById('outcome-tile-chevron');
+  if (!button) return;
+  button.setAttribute('aria-expanded', String(open));
+  button.textContent = open ? t('app.hide_details', null, 'hide details') : t('app.show_details', null, 'show details');
+}
+
+// Locale files can arrive after the data. Translate the current view without
+// starting another read or reopening lists from a different runtime.
+if (typeof window !== 'undefined' && window.i18n && window.i18n.onChange) {
+  window.i18n.onChange(function () {
+    var summary = document.getElementById('outcome-tile-summary');
+    var details = document.getElementById('outcome-drilldown');
+    if (!summary || !details) return;
+    var query = _outcomeRuntimeQuery();
+    if (summary._cmOutcomeQuery === query && summary._cmOutcomeData !== undefined) {
+      _renderOutcomeSummary(summary, summary._cmOutcomeData);
+    }
+    var open = details.style.display !== 'none';
+    _setOutcomeToggle(open);
+    var lists = details._cmOutcomeLoad && details._cmOutcomeLoad.lists;
+    if (open && lists && details._cmOutcomeQuery === query) {
+      _renderOutcomeLists(document.getElementById('outcome-drilldown-body'), lists.failed, lists.escalated);
+    }
+  });
 }
 
 // Fills the Overview RELIABILITY stat card (#reliability-direction-lt /
