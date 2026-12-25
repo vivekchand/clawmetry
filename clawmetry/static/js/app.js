@@ -2610,7 +2610,7 @@ function _renderOutcomeLists(body, failed, esc) {
     }
     if (failed && failed.length) {
       html += '<div style="font-weight:700;color:#ef4444;margin-bottom:4px;">'
-        + escapeHtml(t('trail.outcome_failed', null, 'Failed')) + ' (' + failed.length + ')</div>';
+        + escapeHtml(t('alerts.type_failures', null, 'Failures')) + ' (' + failed.length + ')</div>';
       html += failed.map(row).join('');
     }
     if (esc && esc.length) {
