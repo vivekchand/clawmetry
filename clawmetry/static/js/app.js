@@ -2500,9 +2500,14 @@ function _renderOutcomeSummary(summaryEl, d) {
   }
   // The summary reads at most 1000 sessions. The two detail lists are
   // separate, capped samples and cannot tell us the overall success rate.
-  var total = d.total >= 1000
-    ? t('overview.outcome_recent', {count: d.total}, 'Most recent {count} sessions')
-    : t('overview.outcome_count', {count: d.total}, d.total === 1 ? '{count} session' : '{count} sessions');
+  var total;
+  if (d.total >= 1000) {
+    total = t('overview.outcome_recent', {count: d.total}, 'Most recent {count} sessions');
+  } else if (d.total === 1) {
+    total = t('overview.outcome_single', null, '1 session');
+  } else {
+    total = t('overview.outcome_count', {count: d.total}, '{count} sessions');
+  }
   var parts = [escapeHtml(total)];
   // aggregate_outcomes returns zero both without a denominator and when
   // every finished session failed. Only the latter is a zero success rate.

@@ -533,8 +533,9 @@ def test_outcome_card_shows_sessions_and_only_rates_finished_work():
     src = _src(_APP_JS)
     start = src.index("async function loadOutcomeTile()")
     tile = src[start:src.index("async function loadReliabilityCard()", start)]
-    # Use the real translator with no loaded catalog to exercise English fallbacks.
+    # Check both boot-time copy and English fallbacks after locale loading.
     i18n = _src(os.path.join(os.path.dirname(_APP_JS), "i18n.js"))
+    en = os.path.join(_REPO, "clawmetry", "static", "locales", "en.json")
     cases = [
         [None], ["success"], ["success", None, "failed", "waiting"],
         ["ongoing", "waiting", "escalated"], ["failed"], ["cognitive_loop"],
@@ -543,8 +544,13 @@ def test_outcome_card_shows_sessions_and_only_rates_finished_work():
     totals = [aggregate_outcomes([{"outcome": label} for label in labels]) for labels in cases]
     script = """
 const assert = require('node:assert/strict');
-const summary = {}, window = {};
-const document = {readyState: 'loading', addEventListener() {},
+const summary = {}, window = {}, location = {hostname: 'localhost', search: '?lang=ja'};
+const english = JSON.parse(require('node:fs').readFileSync(""" + json.dumps(en) + """, 'utf8'));
+const locales = {'_meta.json': [{code:'en'}, {code:'ja'}, {code:'ru'}], 'en.json': english};
+const fetch = async url => ({ok: true, json: () => locales[url.split('/').pop()] || {}});
+let boot;
+const document = {readyState: 'loading', documentElement: {setAttribute() {}}, querySelectorAll: () => [],
+  addEventListener(name, fn) { if (name === 'DOMContentLoaded') boot = fn; },
   getElementById: id => id === 'outcome-tile-summary' ? summary : null};
 """ + i18n + tile + "\nconst replies = " + json.dumps(totals) + """;
 const t = window.t, escapeHtml = s => s;
@@ -568,6 +574,15 @@ async function read() {
   assert.doesNotMatch(await read(), /%/);
   for (let i = 0; i < 3; i++) assert.match(await read(), /0% success/);
   assert.match(await read(), /most recent 1000 sessions/i);
+
+  // Japanese and Russian plural categories differ from English at 1 and 21.
+  const ready = new Promise(resolve => window.i18n.onChange(resolve));
+  boot();
+  assert.equal(await ready, 'ja');
+  replies.push({total: 1}, {total: 21});
+  assert.equal(await read(), '1 session');
+  await window.i18n.setLang('ru');
+  assert.equal(await read(), '21 sessions');
 })().catch(err => {console.error(err); process.exitCode = 1;});
 """
     result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=15)
