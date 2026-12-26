@@ -83,16 +83,15 @@ def _ls_call(method_name, **kwargs):
     try:
         from clawmetry import local_store
         store = local_store.get_store(read_only=True)
-        out = getattr(store, method_name)(**kwargs)
+        if method_name == "query_outcomes" and isinstance(store, local_store._ProxyStore):
+            # Keep the dashboard's retry, but bypass the proxy's conversion of
+            # an unreadable store (None) to a successful empty result ([]).
+            out = local_store_via_daemon(method_name, **kwargs)
+        else:
+            out = getattr(store, method_name)(**kwargs)
     except Exception:
         return None
-    # The direct open ANSWERED, so whatever the proxy did, the store was
-    # readable from this process — clear any unreachability the proxy hop
-    # recorded so this request doesn't warn about data it actually has
-    # (#5534). ``None`` is not an answer: under a standard install
-    # ``get_store()`` hands back a _ProxyStore that forwards to the SAME
-    # daemon, so a dead daemon reaches here as a silent None and must not
-    # clear the flag it just raised.
+    # Only a successful fallback can clear an earlier read failure (#5534).
     if out is None:
         return None
     try:
