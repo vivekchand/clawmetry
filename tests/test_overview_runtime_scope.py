@@ -527,6 +527,34 @@ async function expand(...results) {
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_outcome_detail_times_use_the_viewers_clock():
+    src = _src(_APP_JS)
+    start = src.index("function _renderOutcomeLists(")
+    script = src[start:src.index("function _setOutcomeToggle(", start)]
+    script += """
+const assert = require('node:assert/strict');
+const escapeHtml = s => s;
+const t = (key, values, fallback) => fallback;
+const body = {};
+const row = last_active_at => ({title: 'row', last_active_at});
+_renderOutcomeLists(body, [
+  row('2026-03-08T06:59:00Z'), row('2026-03-08T07:00:00Z'),
+  row('2026-03-08T06:59:59.999999999Z'), row('2026-03-08T02:15:00'),
+  row('2026-03-08 07:00:00.123456'), row('2026-03-08T12:00:00+05'),
+  row('2026-03-08t07:00:00z')
+], [row('2026-03-08T12:30:00+05:30'), row('invalid'), row('2026-03-08'), row(null)]);
+assert.deepEqual(body.innerHTML.match(/[0-9]{2}:[0-9]{2}/g),
+  ['01:59', '03:00', '01:59', '21:15', '03:00', '03:00', '03:00', '03:00']);
+assert.doesNotMatch(body.innerHTML, /Invalid Date|NaN/);
+"""
+    result = subprocess.run(
+        ["node", "-"], input=script, capture_output=True, text=True, timeout=15,
+        env={**os.environ, "TZ": "America/New_York"},
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
 def test_outcome_card_shows_sessions_and_only_rates_finished_work():
     from clawmetry.outcome_classifier import aggregate_outcomes
 

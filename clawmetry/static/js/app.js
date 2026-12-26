@@ -2588,9 +2588,20 @@ async function toggleOutcomeDrilldown() {
 }
 
 function _renderOutcomeLists(body, failed, esc) {
+  function rowTime(stamp) {
+    if (typeof stamp !== 'string' || !/[T ]\d{2}:\d{2}/i.test(stamp)) return '';
+    // WebKit can round sub-millisecond digits into the next minute.
+    stamp = stamp.toUpperCase().replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1');
+    // Expand hour-only offsets for Chromium. Unzoned session timestamps are UTC.
+    stamp = stamp.replace(/([+-]\d{2})$/, '$1:00');
+    if (!/(?:Z|[+-]\d{2}:?\d{2})$/.test(stamp)) stamp += 'Z';
+    var time = new Date(stamp);
+    if (!Number.isFinite(time.getTime())) return '';
+    return String(time.getHours()).padStart(2, '0') + ':' + String(time.getMinutes()).padStart(2, '0');
+  }
   function row(s) {
     var title = s.title || s.session_id || t('trail.untitled', null, 'Untitled session');
-    var when = s.last_active_at ? (s.last_active_at.slice(11, 16)) : '';
+    var when = rowTime(s.last_active_at);
     return '<div style="padding:4px 0;border-bottom:1px dashed var(--border-secondary);"><span style="color:var(--text-primary);">' + escapeHtml(title) + '</span> <span style="color:var(--text-muted);font-size:11px;">' + when + '</span></div>';
   }
   var html = '';
