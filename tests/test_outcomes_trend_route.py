@@ -184,3 +184,34 @@ def test_unreachable_store_is_a_200_with_available_false(monkeypatch):
     assert body["store_available"] is False
     assert body["direction"] == "unknown"
     assert body["current"]["total"] == 0
+
+
+@pytest.mark.parametrize("suffix", ["", "/sessions", "/trend"])
+@pytest.mark.parametrize(
+    "replies, source",
+    [((None, None), "unavailable"), (([],), "local_store"), ((None, []), "local_store")],
+)
+def test_outcomes_distinguish_unreachable_dashboard_proxy_from_empty(
+    monkeypatch, suffix, replies, source
+):
+    from clawmetry import local_store
+    from routes import local_query
+
+    calls = []
+
+    def query(method, **kwargs):
+        calls.append((method, kwargs["runtime"]))
+        rows = replies[len(calls) - 1]
+        if rows is None:
+            local_query.note_store_unreachable()
+        return rows
+
+    proxy = local_store._ProxyStore()
+    monkeypatch.setattr(local_query, "local_store_via_daemon", query)
+    monkeypatch.setattr(local_store, "get_store", lambda **kw: proxy)
+    with _app().test_client() as client:
+        response = client.get(f"/api/outcomes{suffix}?window=1d&runtime=goose")
+        assert response.status_code == 200
+        assert response.get_json()["_source"] == source
+        assert local_query.store_available() is (source == "local_store")
+        assert calls == [("query_outcomes", "goose")] * len(replies)
