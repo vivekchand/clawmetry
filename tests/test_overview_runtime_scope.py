@@ -393,21 +393,24 @@ function fetch(url) {
 def test_outcome_drilldown_follows_the_tile_across_runtime_switches():
     src = _src(_APP_JS)
     start = src.index("async function loadOutcomeTile()")
-    script = src[start:src.index("async function loadReliabilityCard()", start)]
+    script = """
+let translate, prefix = '';
+const window = {i18n: {onChange(fn) { translate = fn; }}};
+""" + src[start:src.index("async function loadReliabilityCard()", start)]
     script += "\n" + _function_body(src, "async function loadAll()")
     script += "\n" + _function_body(src, "function _cmSetRuntimeFilter(v, reload)")
     script += """
 const assert = require('node:assert/strict');
 const detail = {style: {display: 'none'}}, body = {}, summary = {};
 const els = {'outcome-tile-summary': summary, 'outcome-drilldown': detail,
-             'outcome-drilldown-body': body, 'outcome-tile-chevron': {}};
+             'outcome-drilldown-body': body, 'outcome-tile-chevron': {setAttribute(k, v) { this[k] = v; }}};
 const document = {getElementById: id => els[id]};
 let runtime = 'codex', calls = [], release;
-const window = {}, _cmRuntimeFilterUrlPin = () => null;
+const _cmRuntimeFilterUrlPin = () => null;
 const localStorage = {setItem: (key, value) => { runtime = value; }};
 let _cmCurrentTab = 'overview', _loadAllInFlight = Promise.resolve();
 const _cmRuntimeFilter = () => runtime;
-const t = (key, args, fallback) => fallback;
+const t = (key, args, fallback) => prefix + fallback;
 const escapeHtml = s => s;
 const _cmTileFetch = async url => { calls.push(url); return {total: 1}; };
 async function fetchJsonWithTimeout(url) {
@@ -420,6 +423,7 @@ async function fetchJsonWithTimeout(url) {
   await loadOutcomeTile();
   assert.deepEqual(calls, ['/api/outcomes?window=1d&runtime=codex']);
   const late = toggleOutcomeDrilldown();
+  assert.equal(els['outcome-tile-chevron']['aria-expanded'], 'true');
   // A selection on another tab must take effect even when the previous
   // Overview refresh is still in flight as we return.
   _cmCurrentTab = 'sessions';
@@ -428,6 +432,7 @@ async function fetchJsonWithTimeout(url) {
   _cmCurrentTab = 'overview';
   await loadAll();
   assert.equal(detail.style.display, 'none');
+  assert.equal(els['outcome-tile-chevron']['aria-expanded'], 'false');
   await toggleOutcomeDrilldown();
   release();
   await late;
@@ -437,6 +442,15 @@ async function fetchJsonWithTimeout(url) {
     '/api/outcomes/sessions?outcome=failed&window=1d&limit=10&runtime=openclaw',
     '/api/outcomes/sessions?outcome=escalated&window=1d&limit=10&runtime=openclaw',
   ]);
+  // A late catalog should refresh the visible labels without another fetch.
+  const reads = calls.length;
+  prefix = 'translated ';
+  translate();
+  assert.match(summary.innerHTML, /translated /);
+  assert.match(body.innerHTML, /translated /);
+  assert.match(body.innerHTML, /openclaw/);
+  assert.doesNotMatch(body.innerHTML, /codex/);
+  assert.equal(calls.length, reads);
   // The automatic selection also uses this setter, without a tab switch.
   _cmSetRuntimeFilter('all');
   assert.equal(detail.style.display, 'none');
@@ -478,11 +492,11 @@ async function expand(...results) {
   assert.match(summary.innerHTML, /Retry/);
   totals = {total: 0, _source: 'local_store'};
   await loadOutcomeTile();
-  assert.match(summary.textContent, /No completed tasks/);
+  assert.match(summary.textContent, /No sessions in the last 24 hours/);
 
   const empty = {sessions: []}, missing = {sessions: [], _source: 'unavailable'};
   const ok = {sessions: [{title: 'real row'}]};
-  assert.match(await expand(empty, empty), /Nothing flagged/);
+  assert.match(await expand(empty, empty), /No failed or escalated sessions/);
   for (const results of [[missing, empty], [empty, missing], [missing, missing], [{}, empty]]) {
     assert.match(await expand(...results), /Could not load/);
   }
@@ -492,7 +506,9 @@ async function expand(...results) {
     assert.match(html, /real row/);
     assert.match(html, /Could not load/);
   }
-  assert.doesNotMatch(await expand(ok, empty), /Could not load/);
+  const loaded = await expand(ok, empty);
+  assert.doesNotMatch(loaded, /Could not load/);
+  assert.match(loaded, /up to 10/i);
 
   // Closing and reopening the same filter must invalidate the previous read.
   await toggleOutcomeDrilldown();
@@ -504,6 +520,69 @@ async function expand(...results) {
   await stale;
   assert.match(fresh, /real row/);
   assert.equal(body.innerHTML, fresh);
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_outcome_card_shows_sessions_and_only_rates_finished_work():
+    from clawmetry.outcome_classifier import aggregate_outcomes
+
+    src = _src(_APP_JS)
+    start = src.index("async function loadOutcomeTile()")
+    tile = src[start:src.index("async function loadReliabilityCard()", start)]
+    # Check both boot-time copy and English fallbacks after locale loading.
+    i18n = _src(os.path.join(os.path.dirname(_APP_JS), "i18n.js"))
+    en = os.path.join(_REPO, "clawmetry", "static", "locales", "en.json")
+    cases = [
+        [None], ["success"], ["success", None, "failed", "waiting"],
+        ["ongoing", "waiting", "escalated"], ["failed"], ["cognitive_loop"],
+        ["tool_call_stuck"], ["success"] * 1000,
+    ]
+    totals = [aggregate_outcomes([{"outcome": label} for label in labels]) for labels in cases]
+    script = """
+const assert = require('node:assert/strict');
+const summary = {}, window = {}, location = {hostname: 'localhost', search: '?lang=ja'};
+const english = JSON.parse(require('node:fs').readFileSync(""" + json.dumps(en) + """, 'utf8'));
+const locales = {'_meta.json': [{code:'en'}, {code:'ja'}, {code:'ru'}], 'en.json': english};
+const fetch = async url => ({ok: true, json: () => locales[url.split('/').pop()] || {}});
+let boot;
+const document = {readyState: 'loading', documentElement: {setAttribute() {}}, querySelectorAll: () => [],
+  addEventListener(name, fn) { if (name === 'DOMContentLoaded') boot = fn; },
+  getElementById: id => id === 'outcome-tile-summary' ? summary : null};
+""" + i18n + tile + "\nconst replies = " + json.dumps(totals) + """;
+const t = window.t, escapeHtml = s => s;
+const _cmTileFetch = async () => replies.shift();
+async function read() {
+  await loadOutcomeTile();
+  return summary.innerHTML.replace(/<[^>]*>/g, '');
+}
+(async () => {
+  const pending = await read();
+  assert.match(pending, /1 session /);
+  assert.match(pending, /1 unclassified/);
+  assert.doesNotMatch(pending, /%/);
+  const settled = await read();
+  assert.match(settled, /100% success/);
+  assert.doesNotMatch(settled, /unclassified/);
+  const mixed = await read();
+  assert.match(mixed, /4 sessions/);
+  assert.match(mixed, /50% success/);
+  assert.match(mixed, /1 unclassified/);
+  assert.doesNotMatch(await read(), /%/);
+  for (let i = 0; i < 3; i++) assert.match(await read(), /0% success/);
+  assert.match(await read(), /most recent 1000 sessions/i);
+
+  // Japanese and Russian plural categories differ from English at 1 and 21.
+  const ready = new Promise(resolve => window.i18n.onChange(resolve));
+  boot();
+  assert.equal(await ready, 'ja');
+  replies.push({total: 1}, {total: 21});
+  assert.equal(await read(), '1 session');
+  await window.i18n.setLang('ru');
+  assert.equal(await read(), '21 sessions');
 })().catch(err => {console.error(err); process.exitCode = 1;});
 """
     result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=15)
