@@ -31905,9 +31905,9 @@ function cmFileViewerRender(hostId) {
   if (isMd) {
     tools += '<span class="cm-fv-seg">'
       + '<button class="cm-fv-btn' + (s.mode === 'code' ? ' active' : '') + '" '
-      + 'onclick="cmFvSetMode(\'' + hid + '\',\'code\')" title="' + escAttr(t('files.raw_source_tip', null, 'Raw file source')) + '">Code</button>'
+      + 'onclick="cmFvSetMode(\'' + hid + '\',\'code\')" title="' + escAttr(t('files.raw_source_tip', null, 'Raw file source')) + '">' + escHtml(t('memory.mode_code', null, 'Code')) + '</button>'
       + '<button class="cm-fv-btn' + (s.mode === 'preview' ? ' active' : '') + '" '
-      + 'onclick="cmFvSetMode(\'' + hid + '\',\'preview\')" title="Rendered markdown">Preview</button>'
+      + 'onclick="cmFvSetMode(\'' + hid + '\',\'preview\')" title="Rendered markdown">' + escHtml(t('memory.mode_preview', null, 'Preview')) + '</button>'
       + '</span>';
   }
   if (s.mode === 'code') {
@@ -31915,7 +31915,7 @@ function cmFileViewerRender(hostId) {
       + 'onclick="cmFvToggleWrap(\'' + hid + '\')" title="Soft-wrap long lines">Wrap</button>';
   }
   tools += '<button class="cm-fv-btn" onclick="cmFvCopy(\'' + hid + '\',this)" '
-    + 'title="' + escAttr(t('files.copy_whole_tip', null, 'Copy the whole file')) + '">⧉ Copy</button>';
+    + 'title="' + escAttr(t('files.copy_whole_tip', null, 'Copy the whole file')) + '">⧉ ' + escHtml(t('common.copy', null, 'Copy')) + '</button>';
   tools += '<button class="cm-fv-btn" onclick="cmFvToggleFullscreen(\'' + hid + '\')" title="'
     + escHtml(s.fs ? t('memory.exit_full_screen_esc', null, 'Exit full screen (Esc)') : t('memory.full_screen', null, 'Full screen')) + '">'
     + (s.fs ? '✕ ' + escHtml(t('memory.exit_full_screen', null, 'Exit full screen')) : '⤡ ' + escHtml(t('memory.full_screen', null, 'Full screen'))) + '</button>';
@@ -31969,7 +31969,7 @@ function cmFvCopy(hostId, btn) {
   var done = function(ok) {
     if (!btn) return;
     var old = btn.innerHTML;
-    btn.innerHTML = ok ? '✓ Copied' : 'Copy failed';
+    btn.textContent = ok ? '✓ ' + t('app.copied', null, 'Copied') : 'Copy failed';
     setTimeout(function() { btn.innerHTML = old; }, 1400);
   };
   try {

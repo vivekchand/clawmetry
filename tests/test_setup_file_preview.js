@@ -113,3 +113,28 @@ test('Memory and Skills use the same image preview', async () => {
   await c.cmRuntimeOpenFile({closest:()=>container, style:{}}, 0, 0);
   assert.match(h.innerHTML, /<img src=/);
 });
+
+test('the shared text viewer translates the mode buttons, copy and its confirmation', async () => {
+  const c = context(); const h = host();
+  const app = fs.readFileSync(path.join(__dirname, '../clawmetry/static/js/app.js'), 'utf8');
+  const start = app.indexOf('var _cmFileViews =');
+  const end = app.indexOf('function cmFvToggleFullscreen(', start);
+  vm.runInContext(app.slice(start, end), c);
+  const zh = JSON.parse(fs.readFileSync(path.join(__dirname, '../clawmetry/static/locales/zh-CN.json'), 'utf8'));
+  c.t = (key, vars, fallback) => zh[key] ?? fallback;
+  c.escHtml = c.escAttr = String;
+  h.classList = { add() {}, remove() {} };
+  c.document.getElementById = () => h;
+  c.cmFileViewerOpen('viewer', { name: 'notes.md', content: '# Notes' });
+
+  assert.ok(h.innerHTML.includes('>' + zh['memory.mode_code'] + '</button>'));
+  assert.ok(h.innerHTML.includes('>' + zh['memory.mode_preview'] + '</button>'));
+  assert.ok(h.innerHTML.includes('>⧉ ' + zh['common.copy'] + '</button>'));
+
+  const button = {};
+  c.navigator = { clipboard: { writeText: async () => {} } };
+  c.setTimeout = () => {};
+  c.cmFvCopy('viewer', button);
+  await Promise.resolve();
+  assert.equal(button.textContent, '✓ ' + zh['app.copied']);
+});
