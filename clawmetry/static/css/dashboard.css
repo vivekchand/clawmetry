@@ -2899,9 +2899,9 @@ body.has-profile-menu #logout-btn { display: none !important; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   flex: 0 1 auto; min-width: 0;
 }
-.cm-fv-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.cm-fv-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .cm-fv-seg {
-  display: inline-flex; border: 1px solid var(--border-primary);
+  display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border-primary);
   border-radius: 6px; overflow: hidden;
 }
 .cm-fv-btn {
@@ -2912,6 +2912,7 @@ body.has-profile-menu #logout-btn { display: none !important; }
   display: inline-flex; align-items: center; gap: 4px;
   line-height: 18px; white-space: nowrap;
 }
+.cm-fv-tools .cm-fv-btn { white-space: normal; }
 .cm-fv-btn:hover { color: var(--text-primary); border-color: #6366f1; }
 .cm-fv-seg .cm-fv-btn { border: none; border-radius: 0; }
 .cm-fv-seg .cm-fv-btn + .cm-fv-btn { border-left: 1px solid var(--border-primary); }
