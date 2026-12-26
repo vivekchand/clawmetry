@@ -216,21 +216,28 @@ def test_start_bootstraps_writer_on_fresh_install(tmp_path, monkeypatch):
 
 def test_proxy_falls_back_when_no_discovery(tmp_path, monkeypatch):
     """No discovery file at all → direct fallback."""
-    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(tmp_path / "events.duckdb"))
     import clawmetry.local_store as ls
-    importlib.reload(ls)
-    ls._reset_singleton_for_tests()
-    # Bootstrap the file
-    s = ls.LocalStore(read_only=False)
-    s.start()
-    s.ingest({"id": "e", "node_id": "n", "event_type": "x", "ts": int(time.time() * 1000)})
-    time.sleep(0.2)
-    s.stop(flush=True)
-    importlib.reload(ls)
-    ls._reset_singleton_for_tests()
-
     import routes.local_query as lq
-    importlib.reload(lq)
+
+    # Keep the fallback reader local to this test. Reloading local_store
+    # leaves the next test pointing at this file with a read-only handle.
+    db = tmp_path / "events.duckdb"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH", str(db))
+    monkeypatch.delenv("CLAWMETRY_SAMPLE", raising=False)
+    monkeypatch.delenv("CLAWMETRY_ROLE", raising=False)
+    monkeypatch.setattr(ls, "DB_PATH", db)
+    monkeypatch.setattr(ls, "_store_rw", None)
+    monkeypatch.setattr(ls, "_store_ro", None)
+    monkeypatch.setattr(ls, "_store_proxy", None)
     monkeypatch.setattr(lq, "_DISCOVERY_PATH", str(tmp_path / "nonexistent.json"))
-    result = lq._dispatch("health", {})
-    assert result["_via"] == "direct"
+
+    try:
+        writer = ls.get_store(read_only=False)
+        writer.ingest({"id": "e", "node_id": "n", "event_type": "x", "ts": int(time.time() * 1000)})
+        writer.flush()
+        ls._reset_singleton_for_tests()
+        result = lq._dispatch("health", {})
+        assert result["_via"] == "direct"
+    finally:
+        ls._reset_singleton_for_tests()
