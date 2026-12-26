@@ -490,6 +490,14 @@ async function expand(...results) {
   totals = {total: 0, _source: 'unavailable'};
   await loadOutcomeTile();
   assert.match(summary.innerHTML, /Retry/);
+  // Replacing the markup removes the focused button. Enter must still work after a failed retry.
+  const retry = {tagName: 'BUTTON', parentElement: summary};
+  document.activeElement = retry;
+  Object.defineProperty(summary, 'innerHTML', {
+    set() { document.activeElement = null; }, configurable: true,
+  });
+  await loadOutcomeTile();
+  assert.equal(document.activeElement, retry);
   totals = {total: 0, _source: 'local_store'};
   await loadOutcomeTile();
   assert.match(summary.textContent, /No sessions in the last 24 hours/);

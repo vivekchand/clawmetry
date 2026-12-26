@@ -2481,6 +2481,9 @@ async function loadOutcomeTile() {
   if (query !== _outcomeRuntimeQuery()) return;
   if (!data || data._source === 'unavailable' || data.total == null) {
     summaryEl._cmOutcomeData = undefined;
+    // Replacing a focused Retry button would send the next key press to the page.
+    var active = document.activeElement;
+    if (active && active.parentElement === summaryEl && active.tagName === 'BUTTON') return;
     summaryEl.innerHTML = '<span data-i18n="overview.outcome_unavailable">'
       + escapeHtml(t('overview.outcome_unavailable', null, 'Session outcomes could not be read.')) + '</span>'
       + ' <button type="button" data-i18n="common.retry" onclick="event.stopPropagation();loadOutcomeTile()"'
