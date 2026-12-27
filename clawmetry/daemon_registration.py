@@ -39,6 +39,29 @@ def _is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
+def _systemd_home_env_line() -> str:
+    """Environment= line pinning the unit's HOME to this process's home.
+
+    The sync daemon resolves its account config, DuckDB store and every
+    adapter scan root from Path.home(). A root-installed SYSTEM unit runs
+    as User=root, so without this pin the daemon silently uses
+    /root/.clawmetry while the process that registered it wrote the account
+    config under the invoking home: the daemon then has no cloud config,
+    runs local-only ("self-hosted, nothing sent"), and the cloud stays
+    empty while registration reports success. A --user unit has the same
+    hazard when the registering process runs with a non-login HOME. The
+    unit already hardcodes the invoking home's log path in StandardOutput;
+    pin HOME to the same home so the daemon reads the config just written.
+    """
+    import pathlib
+
+    home = str(pathlib.Path.home())
+    if any(ch.isspace() or ch in '"\\' for ch in home):
+        escaped = home.replace("\\", "\\\\").replace('"', '\\"')
+        return f'Environment="HOME={escaped}"\n'
+    return f"Environment=HOME={home}\n"
+
+
 def _is_sync_running() -> bool:
     """Liveness probe for the sync daemon.
 
@@ -177,7 +200,7 @@ After=network.target
 [Service]
 ExecStart={_systemd_quote_arg(python)} -m clawmetry.sync
 Environment=CLAWMETRY_ENABLE_WS_TAP=1
-{extra_unit}Restart=always
+{_systemd_home_env_line()}{extra_unit}Restart=always
 RestartSec=30
 StandardOutput=append:{_log_file_path()}
 StandardError=append:{_log_file_path()}

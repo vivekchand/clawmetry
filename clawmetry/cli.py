@@ -2076,6 +2076,29 @@ def _systemd_quote_arg(arg: str) -> str:
     return arg
 
 
+def _systemd_home_env_line() -> str:
+    """Environment= line pinning the unit's HOME to this process's home.
+
+    The sync daemon resolves its account config, DuckDB store and every
+    adapter scan root from Path.home(). A root-installed SYSTEM unit runs
+    as User=root, so without this pin the daemon silently uses
+    /root/.clawmetry while the CLI that registered it wrote the account
+    config under the invoking home: the daemon then has no cloud config,
+    runs local-only ("self-hosted, nothing sent"), and the cloud stays
+    empty while the CLI reports success. A --user unit has the same hazard
+    when the CLI itself runs with a non-login HOME. The unit already
+    hardcodes the invoking home's log path in StandardOutput; pin HOME to
+    the same home so the daemon reads the config the CLI just wrote.
+    """
+    from pathlib import Path as _P
+
+    home = str(_P.home())
+    if any(ch.isspace() or ch in '"\\' for ch in home):
+        escaped = home.replace("\\", "\\\\").replace('"', '\\"')
+        return f'Environment="HOME={escaped}"\n'
+    return f"Environment=HOME={home}\n"
+
+
 def _register_systemd(config: dict, *, restart: bool = False) -> bool:
     from clawmetry.sync import LOG_FILE
     import subprocess
@@ -2113,7 +2136,7 @@ ExecStart={_systemd_quote_arg(python)} -m clawmetry.sync
 # Issue #1310 — gateway WS tap default-on so Telegram/Signal/Slack
 # channel messages reach DuckDB. Tap silently no-ops on scope rejection.
 Environment=CLAWMETRY_ENABLE_WS_TAP=1
-{extra_unit}Restart=always
+{_systemd_home_env_line()}{extra_unit}Restart=always
 RestartSec=30
 StandardOutput=append:{LOG_FILE}
 StandardError=append:{LOG_FILE}

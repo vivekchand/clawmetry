@@ -86,6 +86,58 @@ def test_status_detects_running_daemon_by_process(monkeypatch, capsys):
     assert running is True
 
 
+def test_root_system_unit_pins_invoking_home(monkeypatch):
+    """Regression (found live 2026-12-27): the root SYSTEM unit ran as
+    User=root with no HOME pin, so the daemon resolved ~/.clawmetry to
+    /root/.clawmetry and never saw the account config the CLI wrote under
+    the invoking home. It ran local-only ("self-hosted, nothing sent")
+    while the CLI reported the data was syncing. The unit must pin HOME to
+    the home of the process that registered it, the same home its
+    StandardOutput log path already points at."""
+    from pathlib import Path
+
+    written = {}
+    _recorder(monkeypatch, is_active="active")
+    monkeypatch.setattr(
+        "pathlib.Path.write_text",
+        lambda self, text, *a, **k: written.__setitem__("unit", text))
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr("pathlib.Path.home", lambda: Path("/home/testuser"))
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    assert cli._register_systemd({"node_id": "n1", "api_key": "cm_x"}) is True
+    assert "User=root" in written["unit"]
+    assert "Environment=HOME=/home/testuser" in written["unit"]
+
+
+def test_user_unit_also_pins_home(monkeypatch):
+    """A --user unit gets HOME from the user manager (the login home), not
+    from the registering process; a CLI run with a non-login HOME would hit
+    the same split. Pin there too."""
+    from pathlib import Path
+
+    written = {}
+    _recorder(monkeypatch, is_active="active")
+    monkeypatch.setattr(
+        "pathlib.Path.write_text",
+        lambda self, text, *a, **k: written.__setitem__("unit", text))
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr("pathlib.Path.home", lambda: Path("/home/testuser"))
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    assert cli._register_systemd({"node_id": "n1"}) is True
+    assert "Environment=HOME=/home/testuser" in written["unit"]
+
+
+def test_home_env_line_quotes_home_with_spaces(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: Path("/home/test user"))
+    assert cli._systemd_home_env_line() == 'Environment="HOME=/home/test user"\n'
+    monkeypatch.setattr("pathlib.Path.home", lambda: Path("/home/testuser"))
+    assert cli._systemd_home_env_line() == "Environment=HOME=/home/testuser\n"
+
+
 def test_register_systemd_quotes_execstart_path_with_spaces(monkeypatch):
     """systemd splits unquoted ExecStart on whitespace; paths with spaces must
     be quoted while ordinary paths stay unquoted."""
