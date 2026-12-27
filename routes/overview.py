@@ -1519,6 +1519,17 @@ _health_timeline_cache: dict = {"ts": 0.0, "value": None}
 _health_timeline_cache_lock = threading.Lock()
 
 
+def _parse_clamped_int_arg(name: str, default: int, lo: int, hi: int) -> int:
+    """Parse an optional integer query argument, falling back to ``default``."""
+    raw = request.args.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(lo, min(int(raw), hi))
+    except (TypeError, ValueError):
+        return default
+
+
 @bp_overview.route("/api/health-timeline")
 @gate("per_runtime_health_timeline")
 def api_health_timeline():
@@ -1542,12 +1553,12 @@ def api_health_timeline():
     except Exception as exc:
         return jsonify({"runtimes": [], "error": f"unavailable: {exc}"}), 503
 
-    session_limit = max(1, min(int(request.args.get("session_limit") or 60), 200))
-    events_per_session = max(1, min(int(request.args.get("events_per_session") or 500), 500))
-    dots_per_runtime = max(1, min(int(request.args.get("dots_per_runtime") or 30), 200))
+    session_limit = _parse_clamped_int_arg("session_limit", 60, 1, 200)
+    events_per_session = _parse_clamped_int_arg("events_per_session", 500, 1, 500)
+    dots_per_runtime = _parse_clamped_int_arg("dots_per_runtime", 30, 1, 200)
 
-    runtime = _runtime_arg()
-    cache_key = (session_limit, events_per_session, dots_per_runtime, runtime)
+    rt_filter = _runtime_arg()
+    cache_key = (session_limit, events_per_session, dots_per_runtime, rt_filter)
     with _health_timeline_cache_lock:
         cached = _health_timeline_cache.get("value")
         cached_key = _health_timeline_cache.get("key")
@@ -1563,13 +1574,13 @@ def api_health_timeline():
         # louder runtime, so read deeper and keep this runtime's own newest.
         sessions = local_store_via_daemon(
             "query_sessions",
-            limit=min(session_limit * 10, 1000) if runtime else session_limit,
+            limit=min(session_limit * 10, 1000) if rt_filter else session_limit,
         ) or []
     except Exception as exc:
         return jsonify({"runtimes": [], "error": f"sessions unavailable: {exc}"}), 503
-    if runtime:
+    if rt_filter:
         sessions = [
-            s for s in sessions if _session_matches_runtime(s.get("session_id"), runtime)
+            s for s in sessions if _session_matches_runtime(s.get("session_id"), rt_filter)
         ][:session_limit]
 
     buckets: dict = {}
@@ -1593,8 +1604,8 @@ def api_health_timeline():
             cost = float(s.get("cost_usd") or 0.0)
         except (TypeError, ValueError):
             cost = 0.0
-        runtime = _wf.runtime_from_session_id(sid)
-        buckets.setdefault(runtime, []).append({
+        session_rt = _wf.runtime_from_session_id(sid)
+        buckets.setdefault(session_rt, []).append({
             "session_id": str(sid),
             "started_at": s.get("started_at"),
             "updated_at": s.get("updated_at"),
@@ -1606,9 +1617,9 @@ def api_health_timeline():
         })
 
     runtimes_out = []
-    for runtime, dots in buckets.items():
+    for bucket_rt, dots in buckets.items():
         dots.sort(key=lambda d: (d.get("started_at") or ""), reverse=True)
-        runtimes_out.append({"runtime": runtime, "dots": dots[:dots_per_runtime]})
+        runtimes_out.append({"runtime": bucket_rt, "dots": dots[:dots_per_runtime]})
     runtimes_out.sort(
         key=lambda r: (
             (r["dots"][0].get("started_at") if r["dots"] else "") or "",
@@ -1617,7 +1628,7 @@ def api_health_timeline():
         reverse=True,
     )
 
-    payload = {"runtimes": runtimes_out, "generated_at": _time.time(), "runtime": runtime or "all"}
+    payload = {"runtimes": runtimes_out, "generated_at": _time.time(), "runtime": rt_filter or "all"}
     with _health_timeline_cache_lock:
         _health_timeline_cache["ts"] = _time.time()
         _health_timeline_cache["key"] = cache_key
