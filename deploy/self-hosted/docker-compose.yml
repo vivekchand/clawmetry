@@ -13,7 +13,7 @@
 
 services:
   clawmetry:
-    image: ghcr.io/vivekchand/clawmetry:0.12.974@sha256:d0e0cc3e51857d4e1c1b362b8f56347b632171fd0e3700e2ac23c4d50a0d83b5
+    image: ghcr.io/vivekchand/clawmetry:0.12.975@sha256:46f5c9d876b39994f20bc515b2f7b469a1a74918704e4ade71d09b0c448ee6b1
     restart: unless-stopped
     ports:
       - "8900:8900"
