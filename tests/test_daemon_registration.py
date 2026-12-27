@@ -126,6 +126,26 @@ def test_register_systemd_bounds_every_subprocess_call(monkeypatch, tmp_path):
         assert kwargs.get("timeout") is not None, f"no timeout on {cmd}"
 
 
+def test_register_systemd_root_unit_pins_invoking_home(monkeypatch, tmp_path):
+    """Same regression as cli._register_systemd (found live 2026-12-27):
+    the root SYSTEM unit ran as User=root with no HOME pin, so the daemon
+    used /root/.clawmetry and never saw the account config written under
+    the invoking home. The unit must pin HOME to the registering home."""
+    written = {}
+    monkeypatch.setattr(dreg, "_is_root", lambda: True)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+    monkeypatch.setattr(
+        "pathlib.Path.write_text",
+        lambda self, text, *a, **k: written.__setitem__("unit", text))
+    monkeypatch.setattr("subprocess.run", lambda cmd, *a, **k: _Res(0, "active"))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    assert dreg.register_systemd({}) is True
+    assert "User=root" in written["unit"]
+    assert f"Environment=HOME={tmp_path}" in written["unit"]
+
+
 def test_register_launchd_bounds_every_subprocess_call(monkeypatch, tmp_path):
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
