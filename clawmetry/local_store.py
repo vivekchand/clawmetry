@@ -22701,9 +22701,9 @@ def _runtime_session_id_clause(runtime: str | None) -> tuple[str | None, list[st
     with the unfiltered total by construction (no parallel aggregation path
     → no risk of cost-number divergence).
     """
-    if not runtime or runtime == "all":
+    rt = (runtime or "").strip().lower()
+    if not rt or rt == "all":
         return None, []
-    rt = runtime.lower()
     if rt == "openclaw":
         placeholders = ", ".join(["?"] * len(_NON_OPENCLAW_RUNTIME_PREFIXES))
         # split_part returns the whole string when there's no separator → bare

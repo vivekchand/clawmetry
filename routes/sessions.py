@@ -7989,6 +7989,18 @@ def _outcome_window_to_iso_since(window):
     return since_dt.isoformat().replace("+00:00", "Z")
 
 
+def _outcome_runtime_arg() -> str | None:
+    """Normalize an optional ``runtime`` query arg (``all`` or blank -> None)."""
+    return _normalize_transcript_runtime(request.args.get("runtime") or "") or None
+
+
+def _parse_bounded_int(raw, default: int, *, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(raw or default)))
+    except (TypeError, ValueError):
+        return default
+
+
 @bp_sessions.route("/api/outcomes")
 def api_outcomes():
     """Outcome roll-up for the Overview tile.
@@ -8005,13 +8017,14 @@ def api_outcomes():
     window = (request.args.get("window") or "1d").lower()
     agent_type = request.args.get("agent_type") or "openclaw"
     since = _outcome_window_to_iso_since(window)
+    limit = _parse_bounded_int(request.args.get("limit"), 1000, low=1, high=10000)
 
     rows = _ls_call(
         "query_outcomes",
         agent_type=agent_type,
         since=since,
-        runtime=(request.args.get("runtime") or None),
-        limit=int(request.args.get("limit") or 1000),
+        runtime=_outcome_runtime_arg(),
+        limit=limit,
     )
     agg = aggregate_outcomes(rows or [])
     agg["window"] = window
@@ -8028,11 +8041,9 @@ def api_outcomes_timeline():
     per day. Returns up to ``days`` days, newest-first.
     """
     from clawmetry.outcome_classifier import aggregate_outcomes
-    try:
-        days = max(1, min(90, int(request.args.get("days") or 7)))
-    except (TypeError, ValueError):
-        days = 7
+    days = _parse_bounded_int(request.args.get("days"), 7, low=1, high=90)
     agent_type = request.args.get("agent_type") or "openclaw"
+    runtime = _outcome_runtime_arg()
     from datetime import datetime, timedelta, timezone
     since_dt = datetime.now(timezone.utc) - timedelta(days=days)
     since_iso = since_dt.isoformat().replace("+00:00", "Z")
@@ -8041,8 +8052,9 @@ def api_outcomes_timeline():
         "query_outcomes",
         agent_type=agent_type,
         since=since_iso,
+        runtime=runtime,
         limit=5000,
-    ) or []
+    )
 
     # Node-local calendar day, the one definition every other surface uses
     # (ADR-046, clawmetry/cost_windows). A day series bucketed by the raw
@@ -8051,7 +8063,7 @@ def api_outcomes_timeline():
     # than on the Cost tab.
     from clawmetry.cost_windows import local_day as _local_day
     by_day: dict[str, list[dict]] = {}
-    for r in rows:
+    for r in (rows or []):
         ts = r.get("last_active_at") or r.get("ended_at") or ""
         day = _local_day(ts) or ""
         if not day:
@@ -8065,7 +8077,7 @@ def api_outcomes_timeline():
     return jsonify({
         "days": days,
         "series": series,
-        "_source": "local_store" if rows else "empty",
+        "_source": "unavailable" if rows is None else "local_store",
     })
 
 
@@ -8102,7 +8114,8 @@ def api_outcomes_trend():
     if not secs:
         window, secs = "7d", _OUTCOME_WINDOW_TO_SECS["7d"]
     agent_type = request.args.get("agent_type") or "openclaw"
-    runtime = request.args.get("runtime") or None
+    runtime = _outcome_runtime_arg()
+    limit = _parse_bounded_int(request.args.get("limit"), 4000, low=1, high=10000)
 
     from datetime import datetime, timedelta, timezone
 
@@ -8122,7 +8135,7 @@ def api_outcomes_trend():
         agent_type=agent_type,
         since=prev_since,
         runtime=runtime,
-        limit=int(request.args.get("limit") or 4000),
+        limit=limit,
     )
     if rows is None:
         payload = outcome_trend([], [])
@@ -8163,16 +8176,13 @@ def api_outcomes_sessions():
     outcome = (request.args.get("outcome") or "failed").lower()
     window = (request.args.get("window") or "1d").lower()
     agent_type = request.args.get("agent_type") or "openclaw"
-    try:
-        limit = max(1, min(500, int(request.args.get("limit") or 50)))
-    except (TypeError, ValueError):
-        limit = 50
+    limit = _parse_bounded_int(request.args.get("limit"), 50, low=1, high=500)
     since = _outcome_window_to_iso_since(window)
     rows = _ls_call(
         "query_outcomes",
         agent_type=agent_type,
         since=since,
-        runtime=request.args.get("runtime") or None,
+        runtime=_outcome_runtime_arg(),
         limit=2000,
     )
     filtered = [r for r in (rows or []) if (r.get("outcome") or "") == outcome][:limit]
@@ -8221,24 +8231,22 @@ def api_outcomes_impact():
     )
     window = (request.args.get("window") or "1d").lower()
     agent_type = request.args.get("agent_type") or "openclaw"
-    try:
-        limit = max(1, min(50, int(request.args.get("limit") or 50)))
-    except (TypeError, ValueError):
-        limit = 50
+    limit = _parse_bounded_int(request.args.get("limit"), 50, low=1, high=50)
     since = _outcome_window_to_iso_since(window)
 
     outcome_rows = _ls_call(
         "query_outcomes",
         agent_type=agent_type,
         since=since,
-        runtime=request.args.get("runtime") or None,
+        runtime=_outcome_runtime_arg(),
         limit=500,
-    ) or []
+    )
+    rows_list = outcome_rows or []
 
     # Only classify sessions that didn't simply succeed / are still ongoing —
     # keeps the per-session event queries bounded to the interesting minority.
     candidates = [
-        r for r in outcome_rows
+        r for r in rows_list
         if (r.get("outcome") or "") not in (OUTCOME_SUCCESS, OUTCOME_ONGOING, "")
     ][:limit]
 
@@ -8254,8 +8262,11 @@ def api_outcomes_impact():
 
     agg = aggregate_impacts(pairs)
     agg["window"] = window
-    agg["total_sessions_in_window"] = len(outcome_rows)
-    agg["_source"] = "local_store" if outcome_rows else "empty"
+    agg["total_sessions_in_window"] = len(rows_list)
+    agg["_source"] = (
+        "unavailable" if outcome_rows is None
+        else ("local_store" if rows_list else "empty")
+    )
     return jsonify(agg)
 
 
