@@ -474,6 +474,76 @@ def test_native_transcript_does_not_borrow_another_runtime_outcome(
     assert {"outcome", "outcome_confidence", "cost_usd", "ended_at"}.isdisjoint(row)
 
 
+@pytest.mark.parametrize("prefix", ["goose", "custom"])
+@pytest.mark.parametrize("query", ["", "?runtime=all", "?runtime=ALL"])
+def test_unfiltered_native_transcript_does_not_borrow_another_runtime_outcome(
+    isolated_store, monkeypatch, prefix, query,
+):
+    from flask import Flask
+    from routes.sessions import bp_sessions
+
+    _, store = isolated_store
+    monkeypatch.setattr("routes.local_query.local_store_via_daemon", lambda *a, **kw: None)
+    # The native session has a message but no row in the typed sessions table.
+    store.ingest({"id": "native", "session_id": "shared", "agent_type": "openclaw",
+                  "agent_id": "main", "node_id": "n", "event_type": "message",
+                  "ts": _recent_iso(0), "data": {"role": "user", "content": "hi"}})
+    _seed_finished_session(store, sid=prefix + ":shared", ok=False, with_error=True)
+    app = Flask(__name__)
+    app.register_blueprint(bp_sessions)
+    body = app.test_client().get("/api/transcripts" + query).get_json()
+    by_id = {row["id"]: row for row in body["transcripts"]}
+    assert set(by_id) == {"shared", prefix + ":shared"}
+    assert by_id[prefix + ":shared"]["outcome"] == "failed"
+    assert by_id[prefix + ":shared"]["cost_usd"] == pytest.approx(0.02)
+    assert {"outcome", "outcome_confidence", "cost_usd", "ended_at"}.isdisjoint(by_id["shared"])
+
+
+def test_transcript_runtime_filter_is_case_insensitive(isolated_store, monkeypatch):
+    from flask import Flask
+    from routes.sessions import bp_sessions
+
+    _, store = isolated_store
+    monkeypatch.setattr("routes.local_query.local_store_via_daemon", lambda *a, **kw: None)
+    _seed_finished_session(store, sid="goose:one", ok=False, with_error=True)
+    _seed_finished_session(store, sid="open-one", ok=True)
+    app = Flask(__name__)
+    app.register_blueprint(bp_sessions)
+    client = app.test_client()
+
+    goose_rows = client.get("/api/transcripts?runtime=Goose").get_json()["transcripts"]
+    assert [r["id"] for r in goose_rows] == ["goose:one"]
+    assert goose_rows[0]["outcome"] == "failed"
+    assert goose_rows[0]["cost_usd"] == pytest.approx(0.02)
+
+    openclaw_rows = client.get("/api/transcripts?runtime=OpenClaw").get_json()["transcripts"]
+    assert [r["id"] for r in openclaw_rows] == ["open-one"]
+    assert openclaw_rows[0]["outcome"] == "success"
+
+
+def test_fill_outcomes_preserves_bare_id_match_only_when_scoped_to_family_runtime(
+    isolated_store, monkeypatch,
+):
+    from routes.sessions import _fill_outcomes
+
+    _, store = isolated_store
+    monkeypatch.setattr("routes.local_query.local_store_via_daemon", lambda *a, **kw: None)
+    _seed_finished_session(store, sid="claude_code:bare-1", ok=False, with_error=True)
+
+    scoped = [{"id": "bare-1"}]
+    _fill_outcomes(scoped, runtime="claude_code")
+    assert scoped[0]["outcome"] == "failed"
+    assert scoped[0]["cost_usd"] == pytest.approx(0.02)
+
+    unfiltered = [{"id": "bare-1"}]
+    _fill_outcomes(unfiltered, runtime="")
+    assert {"outcome", "outcome_confidence", "cost_usd", "ended_at"}.isdisjoint(unfiltered[0])
+
+    other_prefixed = [{"id": "codex:bare-1"}]
+    _fill_outcomes(other_prefixed, runtime="claude_code")
+    assert {"outcome", "outcome_confidence", "cost_usd", "ended_at"}.isdisjoint(other_prefixed[0])
+
+
 def test_impact_scopes_sessions_before_the_scan_limit(isolated_store, monkeypatch):
     from flask import Flask
     from routes.sessions import bp_sessions

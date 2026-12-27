@@ -4529,7 +4529,13 @@ _TRANSCRIPT_LIST_SCAN_LIMIT = 400
 def _sid_runtime(sid: str) -> str:
     """Runtime key for a session id: the ``<runtime>:`` prefix, else openclaw
     (native OpenClaw sessions are bare UUIDs)."""
-    return sid.split(":", 1)[0] if ":" in sid else "openclaw"
+    return sid.split(":", 1)[0].lower() if ":" in sid else "openclaw"
+
+
+def _normalize_transcript_runtime(runtime: str) -> str:
+    """Normalize an optional ``runtime`` query filter (``all`` means unfiltered)."""
+    normalized = (runtime or "").strip().lower()
+    return "" if normalized == "all" else normalized
 
 
 def _try_local_store_transcripts(runtime: str = ""):
@@ -4551,6 +4557,7 @@ def _try_local_store_transcripts(runtime: str = ""):
       - the sessions table is empty
       - any unexpected error happens
     """
+    runtime = _normalize_transcript_runtime(runtime)
     # Over-fetch, then trim to _TRANSCRIPT_LIST_LIMIT after dropping the
     # zero-renderable-turn rows below. Asking for exactly the display count
     # would return a short list on installs where ghosts are a large share of
@@ -4706,6 +4713,7 @@ def _fill_outcomes(transcripts, runtime: str = ""):
     """
     if not transcripts:
         return
+    runtime = _normalize_transcript_runtime(runtime)
     try:
         from clawmetry.local_store import _NON_OPENCLAW_RUNTIME_PREFIXES
 
@@ -4727,19 +4735,24 @@ def _fill_outcomes(transcripts, runtime: str = ""):
     except Exception:
         return
     by_id = {}
+    bare_by_id = {}
     for r in rows:
         sid = str(r.get("session_id") or "")
         if not sid or (runtime and _sid_runtime(sid) != runtime):
             continue
         by_id[sid] = r
-        # Family runtimes prefix the id (claude_code:<uuid>); the
-        # transcripts list may carry the bare form.
-        if ":" in sid:
-            by_id.setdefault(sid.split(":", 1)[1], r)
-    if not by_id:
+        # Family runtimes prefix the id (claude_code:<uuid>). Only allow a
+        # bare suffix fallback when explicitly scoped to one non-OpenClaw
+        # runtime so unfiltered native OpenClaw rows never borrow verdicts.
+        if runtime and runtime != "openclaw" and ":" in sid:
+            bare_by_id.setdefault(sid.split(":", 1)[1], r)
+    if not by_id and not bare_by_id:
         return
     for t in transcripts:
-        r = by_id.get(str(t.get("id") or ""))
+        tid = str(t.get("id") or "")
+        r = by_id.get(tid)
+        if r is None and bare_by_id and ":" not in tid:
+            r = bare_by_id.get(tid)
         if not r:
             continue
         if r.get("outcome"):
@@ -4841,9 +4854,7 @@ def api_transcripts():
     """
     import dashboard as _d
 
-    runtime = (request.args.get("runtime") or "").strip()
-    if runtime == "all":
-        runtime = ""
+    runtime = _normalize_transcript_runtime(request.args.get("runtime") or "")
 
     # Epic #964 — opt-in DuckDB fast path.
     if is_local_store_read_enabled():
