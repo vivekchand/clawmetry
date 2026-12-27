@@ -186,7 +186,7 @@ def test_unreachable_store_is_a_200_with_available_false(monkeypatch):
     assert body["current"]["total"] == 0
 
 
-@pytest.mark.parametrize("suffix", ["", "/sessions", "/trend"])
+@pytest.mark.parametrize("suffix", ["", "/timeline", "/sessions", "/trend"])
 @pytest.mark.parametrize(
     "replies, source",
     [((None, None), "unavailable"), (([],), "local_store"), ((None, []), "local_store")],
@@ -215,3 +215,49 @@ def test_outcomes_distinguish_unreachable_dashboard_proxy_from_empty(
         assert response.get_json()["_source"] == source
         assert local_query.store_available() is (source == "local_store")
         assert calls == [("query_outcomes", "goose")] * len(replies)
+
+
+def test_outcomes_timeline_passes_normalized_runtime(store_rows):
+    store_rows["rows"] = [_row("success", 1, sid="goose:one")]
+    with _app().test_client() as c:
+        r_goose = c.get("/api/outcomes/timeline?days=7&runtime=%20Goose%20")
+        assert r_goose.status_code == 200
+        assert store_rows["kwargs"]["runtime"] == "goose"
+        assert r_goose.get_json()["_source"] == "local_store"
+
+        r_all = c.get("/api/outcomes/timeline?days=7&runtime=ALL")
+        assert r_all.status_code == 200
+        assert store_rows["kwargs"]["runtime"] is None
+
+
+def test_outcomes_endpoints_guard_invalid_limit_and_normalize_runtime(store_rows):
+    store_rows["rows"] = []
+    with _app().test_client() as c:
+        r_summary_bad = c.get("/api/outcomes?limit=abc&runtime=ALL")
+        assert r_summary_bad.status_code == 200
+        assert store_rows["kwargs"]["limit"] == 1000
+        assert store_rows["kwargs"]["runtime"] is None
+
+        r_summary_neg = c.get("/api/outcomes?limit=-5&runtime=%20Goose%20")
+        assert r_summary_neg.status_code == 200
+        assert store_rows["kwargs"]["limit"] == 1
+        assert store_rows["kwargs"]["runtime"] == "goose"
+
+        r_trend_bad = c.get("/api/outcomes/trend?limit=abc&runtime=ALL")
+        assert r_trend_bad.status_code == 200
+        assert store_rows["kwargs"]["limit"] == 4000
+        assert store_rows["kwargs"]["runtime"] is None
+        assert r_trend_bad.get_json()["runtime"] == "all"
+
+        r_sessions = c.get("/api/outcomes/sessions?runtime=%20Goose%20")
+        assert r_sessions.status_code == 200
+        assert store_rows["kwargs"]["runtime"] == "goose"
+
+        r_impact = c.get("/api/outcomes/impact?runtime=%20Goose%20")
+        assert r_impact.status_code == 200
+        assert store_rows["kwargs"]["runtime"] == "goose"
+
+        store_rows["rows"] = None
+        r_impact_unavail = c.get("/api/outcomes/impact?window=1h&runtime=goose")
+        assert r_impact_unavail.status_code == 200
+        assert r_impact_unavail.get_json()["_source"] == "unavailable"

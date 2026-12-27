@@ -46,3 +46,15 @@ def test_unknown_runtime_returns_nothing(monkeypatch):
     _ev(st, str(uuid.uuid4()))
     # an unknown runtime label must not leak the unfiltered total
     assert st.query_events(event_type="message", runtime="not_a_runtime", limit=100) == []
+
+
+def test_runtime_filter_normalizes_whitespace_and_all_case(monkeypatch):
+    st = _store(monkeypatch)
+    oc = str(uuid.uuid4())
+    cx = "codex:" + str(uuid.uuid4())
+    _ev(st, oc); _ev(st, oc); _ev(st, cx)
+    assert len(st.query_events(event_type="message", runtime="ALL", limit=100)) == 3
+    assert len(st.query_events(event_type="message", runtime=" all ", limit=100)) == 3
+    assert len(st.query_events(event_type="message", runtime="   ", limit=100)) == 3
+    assert len(st.query_events(event_type="message", runtime=" OpenClaw ", limit=100)) == 2
+    assert len(st.query_events(event_type="message", runtime=" Codex ", limit=100)) == 1
