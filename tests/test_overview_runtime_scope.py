@@ -121,6 +121,115 @@ def test_health_timeline_route_keeps_only_the_selected_runtime(monkeypatch):
     assert ("query_sessions", {"limit": 20}) in calls
 
 
+@pytest.mark.parametrize("query", ["", "?runtime=all", "?runtime=%20ALL%20"])
+def test_health_timeline_unfiltered_echoes_all_not_last_bucket_runtime(monkeypatch, query):
+    import routes.local_query as lq
+    import routes.overview as ov
+
+    _fake_waste_flags(monkeypatch)
+
+    def fake_proxy(method, **kw):
+        if method == "query_sessions":
+            return [
+                {"session_id": "claude_code:1", "started_at": "2026-09-15T10:00"},
+                {"session_id": "codex:1", "started_at": "2026-09-15T09:00"},
+            ]
+        return []
+
+    monkeypatch.setattr(lq, "local_store_via_daemon", fake_proxy)
+    ov._health_timeline_cache.update(ts=0.0, value=None, key=None)
+    app = Flask(__name__)
+    app.register_blueprint(ov.bp_overview)
+    resp = app.test_client().get(f"/api/health-timeline{query}")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert {r["runtime"] for r in body["runtimes"]} == {"claude_code", "codex"}
+    assert body["runtime"] == "all"
+
+
+def test_health_timeline_nemoclaw_echoes_requested_runtime(monkeypatch):
+    import routes.local_query as lq
+    import routes.overview as ov
+
+    _fake_waste_flags(monkeypatch)
+
+    def fake_proxy(method, **kw):
+        if method == "query_sessions":
+            return [
+                {"session_id": "0b8f2c1e-openclaw", "started_at": "2026-09-15T10:00"},
+                {"session_id": "codex:1", "started_at": "2026-09-15T09:00"},
+            ]
+        return []
+
+    monkeypatch.setattr(lq, "local_store_via_daemon", fake_proxy)
+    ov._health_timeline_cache.update(ts=0.0, value=None, key=None)
+    app = Flask(__name__)
+    app.register_blueprint(ov.bp_overview)
+    resp = app.test_client().get("/api/health-timeline?runtime=nemoclaw")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert [r["runtime"] for r in body["runtimes"]] == ["openclaw"]
+    assert body["runtime"] == "nemoclaw"
+
+
+def test_health_timeline_invalid_numeric_params_fall_back_instead_of_500(monkeypatch):
+    import routes.local_query as lq
+    import routes.overview as ov
+
+    _fake_waste_flags(monkeypatch)
+    calls = []
+
+    def fake_proxy(method, **kw):
+        calls.append((method, kw))
+        if method == "query_sessions":
+            return [{"session_id": "codex:1", "started_at": "2026-09-15T10:00"}]
+        return []
+
+    monkeypatch.setattr(lq, "local_store_via_daemon", fake_proxy)
+    ov._health_timeline_cache.update(ts=0.0, value=None, key=None)
+    app = Flask(__name__)
+    app.register_blueprint(ov.bp_overview)
+    resp = app.test_client().get(
+        "/api/health-timeline?session_limit=abc&events_per_session=bad&dots_per_runtime=oops"
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["runtime"] == "all"
+    assert ("query_sessions", {"limit": 60}) in calls
+    assert ("query_events", {"session_id": "codex:1", "limit": 500}) in calls
+
+
+def test_health_timeline_zero_and_negative_numeric_params_clamp_to_one(monkeypatch):
+    import routes.local_query as lq
+    import routes.overview as ov
+
+    _fake_waste_flags(monkeypatch)
+    calls = []
+
+    def fake_proxy(method, **kw):
+        calls.append((method, kw))
+        if method == "query_sessions":
+            return [
+                {"session_id": "codex:1", "started_at": "2026-09-15T10:00"},
+                {"session_id": "codex:2", "started_at": "2026-09-15T09:00"},
+            ]
+        return []
+
+    monkeypatch.setattr(lq, "local_store_via_daemon", fake_proxy)
+    ov._health_timeline_cache.update(ts=0.0, value=None, key=None)
+    app = Flask(__name__)
+    app.register_blueprint(ov.bp_overview)
+    resp = app.test_client().get(
+        "/api/health-timeline?session_limit=0&events_per_session=-5&dots_per_runtime=0"
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["runtime"] == "all"
+    assert ("query_sessions", {"limit": 1}) in calls
+    assert ("query_events", {"session_id": "codex:1", "limit": 1}) in calls
+    assert len(body["runtimes"][0]["dots"]) == 1
+
+
 # ── daemon snapshot: every runtime gets a Run Health row ─────────────────────
 
 
