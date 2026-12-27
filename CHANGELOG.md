@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Sync daemon now uses the same home directory as the CLI (#7232)
+
+- When the sync daemon is installed as a root system service, the systemd unit now records the home directory of the user who ran the CLI. Before this change, the daemon used the root account home directory. It did not find the account config that the CLI wrote in the user home directory. The daemon then ran in local-only mode and sent no data, while the CLI reported that syncing was active.
+- The same record is added for user services, so a CLI run with a different home directory and its daemon stay in agreement.
+- Verified with new unit tests that read the generated systemd unit for root and user installs, including a home path with spaces. The new tests fail without the fix. The daemon and install test suites pass.
+
 ### Browser approval for unattended collectors (#7179)
 
 - Run `clawmetry connect --device` in a new profile and match the fingerprint in the signed-in browser. The machine receives a credential limited to one new collector, without copying an account key into chat.
