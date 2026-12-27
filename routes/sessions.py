@@ -4689,11 +4689,11 @@ def _try_local_store_transcripts(runtime: str = ""):
         transcripts.sort(key=lambda t: t.get("modified") or 0, reverse=True)
     _fill_family_titles(transcripts)
     _fill_attention(transcripts)
-    _fill_outcomes(transcripts)
+    _fill_outcomes(transcripts, runtime=runtime)
     return {"transcripts": transcripts, "_source": "local_store"}
 
 
-def _fill_outcomes(transcripts):
+def _fill_outcomes(transcripts, runtime: str = ""):
     """Stamp the verdict onto each list row: ``outcome`` (one of the six
     ``clawmetry.outcome_classifier`` labels), ``outcome_confidence``,
     ``cost_usd`` and ``ended_at``. Powers the verdict badge on the Sessions
@@ -4704,13 +4704,24 @@ def _fill_outcomes(transcripts):
     and persists the label). Best-effort: a row without a stamp simply
     renders no badge, the honest quiet default. Never fails the request.
     """
+    if not transcripts:
+        return
     try:
+        from clawmetry.local_store import _NON_OPENCLAW_RUNTIME_PREFIXES
+
+        # The list accepts arbitrary prefixes. The store groups unlisted
+        # ones (including nemoclaw) with OpenClaw, so narrow that bucket
+        # again below before matching bare ids.
+        scope = runtime or None
+        if runtime and runtime not in _NON_OPENCLAW_RUNTIME_PREFIXES:
+            scope = "openclaw"
         # The list shows the most recent rows only, so a short window and a
         # small cap keep this read cheap; the store caches it between calls.
         since = datetime.fromtimestamp(time.time() - 14 * 86400, tz=timezone.utc)
         rows = _ls_call(
             "query_outcomes",
             since=since.strftime("%Y-%m-%dT%H:%M:%S"),
+            runtime=scope,
             limit=300,
         ) or []
     except Exception:
@@ -4718,12 +4729,13 @@ def _fill_outcomes(transcripts):
     by_id = {}
     for r in rows:
         sid = str(r.get("session_id") or "")
-        if sid:
-            by_id[sid] = r
-            # Family runtimes prefix the id (claude_code:<uuid>); the
-            # transcripts list may carry the bare form.
-            if ":" in sid:
-                by_id.setdefault(sid.split(":", 1)[1], r)
+        if not sid or (runtime and _sid_runtime(sid) != runtime):
+            continue
+        by_id[sid] = r
+        # Family runtimes prefix the id (claude_code:<uuid>); the
+        # transcripts list may carry the bare form.
+        if ":" in sid:
+            by_id.setdefault(sid.split(":", 1)[1], r)
     if not by_id:
         return
     for t in transcripts:

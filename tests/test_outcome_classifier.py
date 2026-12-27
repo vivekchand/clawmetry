@@ -428,6 +428,52 @@ def test_outcome_details_distinguish_unavailable_from_empty(monkeypatch, rows, s
         }
 
 
+@pytest.mark.parametrize("runtime", ["goose", "nemoclaw"])
+def test_transcript_outcomes_scope_before_the_scan_limit(isolated_store, monkeypatch, runtime):
+    from flask import Flask
+    from routes.sessions import bp_sessions
+
+    _, store = isolated_store
+    monkeypatch.setattr("routes.local_query.local_store_via_daemon", lambda *a, **kw: None)
+    _seed_finished_session(store, sid=runtime + ":one", ok=False, with_error=True)
+    # The visible transcript is older than a full scan of Codex outcomes.
+    with store._write_lock:
+        store._conn.execute(
+            "INSERT INTO sessions (session_id, last_active_at, outcome, updated_at) "
+            "SELECT 'codex:' || i, ?, 'success', 0 FROM range(300) AS t(i)", [_recent_iso(20)],
+        )
+
+    app = Flask(__name__)
+    app.register_blueprint(bp_sessions)
+    body = app.test_client().get("/api/transcripts?runtime=" + runtime).get_json()
+    row, = body["transcripts"]
+    assert row["id"] == runtime + ":one"
+    assert row["outcome"] == "failed"
+    assert row["cost_usd"] == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize("prefix", ["goose", "custom"])
+def test_native_transcript_does_not_borrow_another_runtime_outcome(
+    isolated_store, monkeypatch, prefix,
+):
+    from flask import Flask
+    from routes.sessions import bp_sessions
+
+    _, store = isolated_store
+    monkeypatch.setattr("routes.local_query.local_store_via_daemon", lambda *a, **kw: None)
+    # The native session has a message but no row in the typed sessions table.
+    store.ingest({"id": "native", "session_id": "shared", "agent_type": "openclaw",
+                  "agent_id": "main", "node_id": "n", "event_type": "message",
+                  "ts": _recent_iso(0), "data": {"role": "user", "content": "hi"}})
+    _seed_finished_session(store, sid=prefix + ":shared")
+    app = Flask(__name__)
+    app.register_blueprint(bp_sessions)
+    body = app.test_client().get("/api/transcripts?runtime=openclaw").get_json()
+    row, = body["transcripts"]
+    assert row["id"] == "shared"
+    assert {"outcome", "outcome_confidence", "cost_usd", "ended_at"}.isdisjoint(row)
+
+
 def test_impact_scopes_sessions_before_the_scan_limit(isolated_store, monkeypatch):
     from flask import Flask
     from routes.sessions import bp_sessions
