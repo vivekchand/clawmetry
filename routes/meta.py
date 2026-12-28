@@ -42,6 +42,7 @@ from clawmetry.gateway_protocol import (
 )
 import collections
 import hashlib
+import hmac
 import html
 import json
 import logging
@@ -888,7 +889,7 @@ def api_auth_check():
     token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
     if not token:
         token = request.args.get("token", "").strip()
-    if token == gateway_token:
+    if hmac.compare_digest(token, gateway_token):
         try:
             _d._ext_emit("auth.check", {"ok": True})
         except Exception:

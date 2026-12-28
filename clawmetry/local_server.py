@@ -42,6 +42,7 @@ process. Port file is removed atexit (best-effort).
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -89,7 +90,7 @@ def _make_app():
         provided = (request.headers.get("Authorization") or "").strip()
         if not provided.startswith("Bearer "):
             return jsonify({"error": "unauthorized"}), 401
-        if provided[len("Bearer "):] != _token:
+        if not hmac.compare_digest(provided[len("Bearer "):], _token or ""):
             return jsonify({"error": "unauthorized"}), 401
         return None
 
