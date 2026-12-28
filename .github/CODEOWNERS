@@ -55,3 +55,11 @@
 
 # CI definition at large.
 /.github/workflows/                 @vivekchand
+
+# Refactor guardrails (Phase 0). The snapshot test is part of the
+# verification surface: weakening it silently widens what a refactor PR
+# can change.
+/tests/test_route_map_snapshot.py   @vivekchand
+/tests/gen_route_map.py             @vivekchand
+/scripts/check_file_sizes.py        @vivekchand
+/scripts/check_import_boundaries.py @vivekchand
