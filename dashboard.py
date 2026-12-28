@@ -8828,7 +8828,7 @@ function renderNodes(nodes) {
     const sandboxedBadge = secMeta.sandbox_enabled
       ? '<span style="display:inline-block;padding:1px 7px;border-radius:10px;font-size:10px;font-weight:600;background:rgba(34,197,94,0.15);color:#22c55e;border:1px solid rgba(34,197,94,0.3);">🔒 Sandboxed</span>'
       : '';
-    return `<div class="node-card" onclick="location.href='/api/nodes/${n.node_id}'">
+    return `<div class="node-card" onclick="location.href='/api/nodes/${encodeURIComponent(n.node_id)}'">
       <div class="top"><div class="name">${esc(n.name||n.node_id)}</div><div style="display:flex;align-items:center;gap:6px;">${sandboxedBadge}<div class="status ${n.status}">${n.status}</div></div></div>
       <div class="meta">${esc(n.hostname||'')} - last seen ${ago}</div>
       <div class="metrics">
