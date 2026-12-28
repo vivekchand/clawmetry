@@ -18,6 +18,16 @@ response instead of silently exercising a paid code path. The ``/fleet``
 HTML page is intentionally ungated — the UI itself renders the upgrade
 CTA in enforce mode so the shell stays reachable.
 
+Authentication (CWE-306): the ``@gate`` decorator is an entitlement
+check, not authentication. Every JSON endpoint also requires a
+credential. The POST endpoints require a valid ``X-Fleet-Key`` via
+``dashboard._fleet_check_key``, which fails closed when no key is
+configured (direct loopback excepted, for local dev/testing). The GET
+endpoints require ``dashboard._fleet_authorized``: direct loopback, the
+gateway token, or a valid ``X-Fleet-Key``. ``dashboard._check_auth``
+steps aside for callers presenting a fleet key and applies the standard
+/api/* gateway-token gate to everyone else.
+
 Module-level helpers (``_fleet_db``, ``_fleet_db_lock``, ``_fleet_check_key``,
 ``_fleet_update_statuses``, ``_ext_emit``, ``FLEET_HTML``) stay in
 ``dashboard.py`` and are reached via late ``import dashboard as _d``.
@@ -119,6 +129,8 @@ def api_nodes_push_metrics(node_id):
 def api_nodes_list():
     """List all registered nodes with latest metrics."""
     import dashboard as _d
+    if not _d._fleet_authorized(request):
+        return jsonify({"error": "Unauthorized", "authRequired": True}), 401
     _d._fleet_update_statuses()
 
     with _d._fleet_db_lock:
@@ -209,6 +221,8 @@ def api_nodes_list():
 def api_node_detail(node_id):
     """Get detailed info for a single node with metric history."""
     import dashboard as _d
+    if not _d._fleet_authorized(request):
+        return jsonify({"error": "Unauthorized", "authRequired": True}), 401
     with _d._fleet_db_lock:
         db = _d._fleet_db()
         node = db.execute(
