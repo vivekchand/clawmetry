@@ -1,0 +1,29 @@
+# Files over the size budget when the lint was introduced (ratchet: these may shrink, never grow).
+# Format: <path> <bytes> <lines>
+clawmetry/adapters/openclaw.py 201261 4320
+clawmetry/approvals.py 124418 2698
+clawmetry/cli.py 416740 10030
+clawmetry/entitlements.py 1290018 31294
+clawmetry/license.py 237608 5292
+clawmetry/local_store.py 1121122 23537
+clawmetry/process_control.py 126521 2850
+clawmetry/proxy.py 115093 2758
+clawmetry/static/css/dashboard.css 287045 4547
+clawmetry/static/js/app.js 1967028 35649
+clawmetry/sync.py 1365511 30126
+dashboard.py 626973 14334
+desktop/app.py 129687 2892
+routes/channels.py 117279 2866
+routes/entitlement/_endpoints_01.py 192736 4421
+routes/entitlement/_endpoints_03.py 191604 4520
+routes/entitlement/_endpoints_04.py 192875 4533
+routes/entitlement/_endpoints_05.py 193833 4729
+routes/entitlement/_endpoints_06.py 193467 4821
+routes/entitlement/_endpoints_07.py 191507 4880
+routes/entitlement/_endpoints_08.py 185110 4538
+routes/entitlement/_shared.py 398219 9995
+routes/health.py 146885 3860
+routes/infra.py 120194 2956
+routes/sessions.py 395510 9170
+routes/usage.py 227091 5488
+GENERATED clawmetry/static/vendor/chart.umd.min.js
