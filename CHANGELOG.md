@@ -1,5 +1,10 @@
 ## Unreleased
 
+### Fleet node endpoints now require authentication (#7238)
+
+- Security fix: the fleet node endpoints (/api/nodes*) now require authentication; previously they could be reached without credentials when no fleet key was configured (CWE-306). Local loopback dashboard access is unchanged.
+- Verified with new tests covering anonymous, fleet key, and gateway token access to the fleet endpoints. The new tests fail without the fix. The fleet route gate suites pass.
+
 ### Sync daemon now uses the same home directory as the CLI (#7232)
 
 - When the sync daemon is installed as a root system service, the systemd unit now records the home directory of the user who ran the CLI. Before this change, the daemon used the root account home directory. It did not find the account config that the CLI wrote in the user home directory. The daemon then ran in local-only mode and sent no data, while the CLI reported that syncing was active.
