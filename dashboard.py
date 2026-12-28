@@ -8426,7 +8426,14 @@ def _check_auth():
     # CSRF guard first: it applies to EVERY state-changing request, including
     # the loopback callers that skip the token check below and the paths
     # (auth-check, gateway config, fleet API) that return early from it.
-    if request.path.startswith("/api/") or request.path.startswith("/v1/"):
+    # The daemon's internal store RPC (/__local_query__/<method>) is in
+    # scope too: it dispatches store writes and deletes, so a cross-origin
+    # browser POST must not reach it either.
+    if (
+        request.path.startswith("/api/")
+        or request.path.startswith("/v1/")
+        or request.path.startswith("/__local_query__/")
+    ):
         if _cross_origin_write_blocked():
             return jsonify(
                 {
@@ -8494,7 +8501,23 @@ def _check_auth():
     # like /api/*: loopback is trusted (zero-config local exporters keep working),
     # non-loopback requires the gateway token. Opt out for a trusted LAN with
     # CLAWMETRY_OTLP_ALLOW_UNAUTH=1.
-    if not request.path.startswith("/api/") and not is_otlp:
+    # The daemon store RPC (/__local_query__/<method>) is gated the same way.
+    # The blueprint is shared with the daemon's own local server, which adds
+    # its private Bearer <redacted> on top; on the dashboard port the route must
+    # not bypass this gate, because the handler only token-checks a subset
+    # of its allowlisted methods and the rest dispatch reads, writes and
+    # deletes (including update_approval_decision) against the local store.
+    # The report pages (/reports/*) are gated too: unlike the dashboard
+    # shell they render stored data, executing each report's embedded
+    # read-only SQL against the live store and inlining the rows, and the
+    # sibling JSON route (/api/reports) is already behind this gate.
+    if (
+        not request.path.startswith("/api/")
+        and not request.path.startswith("/__local_query__/")
+        and not request.path.startswith("/reports/")
+        and request.path != "/reports"
+        and not is_otlp
+    ):
         return  # HTML, static, etc. are fine
     if is_otlp and str(os.environ.get("CLAWMETRY_OTLP_ALLOW_UNAUTH", "")).strip().lower() in ("1", "true", "yes"):
         return
