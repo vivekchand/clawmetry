@@ -27,6 +27,18 @@ default. Enforce mode is never enabled. First-time setup surfaces the same
 step: `clawmetry onboard` ends with a default-yes "Agent security
 monitoring" offer, and that answer is the consent (no second prompt).
 
+One carve-out: **Antigravity**. numbat's Antigravity PreToolUse hook
+(matcher `*` in `~/.gemini/config/hooks.json`) answers
+`{"decision": "ask"}` on every tool call even in monitor mode. In
+Antigravity that prompts the user on every call, built-in agent tools
+included, and Turbo mode cannot pre-approve a hook decision, so
+unattended runs stall on approval cards. Monitor-only must never gate,
+so `clawmetry secure enable` removes numbat's Antigravity hooks again
+right after installing (`numbat hook uninstall --agent antigravity`).
+Antigravity stays covered by ClawMetry's file-based observation and by
+numbat's at-rest `scan`. If you accept the prompts, re-add the live
+hooks manually with `numbat hook install --agent antigravity`.
+
 `clawmetry uninstall` cleans up after itself: if ClawMetry installed the
 numbat binary (it lives in `~/.clawmetry/bin`), the uninstall first runs
 `numbat hook uninstall --agent all` — de-registering the hooks from every
@@ -46,6 +58,8 @@ hooks and binary in place for the reinstall-later flow.
    numbat hook install --agent all --emit findings \
      --output file \
      --output http --http-url http://127.0.0.1:8900/api/numbat/ingest
+   # then the Antigravity carve-out described above:
+   numbat hook uninstall --agent antigravity
    ```
 
 3. That's it. ClawMetry picks up findings two ways, deduped by id:

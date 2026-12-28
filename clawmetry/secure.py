@@ -84,11 +84,53 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_hook_uninstall_cmd(numbat: str) -> list:
+def build_hook_uninstall_cmd(numbat: str, agents: str = "all") -> list:
     """The exact hook-uninstall invocation (pure; unit-tested) — shared by
     `clawmetry secure disable` and `clawmetry uninstall` so both paths
     de-register the same thing hook install registered."""
-    return [numbat, "hook", "uninstall", "--agent", "all"]
+    return [numbat, "hook", "uninstall", "--agent", agents]
+
+
+# Agents whose numbat live hooks `clawmetry secure enable` removes again
+# immediately after the `--agent all` install, because the hook misbehaves
+# in monitor mode:
+#
+# * antigravity — numbat registers a PreToolUse hook with matcher "*" in
+#   ~/.gemini/config/hooks.json, and its monitor-mode passthrough response
+#   for Antigravity PreToolUse is {"decision": "ask"} (numbat's
+#   PassthroughResponse). In Antigravity "ask" is not "no opinion": it
+#   prompts the user on EVERY tool call, built-in agent tools included,
+#   and Turbo mode cannot pre-approve a hook decision, so unattended
+#   runs stall on approval cards (public report: discuss.ai.google.dev
+#   topic 214943, Dec 2026). Monitor-only must never gate. Until numbat's
+#   Antigravity passthrough is a no-op, Antigravity stays covered by
+#   ClawMetry's own file-based observation (sync reads
+#   ~/.gemini/antigravity*) and by numbat's at-rest `scan`; a user who
+#   accepts the prompts can re-add the live hooks manually with
+#   `numbat hook install --agent antigravity`.
+HOOK_EXCLUDED_AGENTS = ("antigravity",)
+
+
+def remove_excluded_agent_hooks(numbat: str) -> list:
+    """Run `numbat hook uninstall` for each HOOK_EXCLUDED_AGENTS entry.
+
+    Returns [(agent, ok, detail)] and never raises: a failed removal must
+    not fail the whole enable, but cmd_enable prints the manual command
+    for any failure so the user is never left gated unknowingly."""
+    results = []
+    for agent in HOOK_EXCLUDED_AGENTS:
+        try:
+            proc = subprocess.run(build_hook_uninstall_cmd(numbat, agent),
+                                  capture_output=True, text=True, timeout=120)
+            if proc.returncode == 0:
+                results.append((agent, True, ""))
+            else:
+                err = (proc.stderr or proc.stdout or "").strip().splitlines()
+                detail = err[-1] if err else f"exit {proc.returncode}"
+                results.append((agent, False, detail))
+        except Exception as e:
+            results.append((agent, False, str(e)))
+    return results
 
 
 def build_hook_install_cmd(numbat: str, port: int, emit: str,
@@ -275,6 +317,9 @@ def cmd_enable(args) -> int:
     print("  2. Install numbat's MONITOR-ONLY hooks into your agent configs")
     print("     (Claude Code settings.json, Codex hooks.json, … — numbat edits")
     print("     each harness's own hook config; undo with `clawmetry secure disable`)")
+    print("     Exception: Antigravity's hooks are removed again right away —")
+    print("     numbat's Antigravity PreToolUse hook prompts on every tool call")
+    print("     (see HOOK_EXCLUDED_AGENTS in this module).")
     print(f"  3. Point findings at this dashboard (port {port}) + the durable")
     print("     file sink ~/.numbat/findings.ndjson (the daemon tails both)")
     print()
@@ -298,6 +343,21 @@ def cmd_enable(args) -> int:
     if proc.returncode != 0:
         print(f"✗ numbat hook install exited {proc.returncode}")
         return proc.returncode
+
+    for agent, ok, detail in remove_excluded_agent_hooks(numbat):
+        if ok:
+            print(f"  Note: numbat's {agent} live hooks were removed again. "
+                  f"Its PreToolUse hook answers \"ask\" on every tool call, "
+                  f"which prompts on every call in {agent} and breaks "
+                  f"unattended runs; monitor-only must never gate. "
+                  f"{agent} stays covered by file-based observation. "
+                  f"Re-add manually with `numbat hook install "
+                  f"--agent {agent}` if you accept the prompts.")
+        else:
+            print(f"  ⚠ Could not remove numbat's {agent} hooks "
+                  f"({detail}); its PreToolUse hook prompts on every "
+                  f"{agent} tool call. Remove it with "
+                  f"`{numbat} hook uninstall --agent {agent}`.")
 
     print()
     print("✓ numbat hooks installed (monitor-only).")
