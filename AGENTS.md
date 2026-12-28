@@ -47,3 +47,12 @@ Quick chooser:
 - No em-dashes / double-dashes in user-facing copy (banners, marketing). Code comments + PR text are fine.
 - Don't store user data outside the local machine; cloud sync is E2E-encrypted and the cloud only ever holds opaque blobs.
 - Keep business/revenue/funnel/pricing docs out of this public repo — they go in the private `clawmetry-cloud` repo. (FLYWHEEL.md §2.)
+
+## Refactor guardrails (Phase 0, Dec 2026)
+
+- **File-size budget.** No hand-written source file over **100 KB or 2,500 lines**. Check locally with `python3 scripts/check_file_sizes.py`. Files already over budget are listed in `scripts/file_size_exemptions.txt` and may shrink but never grow (the ratchet). No new code goes into an over-budget file; new endpoints go in `routes/<feature>.py`, not in `dashboard.py`.
+- **Route map is a contract.** `tests/test_route_map_snapshot.py` diffs the live `app.url_map` (default config) against `tests/route_map_golden.txt`. A refactor PR must leave it unchanged; a PR that intentionally changes routes regenerates it (`python3 tests/gen_route_map.py`) and says so in the PR description.
+- **Import boundaries.** Route modules reach `dashboard.py` helpers only via the documented late-import bridge list in `scripts/import_boundary_allowlist.txt`; the list shrinks as the monolith split lands. Check with `python3 scripts/check_import_boundaries.py`.
+- **PR norms for refactor work.** Target 400 changed lines or fewer; hard cap 800, except `[MOVE]` PRs (moves only, may be larger). A move and a fix are two PRs, in that order. Every refactor PR description states what moved, what did not, the route-map diff (or "route map unchanged"), and the tests run.
+- **Definition of done for a refactor PR.** Diff is moves/deletions only; route map unchanged or its diff is the stated purpose; full suite green in CI; size lint shows the monolith smaller and no new over-budget file; coverage on the moved module no lower than the recorded baseline; a second reviewer checked specifically for accidental behaviour change.
+- **Verifying CI from the agent VM.** Check-run endpoints can be restricted on the private sibling repos; poll the PR's `mergeable_state` (`unstable` = running, `clean` = required checks passed, `blocked`/`dirty` = stop). Never merge on `unstable` and never force-merge a PR whose checks could not be observed; for security fixes and releases a human confirms on the Checks tab.
