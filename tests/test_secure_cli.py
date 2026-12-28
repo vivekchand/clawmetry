@@ -146,3 +146,78 @@ def test_drain_failure_reports_manual_command_and_never_raises(monkeypatch, tmp_
     monkeypatch.setattr(secure.subprocess, "run", _raise)
     acted, msg = secure.drain_hooks_for_uninstall()
     assert acted is False and "exec format error" in msg
+
+
+# ── Antigravity hook exclusion (forum topic 214943 regression) ───────────
+# numbat's Antigravity PreToolUse hook (matcher "*") answers
+# {"decision": "ask"} on every tool call even in monitor mode, which
+# prompts on every call and breaks Antigravity's Turbo/unattended runs.
+# `clawmetry secure enable` must therefore remove that agent's hooks
+# again right after the `--agent all` install.
+
+def test_hook_uninstall_cmd_single_agent():
+    cmd = secure.build_hook_uninstall_cmd("/x/numbat", "antigravity")
+    assert cmd == ["/x/numbat", "hook", "uninstall", "--agent", "antigravity"]
+
+
+def test_antigravity_is_hook_excluded():
+    assert "antigravity" in secure.HOOK_EXCLUDED_AGENTS
+
+
+def test_remove_excluded_agent_hooks_uninstalls_each(monkeypatch):
+    calls = []
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(secure.subprocess, "run",
+                        lambda cmd, **k: calls.append(cmd) or _Proc())
+    results = secure.remove_excluded_agent_hooks("/x/numbat")
+    assert results == [(agent, True, "")
+                       for agent in secure.HOOK_EXCLUDED_AGENTS]
+    assert calls == [secure.build_hook_uninstall_cmd("/x/numbat", agent)
+                     for agent in secure.HOOK_EXCLUDED_AGENTS]
+
+
+def test_remove_excluded_agent_hooks_never_raises(monkeypatch):
+    class _Proc:
+        returncode = 3
+        stdout = ""
+        stderr = "config locked\n"
+
+    monkeypatch.setattr(secure.subprocess, "run", lambda *a, **k: _Proc())
+    results = secure.remove_excluded_agent_hooks("/x/numbat")
+    assert all(ok is False and "config locked" in detail
+               for _agent, ok, detail in results)
+
+    def _raise(*a, **k):
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(secure.subprocess, "run", _raise)
+    results = secure.remove_excluded_agent_hooks("/x/numbat")
+    assert all(ok is False and "exec format error" in detail
+               for _agent, ok, detail in results)
+
+
+def test_cmd_enable_removes_antigravity_hooks_after_install(monkeypatch):
+    import argparse
+
+    calls = []
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(secure, "install_numbat", lambda force=False: "/x/numbat")
+    monkeypatch.setattr(secure.subprocess, "run",
+                        lambda cmd, **k: calls.append(cmd) or _Proc())
+    rc = secure.cmd_enable(argparse.Namespace(
+        yes=True, port=None, emit_all=False, reinstall=False))
+    assert rc == 0
+    install = secure.build_hook_install_cmd("/x/numbat", 8900, "findings")
+    assert calls[0] == install
+    assert calls[1:] == [secure.build_hook_uninstall_cmd("/x/numbat", agent)
+                         for agent in secure.HOOK_EXCLUDED_AGENTS]
