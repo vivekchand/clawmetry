@@ -51,6 +51,7 @@ BUDGET_EXCEEDED abort contract (G3 of #1708):
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -338,6 +339,10 @@ class ProxyConfig:
     routing_rules: List[RoutingRule] = field(default_factory=list)
     providers: Dict[str, ProviderConfig] = field(default_factory=dict)
     log_requests: bool = False
+    # Credential a non-loopback caller must present (Bearer or ?token=).
+    # Empty means no token configured: loopback keeps working and every
+    # non-loopback request is refused (fail closed, like dashboard._check_auth).
+    auth_token: str = ""
 
     @classmethod
     def load(cls) -> "ProxyConfig":
@@ -361,6 +366,7 @@ class ProxyConfig:
                 config.port = raw.get("port", DEFAULT_PORT)
                 config.host = raw.get("host", "127.0.0.1")
                 config.log_requests = raw.get("log_requests", False)
+                config.auth_token = raw.get("auth_token", "") or ""
 
                 if "budget" in raw:
                     b = raw["budget"]
@@ -450,6 +456,15 @@ class ProxyConfig:
         config.port = int(os.environ.get("CLAWMETRY_PROXY_PORT", config.port))
         config.host = os.environ.get("CLAWMETRY_PROXY_HOST", config.host)
 
+        # Auth token for non-loopback callers: a proxy-specific token wins,
+        # then the gateway token (the same credential dashboard._check_auth
+        # verifies), then the value from proxy.json.
+        config.auth_token = (
+            os.environ.get("CLAWMETRY_PROXY_TOKEN")
+            or os.environ.get("OPENCLAW_GATEWAY_TOKEN")
+            or config.auth_token
+        )
+
         if os.environ.get("CLAWMETRY_PROXY_DAILY_USD"):
             config.budget.daily_usd = float(os.environ["CLAWMETRY_PROXY_DAILY_USD"])
         if os.environ.get("CLAWMETRY_PROXY_MONTHLY_USD"):
@@ -482,6 +497,7 @@ class ProxyConfig:
             "port": self.port,
             "host": self.host,
             "log_requests": self.log_requests,
+            "auth_token": self.auth_token,
             "budget": {
                 "daily_usd": self.budget.daily_usd,
                 "monthly_usd": self.budget.monthly_usd,
@@ -1772,6 +1788,46 @@ def create_proxy_app(config: ProxyConfig = None) -> "Flask":
     }
     _stats_lock = threading.Lock()
 
+    @app.before_request
+    def _proxy_auth_gate():
+        """Authenticate non-loopback callers (OSS-3).
+
+        The proxy can rewrite its own protections (PATCH /proxy/config)
+        and relays /v1/* with the server's own provider keys, so a caller
+        that is not on this machine must present the proxy token. This
+        mirrors dashboard._check_auth: a direct loopback request is
+        trusted, a Bearer or ?token= credential is compared in constant
+        time, and when no token is configured non-loopback callers fail
+        closed. /health stays open: it is a liveness probe and returns
+        nothing beyond {"status": "ok"}.
+        """
+        if request.path == "/health":
+            return None
+        from clawmetry.request_security import is_direct_loopback_request
+
+        if is_direct_loopback_request(request):
+            return None
+        if not config.auth_token:
+            return jsonify(
+                {
+                    "error": (
+                        "Proxy token not configured. Set CLAWMETRY_PROXY_TOKEN "
+                        "(or the gateway token) to reach the proxy from another "
+                        "machine."
+                    ),
+                    "needsSetup": True,
+                }
+            ), 401
+        token = ""
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[len("Bearer "):].strip()
+        if not token:
+            token = request.args.get("token", "")
+        if token and hmac.compare_digest(token, config.auth_token):
+            return None
+        return jsonify({"error": "Unauthorized", "authRequired": True}), 401
+
     def _error_response(
         status_code: int,
         error_type: str,
@@ -2679,10 +2735,11 @@ def run_proxy(config: ProxyConfig = None, foreground: bool = True) -> None:
     logger.info(f"ClawMetry Proxy starting on {config.host}:{config.port}")
 
     try:
+        from clawmetry.request_security import WAITRESS_PROXY_OPTIONS
         from waitress import serve
         serve(app, host=config.host, port=config.port,
               threads=64, channel_timeout=300,
-              _quiet=not config.log_requests)
+              _quiet=not config.log_requests, **WAITRESS_PROXY_OPTIONS)
     except ImportError:
         app.run(host=config.host, port=config.port, threaded=True)
     finally:
