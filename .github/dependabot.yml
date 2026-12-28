@@ -235,6 +235,53 @@ updates:
       # tornado line on its own.
       - dependency-name: "tornado"       # mitmproxy 12.3.2 caps it at <=6.6.1
         versions: [">6.6.1"]
+      # asgiref -- the same DEPENDENCY cap as tornado above, on the same
+      # mitmproxy release, reached by the next name in the same closure.
+      #
+      # asgiref is pinned in exactly one set under this directory,
+      # windows-enterprise-tls.txt, where -- like tornado -- it arrives only as
+      # mitmproxy's dependency. mitmproxy==12.3.2 declares
+      # `asgiref<=3.13.0,>=3.2.10` (re-measured against PyPI 2026-12-28), so
+      # 3.13.0 is the exact ceiling and the file already carries the newest
+      # asgiref the cap admits. 3.14.0, the current release, is outside
+      # mitmproxy's own requirement and cannot resolve beside it. This is not a
+      # Requires-Python wall: the job that installs this set runs 3.13, which
+      # both releases accept.
+      #
+      # Without this rule the group bump proposes 3.14.0 anyway. That is what
+      # #7258 does, and `e2e` is red on exactly that line:
+      #   ERROR: Cannot install -r .github/requirements/windows-enterprise-tls.txt
+      #   (line 1016) and asgiref==3.14.0 because these package versions have
+      #   conflicting dependencies.
+      # Line 1016 is the `mitmproxy==12.3.2` pin.
+      #
+      # Why this is a security change and not tidying: the mechanic recorded
+      # four times above (py39, otel-recipe-langgraph, tornado, aioquic). While
+      # an un-mergeable group PR is open, Dependabot answers
+      # `pull_request_exists_for_security_update` for this whole directory and
+      # opens NO security updates for ANY of its sets -- the ones that install
+      # bandit, pip-audit and zizmor included.
+      #
+      # Ceilinged rather than excluded, for the reason the tornado entry gives:
+      # `ignore` is scoped to an entry rather than a file, and that is a cost
+      # only when the name is pinned in sets beside it that COULD take the
+      # bump. asgiref is pinned in exactly one file in the repository, so this
+      # rule freezes nothing else.
+      #
+      # Nothing rots silently behind it. scripts/audit_python_pins.py audits
+      # every set under .github/requirements/ and this one is not exempt, so an
+      # advisory naming asgiref fails "Python dependency audit" out loud rather
+      # than passing unnoticed. The held version is clean today: OSV reports 0
+      # advisories for asgiref==3.13.0 (2026-12-28). What is given up is an
+      # automatic PR that could not install, not the verdict.
+      #
+      # Move this when the CAP moves -- when a mitmproxy release widens its
+      # asgiref requirement again. At that point the bump is a mitmproxy bump
+      # and a re-resolve (scripts/resolve_windows_pins.py --write), which is
+      # what the pin file's header already requires, never a hand-edit of the
+      # asgiref line on its own.
+      - dependency-name: "asgiref"       # mitmproxy 12.3.2 caps it at <=3.13.0
+        versions: [">3.13.0"]
       # aioquic -- the second DEPENDENCY cap in this block, same shape as
       # tornado above and spelled out for the same reason.
       #
