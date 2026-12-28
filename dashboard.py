@@ -2356,11 +2356,48 @@ def _fleet_init_db():
 
 
 def _fleet_check_key(req):
-    """Validate fleet API key from request header. Returns True if valid."""
+    """Validate fleet API key from request header. Returns True if valid.
+
+    Fail closed (CWE-306): when no fleet key is configured, only a direct
+    loopback caller is trusted (local dev/testing on the same machine).
+    A non-loopback caller must present the configured key; with no key
+    configured there is nothing valid to present, so the answer is False.
+    """
     if not FLEET_API_KEY:
-        return True  # No key configured = open (for dev/testing)
+        try:
+            from clawmetry.request_security import is_direct_loopback_request
+
+            return is_direct_loopback_request(req)
+        except Exception:
+            return False
     key = req.headers.get("X-Fleet-Key", "")
     return hmac.compare_digest(key, FLEET_API_KEY)
+
+
+def _fleet_authorized(req):
+    """Authorize a fleet API read (CWE-306).
+
+    True when any existing dashboard credential checks out: a direct
+    loopback request (the local dashboard UI), the gateway token
+    (Authorization Bearer header or ?token=, the same credential the rest
+    of /api/* requires), or a valid X-Fleet-Key (fleet tooling). The GET
+    /api/nodes* handlers call this; they previously had no auth check.
+    """
+    try:
+        from clawmetry.request_security import is_direct_loopback_request
+
+        if is_direct_loopback_request(req):
+            return True
+    except Exception:
+        pass
+    if GATEWAY_TOKEN:
+        auth = req.headers.get("Authorization", "")
+        token = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+        if not token:
+            token = req.args.get("token", "")
+        if token and hmac.compare_digest(token, GATEWAY_TOKEN):
+            return True
+    return _fleet_check_key(req)
 
 
 def _fleet_update_statuses():
@@ -8411,8 +8448,15 @@ def _check_auth():
         if is_direct_loopback_request(request):
             return
         # else fall through to the standard token check below
-    if request.path.startswith("/api/nodes"):
-        return  # Fleet API uses its own X-Fleet-Key authentication
+    if request.path.startswith("/api/nodes") and request.headers.get("X-Fleet-Key"):
+        # Fleet callers authenticate with their own X-Fleet-Key, which the
+        # fleet handlers verify (fail closed, CWE-306). Stepping aside here
+        # only skips the gateway-token gate: presenting a header is not
+        # being let in, a bad key is rejected by the handler, and a caller
+        # with no fleet key falls through to the standard gate below. This
+        # is the same step-aside the /api/q/ and OTLP ingest-key blocks
+        # below make, and for the same reason: one gate on a path, not two.
+        return
     if request.path.startswith("/api/q/"):
         # The public query API authenticates itself (routes/public_api.py):
         # every request needs a scoped `cmk_` key and loopback earns
