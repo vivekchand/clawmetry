@@ -35,9 +35,14 @@ Module-level helpers (``_fleet_db``, ``_fleet_db_lock``, ``_fleet_check_key``,
 
 import datetime
 import json
+import re
 import time
 
 from flask import Blueprint, jsonify, request
+
+# Node ids are hostnames or operator-chosen identifiers (the sync daemon
+# uses the hostname, or the configured node_id such as "vivek+htch-runtime").
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@-]{0,127}$")
 
 from clawmetry._gate import gate
 
@@ -66,6 +71,12 @@ def api_nodes_register():
     node_id = data.get("node_id", "").strip()
     if not node_id:
         return jsonify({"error": "node_id is required"}), 400
+    # node_id is rendered into the fleet page's HTML/JS. Real node ids are
+    # hostnames or configured identifiers; anything outside that character
+    # set (quotes, angle brackets, slashes, whitespace) is a stored-XSS
+    # payload, not an identifier, so refuse it at the door.
+    if not _NODE_ID_RE.match(node_id):
+        return jsonify({"error": "node_id has unsupported characters"}), 400
 
     name = data.get("name", node_id)
     hostname = data.get("hostname", "")
