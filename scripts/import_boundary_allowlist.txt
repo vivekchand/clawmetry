@@ -1,0 +1,35 @@
+# Route modules that currently reach shared helpers via the late
+# `import dashboard as _d` bridge (see AGENTS.md). This is the
+# documented bridge list for the import-boundary check: entries
+# shrink as the monolith split lands; new entries need a reason
+# and an expiry (PR or issue) in a comment above the entry.
+routes/activity.py
+routes/advisor.py
+routes/alerts.py
+routes/autonomy.py
+routes/brain.py
+routes/channels.py
+routes/components.py
+routes/crons.py
+routes/device.py
+routes/fleet_history.py
+routes/health.py
+routes/heartbeat.py
+routes/infra.py
+routes/insights.py
+routes/local_query.py
+routes/meta.py
+routes/onboarding.py
+routes/overview.py
+routes/plugins.py
+routes/reasoning.py
+routes/selfconfig.py
+routes/sessions.py
+routes/skills.py
+routes/sla.py
+routes/spend_flow.py
+routes/support.py
+routes/update_check.py
+routes/usage.py
+routes/workspaces.py
+routes/paywall_lifecycle.py
