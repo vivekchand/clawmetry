@@ -1094,14 +1094,26 @@ def _cmd_connect(args) -> None:
 
     custom_name = getattr(args, "custom_node_id", None) or ""
     machine_hostname = custom_name or socket.gethostname()
+    from clawmetry import connect_e2e
+    automated = (_keep_local_signin or getattr(args, "start_sync_now", False)
+                 or getattr(args, "defer_sync", False))
+    _non_interactive = automated or not sys.stdin.isatty()
+    can_ask = not automated and (sys.stdin.isatty() or _tty is not None)
+    preference = connect_e2e.preference(
+        args, api_key, _saved_api_key, _saved_node_id,
+        can_ask and not getattr(args, "cloud", False), _input,
+    )
     _existing_node_id = _saved_node_id
     _server_e2e = None
     print("Verifying your account… " if _keep_local_signin
           else "Connecting to ClawMetry Cloud… ", end="", flush=True)
     try:
         result = validate_key(
-            api_key, hostname=machine_hostname, existing_node_id=_existing_node_id
+            api_key, hostname=machine_hostname, existing_node_id=_existing_node_id,
+            e2e_enabled=preference,
         )
+        if any(result.get(k) for k in ("_cloud_disabled", "_no_account", "_outside_collector_scope")):
+            preference = None
         node_id = result.get("node_id") or machine_hostname
         # Self-hosted servers may answer {"e2e": false} — data stays inside the
         # customer deployment, so blob encryption is optional there and the
@@ -1127,6 +1139,7 @@ def _cmd_connect(args) -> None:
             x in err
             for x in ["443", "Connection", "unreachable", "405", "404", "timed out"]
         ):
+            preference = None
             node_id = machine_hostname
             print(
                 "⚠️  Could not reach server right now. Your config has been saved and will sync when connected."
@@ -1185,26 +1198,6 @@ def _cmd_connect(args) -> None:
     if not _keep_local_signin and not _server_plaintext:
         print("🔐 Encryption key protects your data end-to-end.")
 
-    # Non-interactive callers (--start-sync-now / --keep-local from the
-    # dashboard's OTP paste-and-go and the desktop pane's apply_cm_key
-    # subprocess; also any pipe/redirect where stdin isn't a TTY) must
-    # never hit `input()` — the desktop pane runs connect with
-    # capture_output=True and `input()` raises EOFError, killing the
-    # whole subprocess and leaving the user paired-but-trial-less.
-    # Founder 2026-08-13 hit exactly this: signed up via the desktop
-    # pane cloud pane, saw `Cloud Connected` in the dashboard (my
-    # _fallback_persist_cm_key from #4776 caught the failure and saved
-    # the token), but `clawmetry status` showed Free with no trial
-    # because the subprocess crashed BEFORE reaching
-    # _activate_signup_trial. In non-interactive mode we silently keep
-    # the existing key (keychain/config) or auto-generate one — the
-    # user can re-key later from Settings if they want a custom secret.
-    _non_interactive = (
-        bool(getattr(args, "start_sync_now", False))
-        or _keep_local_signin
-        or not sys.stdin.isatty()
-    )
-
     if _keep_local_signin:
         pass  # enc_key already chosen above, silently
     elif _server_plaintext:
@@ -1256,6 +1249,8 @@ def _cmd_connect(args) -> None:
     if enc_key:
         config["encryption_key"] = enc_key
     save_config(config)
+    if preference is False:
+        connect_e2e.save_opt_out(node_id)
 
     # Record the choice the dashboard's first-run gate reads, so a machine
     # onboarded from the terminal is never asked to onboard AGAIN in the
@@ -4669,8 +4664,8 @@ def _cmd_onboard(args) -> None:
         except Exception:
             pass
         _fake_args = _ap.Namespace(
-            key=None, foreground=False, custom_node_id=None,
-            enc_key=None, key_only=False, no_daemon=False,
+            key=None, foreground=False, custom_node_id=None, e2e=getattr(args, "e2e", None),
+            enc_key=None, key_only=False, no_daemon=False, cloud=getattr(args, "cloud", False),
         )
         _cmd_connect(_fake_args)
         print()
@@ -4746,7 +4741,7 @@ def _cmd_onboard(args) -> None:
         return
 
     _fake_args = _ap.Namespace(
-        key=None, foreground=False, custom_node_id=None,
+        key=None, foreground=False, custom_node_id=None, e2e=getattr(args, "e2e", None),
         enc_key=None, key_only=False, no_daemon=False, keep_local=True,
     )
     _cmd_connect(_fake_args)
@@ -8777,6 +8772,9 @@ def main() -> None:
     )
 
     p_connect = sub.add_parser("connect", help="Activate cloud sync")
+    from clawmetry import connect_e2e
+    connect_e2e.add_options(p_connect)
+    connect_e2e.add_options(p_onboard)
     p_connect.add_argument("--device", action="store_true", help="Pair a new collector from a signed-in browser")
     p_connect.add_argument("--cloud-managed", action="store_true", help="Request Cloud key custody for a new paired collector")
     p_connect.add_argument("--key", metavar="cm_xxx", help="API key (skip prompt)")
