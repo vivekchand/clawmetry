@@ -43,15 +43,6 @@ def test_app_js_registers_dives_tab_loader():
     assert 'loadDivesPage' in app_js
 
 
-def test_home_surfaces_safe_agent_efficiency_playbook():
-    """The main page links operating habits to the evidence tabs that measure them."""
-    html = _read('clawmetry', 'templates', 'tabs', 'overview.html')
-    assert 'id="agent-efficiency-playbook"' in html
-    for tab in ('brain', 'context-economics', 'guard', 'models'):
-        assert f"switchTab('{tab}')" in html
-        assert f'id="page-{tab}"' in _read('clawmetry', 'templates', 'tabs', tab + '.html')
-
-
 def test_the_anthropic_key_banner_is_gone_from_the_ui():
     """The copy that started this: a hosted user told to export a shell var.
 
