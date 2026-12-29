@@ -648,7 +648,41 @@
   .transcript-item:last-child { border-bottom: none; }
   .transcript-name { font-weight: 600; font-size: 14px; color: var(--text-link); }
   .transcript-meta-row { font-size: 12px; color: var(--text-muted); margin-top: 4px; display: flex; gap: 12px; flex-wrap: wrap; }
-  .transcript-viewer-meta { background: var(--bg-secondary); border: 1px solid var(--border-primary); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  .transcript-viewer-meta { padding: 6px 0; margin-bottom: 8px; border-bottom: 1px solid var(--border-secondary); }
+  .transcript-summary, .timeline-actions, .timeline-row {
+    display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap;
+    font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums;
+  }
+  .transcript-summary > strong, .transcript-summary .model, .timeline-row strong, .timeline-command {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 18ch;
+  }
+  .timeline-actions { margin-left: auto; gap: 4px; }
+  .timeline-actions .refresh-btn { font-size: 11px; padding: 4px 7px; }
+  .timeline-checks { min-width: 0; overflow: auto; white-space: nowrap; flex: 0 1 auto; }
+  .transcript-tool-group {
+    border-left: 2px solid var(--border-secondary); background: var(--bg-secondary);
+    border-radius: 4px; min-width: 0;
+  }
+  .timeline-row { padding: 4px 8px; gap: 6px; }
+  .timeline-row strong { max-width: 22%; }
+  .timeline-row time { color: var(--text-muted); font-size: 10px; }
+  .timeline-current { outline: 1px solid #6366f1; border-radius: 4px; }
+  .timeline-preview { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .timeline-command {
+    display: block; width: fit-content; max-width: min(100%, 76ch); box-sizing: border-box;
+    padding: 2px 6px; background: var(--bg-primary); border-radius: 4px;
+  }
+  .timeline-output, .timeline-more code, .timeline-row pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .timeline-row pre { margin: 4px 0; max-height: 320px; overflow: auto; }
+  .timeline-row summary, .timeline-thinking summary { cursor: pointer; font-size: 11px; color: var(--text-secondary); }
+  .timeline-more:not([open]) summary span:last-child, .timeline-more[open] summary span:first-of-type,
+  .timeline-more[open] summary code { display: none; }
+  .timeline-raw[open] { flex-basis: 100%; min-width: 0; }
+  .timeline-thinking { align-self: flex-start; max-width: 100%; background: var(--bg-secondary); padding: 4px 8px; border-radius: 6px; }
+  @media (min-width: 1000px) {
+    .transcript-summary { flex-wrap: nowrap; white-space: nowrap; }
+    .timeline-actions { flex-shrink: 0; }
+  }
   .transcript-viewer-meta .stat-row { padding: 6px 0; }
   .chat-messages { display: flex; flex-direction: column; gap: 10px; padding: 8px 0; }
   .chat-msg { max-width: 85%; padding: 12px 16px; border-radius: 16px; font-size: 13px; line-height: 1.5; word-wrap: break-word; position: relative; }
@@ -683,13 +717,6 @@
   .chat-tool-chip.tc-user { border-left: 3px solid #2a4a7a; }
   .chat-tool-chip-label { font-weight: 600; letter-spacing: 0.3px; color: #b8c0cc; }
   .chat-tool-chip-meta { opacity: 0.55; font-size: 10px; color: #888; font-variant-numeric: tabular-nums; }
-  /* #1911: expandable tool deep-dive chip — name in the header, exact
-     args/result in the collapsible body. */
-  .chat-tool-dive { display: flex; flex-direction: column; align-items: stretch; gap: 0; max-width: 90%; }
-  .chat-tool-dive .ctd-head { display: flex; align-items: center; gap: 10px; }
-  .chat-tool-dive .ctd-head[onclick] { cursor: pointer; }
-  .ctd-caret { margin-left: auto; opacity: 0.5; font-size: 10px; }
-  .ctd-body { margin: 8px 0 0; padding: 8px 10px; background: rgba(0,0,0,0.28); border: 1px solid #242433; border-radius: 7px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-secondary); white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto; }
   .chat-ts { font-size: 10px; color: #555; margin-top: 6px; text-align: right; }
   .chat-expand { display: inline-block; color: #f0c040; font-size: 11px; cursor: pointer; margin-top: 4px; }
   .chat-expand:hover { text-decoration: underline; }
@@ -757,19 +784,6 @@
   .turn-chapter-meta { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .turn-chapter-sep { opacity: 0.4; margin: 0 2px; }
   .turn-chapter-body { display: flex; flex-direction: column; gap: 8px; }
-
-  /* Collapsed tool-dive chip refinements — one-line preview + subtle divider.
-     The parent .chat-tool-dive keeps its display:flex/column, so ctd-head
-     lays out in a single row when collapsed. */
-  .chat-tool-dive { max-width: 92%; }
-  .chat-tool-dive .ctd-head { padding: 4px 6px; }
-  .chat-tool-dive .ctd-head:hover { background: rgba(255,255,255,0.03); border-radius: 6px; }
-  .ctd-preview {
-    color: var(--text-muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    flex: 1 1 auto; min-width: 0;
-  }
-  .ctd-caret { transition: transform 100ms ease; }
 
   @media (max-width: 1100px) {
     .transcript-layout { grid-template-columns: minmax(0, 1fr); }

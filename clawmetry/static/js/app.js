@@ -21522,9 +21522,8 @@ function _buildReplayEvent(m, idx) {
       // Prefer the structured input from raw.input if present — it's the
       // authoritative payload and pretty-prints better than the prose blob.
       var _tcInput = _tcBody;
-      if (m.raw && m.raw.input && typeof m.raw.input === 'object') {
-        try { _tcInput = JSON.stringify(m.raw.input, null, 2); } catch (e) {}
-      }
+      var args = m.raw && (m.raw.input ?? m.raw.arguments ?? (m.raw.function && m.raw.function.arguments));
+      if (args != null) _tcInput = args;
       m = Object.assign({}, m, {
         tool: { kind: 'call', name: _tcName, input: _tcInput, output: '', is_error: false }
       });
@@ -21540,6 +21539,7 @@ function _buildReplayEvent(m, idx) {
   }
   // #1911: tool turns carry a structured `tool` object (name + input/output);
   // classify them as tool_use so the "Tools" filter and deep-dive chip pick up.
+  if (type === 'internal') type = 'thinking';
   if (m.tool) type = 'tool_use';
   if (role === 'assistant' && m.content && m.content.indexOf('[tool_use]') !== -1) type = 'tool_use';
   if (role === 'assistant' && m.content && m.content.indexOf('<antml_thinking>') !== -1) type = 'thinking';
@@ -21666,103 +21666,82 @@ function _fmtDecodingParams(p) {
   return '⚙ ' + parts.join(' · ');
 }
 
-// #1911: render a tool call/result as a named, expandable deep-dive chip.
-// The header shows the tool name (and an error badge for failed results); the
-// body — the exact input args or result output — toggles open on click.
-// Collapsed by default so a long session reads as a chat, not a raw log dump.
-// Users open the ones they care about (or use "Expand tools" in the toolbar).
+// Decode nested JSON strings, never execute recorded scripts.
+function _toolValue(value) {
+  for (var i = 0; i < 3 && typeof value === 'string' && /^\s*[{"\[]/.test(value); i++) {
+    try { value = JSON.parse(value); } catch (e) { break; }
+  }
+  return value;
+}
+
+function _toolSummary(input, name) {
+  var args = _toolValue(input);
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    if (/search|grep/i.test(name) && (args.query || args.pattern)) return String(args.query || args.pattern);
+    args = args.command || args.cmd || args.script || args.file_path || args.path ||
+      args.filePath || args.query || args.pattern || args.url || args.description || '';
+  }
+  if (Array.isArray(args)) args = args.join(' ');
+  if (typeof args !== 'string' || /^\s*[\[{]/.test(args)) return '';
+  // Codex shell helpers record the command as a quoted function argument.
+  var shell = args.match(/^\s*await\s+eval\(load\([^)]*\)\)\(\s*(['"\x60])((?:\\.|(?!\1)[^\\])*)\1/);
+  return (shell ? shell[2].replace(/\\(['"\\])/g, '$1') : args).trim();
+}
+
+function _toolOutput(value, depth) {
+  if (depth > 6) return '';
+  value = _toolValue(value);
+  if (Array.isArray(value)) return value.map(function(part) {
+    return _toolOutput(part, depth + 1);
+  }).filter(Boolean).join('\n');
+  if (value && typeof value === 'object') {
+    return _toolOutput(value.text ?? value.output ?? value.content ?? value.stdout ?? value.error, depth + 1);
+  }
+  return value == null || /^\s*[\[{]\s*"/.test(String(value)) ? '' : String(value);
+}
+
 function _renderToolDiveChip(ev, highlighted) {
-  var t = ev.tool || {};
-  var isResult = t.kind === 'result';
-  var name = escHtml(t.name || 'tool');
-  var icon = isResult ? '↩' : '🔧';
-  var side = isResult ? 'flex-end' : 'flex-start';
-  var ring = highlighted ? 'box-shadow:0 0 0 2px #6366f1;' : '';
-  var ts = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '';
-  var body = isResult ? (t.output || '') : (t.input || '');
-  var hasBody = !!(body && String(body).trim());
-  var did = 'tooldive-' + ev.originalIndex;
-  var labelText = isResult ? (name + ' · result') : name;
-  // One-line preview so the collapsed chip still tells you what happened
-  // (e.g. "Bash · git status" or "Read · dashboard.py") without expanding.
-  var previewText = hasBody ? _summarizeToolBody(String(body), t.name || '') : '';
-  var html = '<div class="chat-tool-chip chat-tool-dive ' + (isResult ? 'tc-user' : 'tc-asst') + '"'
-    + ' id="replay-msg-' + ev.originalIndex + '" style="align-self:' + side + ';' + ring + '">';
-  html += '<div class="ctd-head"' + (hasBody ? ' onclick="toggleToolDive(\'' + did + '\')"' : '') + '>';
-  html += '<span class="chat-tool-chip-label">' + icon + ' ' + labelText + '</span>';
-  if (previewText) html += '<span class="ctd-preview">' + escHtml(previewText) + '</span>';
-  if (isResult && t.is_error) html += '<span class="chat-tool-chip-meta" style="color:#e0625a;">error</span>';
-  if (hasBody) html += '<span class="ctd-caret" id="' + did + '-caret">▸</span>';
-  if (ts) html += '<span class="chat-tool-chip-meta">' + ts + '</span>';
-  html += '</div>';
-  if (hasBody) {
-    // Collapsed by default — a 500-turn session with every tool expanded is
-    // unreadable. Users click the header (or "Expand tools" in the toolbar) to
-    // reveal the exact args/output for the calls they want to inspect.
-    html += '<pre class="ctd-body" id="' + did + '" style="display:none;">' + escHtml(String(body)) + '</pre>';
+  var tool = ev.tool;
+  var result = tool.kind === 'result';
+  var body = result ? tool.output : tool.input;
+  var raw = typeof body === 'string' ? body : JSON.stringify(body, null, 2);
+  var name = String(tool.name || 'tool').split('.').pop().toLowerCase();
+  if (/^(bash|shell|exec_command)$/.test(name)) name = 'exec';
+  var preview = result ? _toolOutput(body, 0).trim() : _toolSummary(body, name);
+  var short = result ? preview.slice(0, 180).split('\n', 2).join('\n') : preview;
+  var html = '<div class="timeline-row' + (highlighted ? ' timeline-current' : '') + '" id="replay-msg-' + ev.originalIndex + '">';
+  html += '<strong>' + escHtml(result ? 'Result' : name) + '</strong>';
+  if (result && tool.is_error) html += '<span style="color:#e0625a">Error</span>';
+  html += '<div class="timeline-preview">';
+  if (short !== preview) {
+    html += '<details class="timeline-more"><summary><code>' + escHtml(short) + '…</code> <span>Show more</span><span>Show less</span></summary><pre>' + escHtml(preview) + '</pre></details>';
+  } else if (preview) {
+    html += '<code class="' + (result ? 'timeline-output' : 'timeline-command') + '">' + escHtml(short) + '</code>';
   }
   html += '</div>';
-  return html;
-}
-
-// _summarizeToolBody returns a compact one-liner for the collapsed chip
-// header. Tries to pick out the most informative field per tool (Bash's
-// `command`, Read/Edit/Write's `file_path`, etc.) and falls back to the first
-// non-empty line trimmed to 100 chars.
-function _summarizeToolBody(body, toolName) {
-  var s = body || '';
-  var name = (toolName || '').toLowerCase();
-  // Structured tool inputs arrive as pretty-printed JSON — pull the
-  // most useful key out so the collapsed line reads well.
-  try {
-    var parsed = JSON.parse(s);
-    if (parsed && typeof parsed === 'object') {
-      if (name === 'bash' && parsed.command) return String(parsed.command).replace(/\s+/g, ' ').slice(0, 120);
-      if ((name === 'read' || name === 'edit' || name === 'write') && parsed.file_path) return String(parsed.file_path);
-      if (parsed.file_path) return String(parsed.file_path);
-      if (parsed.pattern) return String(parsed.pattern).slice(0, 120);
-      if (parsed.query)   return String(parsed.query).slice(0, 120);
-      if (parsed.url)     return String(parsed.url).slice(0, 120);
-      if (parsed.description) return String(parsed.description).slice(0, 120);
-      if (parsed.command) return String(parsed.command).replace(/\s+/g, ' ').slice(0, 120);
-    }
-  } catch (e) {}
-  // Fallback: first non-empty line, tightened.
-  var lines = s.split('\n');
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].trim();
-    if (line) return line.length > 100 ? (line.slice(0, 100) + '…') : line;
+  if (ev.timestamp != null) html += '<time>' + new Date(ev.timestamp).toLocaleTimeString() + '</time>';
+  if (raw || ev.raw != null) {
+    html += '<details class="timeline-raw"><summary>Raw</summary>'
+      + (ev.raw != null && !ev.raw._raw_truncated ? _renderRawPayload(ev) : '<pre>' + escHtml(raw) + '</pre>') + '</details>';
   }
-  return '';
+  return html + '</div>';
 }
 
-function toggleToolDive(id) {
-  var pre = document.getElementById(id);
-  var caret = document.getElementById(id + '-caret');
-  if (!pre) return;
-  var open = pre.style.display !== 'none';
-  pre.style.display = open ? 'none' : 'block';
-  if (caret) caret.textContent = open ? '▸' : '▾';
-}
-
-// Expand or collapse every tool-dive body in the current transcript view.
-// Wired to the "⤢ Expand tools" / "⤡ Collapse tools" toolbar buttons.
 function expandAllToolDives() {
-  document.querySelectorAll('#transcript-messages .ctd-body').forEach(function(pre) {
-    pre.style.display = 'block';
-  });
-  document.querySelectorAll('#transcript-messages .ctd-caret').forEach(function(c) {
-    c.textContent = '▾';
-  });
+  document.querySelectorAll('#transcript-messages .timeline-raw').forEach(function(row) { row.open = true; });
 }
 
 function collapseAllToolDives() {
-  document.querySelectorAll('#transcript-messages .ctd-body').forEach(function(pre) {
-    pre.style.display = 'none';
-  });
-  document.querySelectorAll('#transcript-messages .ctd-caret').forEach(function(c) {
-    c.textContent = '▸';
-  });
+  document.querySelectorAll('#transcript-messages .timeline-raw').forEach(function(row) { row.open = false; });
+}
+
+function _isToolPair(call, result) {
+  if (!call.tool || call.tool.kind !== 'call' || !result || !result.tool || result.tool.kind !== 'result') return false;
+  var a = call.tool.id || (call.raw && (call.raw.call_id || call.raw.id));
+  var b = result.tool.tool_use_id || (result.raw && (result.raw.call_id || result.raw.tool_call_id || result.raw.tool_use_id));
+  if (a && b) return a === b;
+  return result.originalIndex === call.originalIndex + 1 &&
+    (!result.tool.name || result.tool.name === 'result' || call.tool.name === result.tool.name);
 }
 
 function _renderReplayEvent(ev, highlighted) {
@@ -21821,11 +21800,7 @@ function _renderReplayEvent(ev, highlighted) {
       + '</div>';
   }
   var cls = role === 'user' ? 'user' : role === 'assistant' ? 'assistant' : role === 'system' ? 'system' : 'tool';
-  // Extended-thinking turns are the model reasoning on the user's behalf, not
-  // the reply — cyan-accented (matching the turn-anatomy "model" color) so a
-  // reader can tell internal work from the actual answer at a glance.
   var isThinking = ev.type === 'thinking';
-  if (isThinking) cls = 'thinking';
   var content = ev.content;
   var needsTruncate = content.length > 800;
   var displayContent = needsTruncate ? content.substring(0, 800) : content;
@@ -21834,7 +21809,12 @@ function _renderReplayEvent(ev, highlighted) {
   // Harness-injected context (Codex AGENTS.md / setup, <system-reminder>) is
   // re-roled server-side to system + type "context"; name it for what it is.
   var roleLabel = ev.type === 'context' ? 'context' : role;
-  html += '<div class="chat-role">' + (isThinking ? '&#129504; ' + t("app.thinking_internal", null, "thinking (internal)") : escHtml(roleLabel)) + '</div>';
+  if (isThinking) {
+    html = '<details class="timeline-thinking" id="replay-msg-' + ev.originalIndex + '" style="' + highlightStyle + '"><summary>'
+      + t("app.thinking_internal", null, "thinking (internal)") + (ev.timestamp ? ' · ' + new Date(ev.timestamp).toLocaleTimeString() : '') + '</summary>';
+  } else {
+    html += '<div class="chat-role">' + escHtml(roleLabel) + '</div>';
+  }
   if (needsTruncate) {
     html += '<div class="chat-content-truncated" id="msg-' + ev.originalIndex + '-short" style="white-space:pre-wrap;word-break:break-word;">' + escHtml(displayContent) + '</div>';
     html += '<div id="msg-' + ev.originalIndex + '-full" style="display:none;white-space:pre-wrap;word-break:break-word;">' + escHtml(content) + '</div>';
@@ -21850,6 +21830,7 @@ function _renderReplayEvent(ev, highlighted) {
   if (decoded) {
     html += '<div class="chat-decoding" title="Sampling parameters" style="font-size:11px;color:var(--text-muted);margin-top:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">' + escHtml(decoded) + '</div>';
   }
+  if (isThinking) return html + '</details>';
   if (ev.timestamp) html += '<div class="chat-ts">' + new Date(ev.timestamp).toLocaleString() + '</div>';
   html += '</div>';
   return html;
@@ -21961,7 +21942,7 @@ function _turnDurationLabel(turn) {
 function _turnAnchorPreview(turn) {
   var a = turn.anchor;
   if (!a) return '(empty turn)';
-  if (a.role === 'user' && a.content && String(a.content).trim()) {
+  if (!a.tool && a.role === 'user' && a.content && String(a.content).trim()) {
     var s = String(a.content).trim().replace(/\s+/g, ' ');
     return s.length > 90 ? (s.slice(0, 90) + '…') : s;
   }
@@ -21993,7 +21974,14 @@ function _renderTurnChapter(turn, highlightOriginal) {
   html += '<div class="turn-chapter-body">';
   for (var i = 0; i < turn.events.length; i++) {
     var ev = turn.events[i];
+    var group = ev.tool && !window._transcriptRawMode;
+    if (group) html += '<div class="transcript-tool-group">';
     html += _renderReplayEvent(ev, ev.originalIndex === highlightOriginal);
+    if (group && _isToolPair(ev, turn.events[i + 1])) {
+      var result = turn.events[++i];
+      html += _renderReplayEvent(result, result.originalIndex === highlightOriginal);
+    }
+    if (group) html += '</div>';
   }
   html += '</div>';
   html += '</section>';
@@ -22666,15 +22654,20 @@ async function viewTranscript(sessionId) {
     }
     if (viewRequest !== window._transcriptViewRequest) return;
     window._replaySessionModel = data.model || null;
-    // Metadata
-    var metaHtml = '<div class="stat-row"><span class="stat-label">Session</span><span class="stat-val">' + escHtml(data.name) + '</span></div>';
-    if (evalChips.length) {
-      metaHtml += '<div class="stat-row"><span class="stat-label">' + t("evals.col_checks", null, "Checks") + '</span><span class="stat-val">' + _evalMetricChips(evalChips) + '</span></div>';
-    }
-    metaHtml += '<div class="stat-row"><span class="stat-label">Messages</span><span class="stat-val">' + data.messageCount + '</span></div>';
-    if (data.model) metaHtml += '<div class="stat-row"><span class="stat-label">Model</span><span class="stat-val"><span class="badge model">' + escHtml(data.model) + '</span></span></div>';
-    if (data.totalTokens) metaHtml += '<div class="stat-row"><span class="stat-label">Tokens</span><span class="stat-val"><span class="badge tokens">' + (data.totalTokens/1000).toFixed(0) + 'K</span></span></div>';
-    if (data.duration) metaHtml += '<div class="stat-row"><span class="stat-label">Duration</span><span class="stat-val">' + data.duration + '</span></div>';
+    var sessionName = String(data.name || sessionId);
+    var _ddSid = escAttr(JSON.stringify(String(sessionId)));
+    var metaHtml = '<div class="transcript-summary"><strong title="' + escAttr(sessionName) + '">' + escHtml(sessionName) + '</strong>'
+      + '<span>' + escHtml(String(data.messageCount ?? (data.messages || []).length)) + ' messages</span>';
+    if (data.duration != null) metaHtml += '<span>' + escHtml(String(data.duration)) + '</span>';
+    if (data.status) metaHtml += '<span>' + escHtml(data.status) + '</span>';
+    if (data.model) metaHtml += '<span class="badge model" title="' + escAttr(data.model) + '">' + escHtml(data.model) + '</span>';
+    if (Number.isFinite(data.totalTokens)) metaHtml += '<span class="badge tokens">' + data.totalTokens.toLocaleString() + ' tokens</span>';
+    if (evalChips.length) metaHtml += '<span class="timeline-checks">' + t("evals.col_checks", null, "Checks") + ' ' + _evalMetricChips(evalChips) + '</span>';
+    metaHtml += '<div class="timeline-actions">'
+      + '<button class="refresh-btn" onclick="openSessionDeepDive(\'trace\', ' + _ddSid + ')" title="Span tree + waterfall for this session">' + t('transcript.view_trace', null, 'Trace') + '</button>'
+      + '<button class="refresh-btn" onclick="openSessionDeepDive(\'turns\', ' + _ddSid + ')" title="Per-turn timing breakdown for this session">' + t('transcript.turn_timing', null, 'Turn timing') + '</button>'
+      + '<button class="refresh-btn" onclick="openSessionDeepDive(\'compare\', ' + _ddSid + ')" title="Compare this session side by side with others">' + t('transcript.compare', null, 'Compare') + '</button>'
+      + '</div></div>';
     // Add compaction summary if any compactions exist
     if (compactions.length > 0) {
       var totalCompacted = compactions.reduce(function(sum, c) { return sum + (c.tokens_before || 0); }, 0);
@@ -22714,27 +22707,9 @@ async function viewTranscript(sessionId) {
       metaHtml += '🔒 <strong>Policy events:</strong> ' + parts.join(' · ') + '. <a href="#" onclick="switchTab(\'security\');return false;" style="color:inherit;text-decoration:underline;">View in Security tab</a>';
       metaHtml += '</div>';
     }
-    // Phase B (UX_AUDIT.md): the session-scoped deep-dive views (Tracing,
-    // Turn timing, Compare sessions) left the global nav; this row is how a
-    // user reaches them, WITH the session already selected.
-    var _ddSid = JSON.stringify(String(sessionId)).replace(/"/g, '&quot;');
-    metaHtml += '<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-secondary);display:flex;gap:8px;flex-wrap:wrap;align-items:center;">'
-      + '<span style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:var(--text-muted);">' + t('transcript.deep_dive', null, 'Deep dive') + '</span>'
-      + '<button class="refresh-btn" onclick="openSessionDeepDive(\'trace\', ' + _ddSid + ')" title="Span tree + waterfall for this session">' + t('transcript.view_trace', null, 'Trace') + '</button>'
-      + '<button class="refresh-btn" onclick="openSessionDeepDive(\'turns\', ' + _ddSid + ')" title="Per-turn timing breakdown for this session">' + t('transcript.turn_timing', null, 'Turn timing') + '</button>'
-      + '<button class="refresh-btn" onclick="openSessionDeepDive(\'compare\', ' + _ddSid + ')" title="Compare this session side by side with others">' + t('transcript.compare', null, 'Compare') + '</button>'
-      + '</div>';
-    // The per-turn and per-tool chips print message costs, so the header says
-    // once what kind of money they are (REQ-OBS-CEA-025.8). An older daemon or
-    // the JSONL fallback sends no entry, and then no label is invented.
     window._replayCostEntry = window.cmProv.of(data, 'messages[].cost_usd');
-    if (window._replayCostEntry) {
-      metaHtml += '<div class="transcript-cost-basis" style="margin-top:8px;font-size:11px;color:var(--text-muted);">Turn and tool costs: '
-        + window.cmProv.badge(window._replayCostEntry, { label: 'Turn and tool costs' }) + '</div>';
-    }
     document.getElementById('transcript-meta').innerHTML = metaHtml;
     _loadInputsPanel(sessionId);
-    _loadLifecycleCoverageLine(sessionId);
     _loadAuthorityPanel(sessionId);
     _loadOrchestrationPanel(sessionId);
     _loadSelfReportsPanel(sessionId);
@@ -23087,58 +23062,6 @@ async function _loadCeInputsMeasured(sessionId) {
       + '<span style="font-size:11px;color:var(--text-muted);">' + r.summary + '</span></div>'
       + r.html + '</div>';
   } catch (e) { el.innerHTML = ''; }
-}
-
-// Per-runtime lifecycle honesty (WO-61). An empty "permission denials" row
-// on a Cursor session means Cursor never exposes one, not that nothing was
-// refused; this line says which. Reads /api/lifecycle/coverage, the one
-// declaration both dashboards render. A missing route (older server, hosted
-// dashboard before its interceptor lands) renders nothing rather than a
-// blank or invented state.
-async function _loadLifecycleCoverageLine(sessionId) {
-  var viewRequest = window._transcriptViewRequest;
-  var meta = document.getElementById('transcript-meta');
-  if (!meta) return;
-  var prev = document.getElementById('lifecycle-coverage-line');
-  if (prev) prev.remove();
-  var rt = '';
-  var sid = String(sessionId || '');
-  if (sid.indexOf(':') > 0) rt = sid.slice(0, sid.indexOf(':'));
-  if (!rt) {
-    try {
-      var pf = _cmClientFilterRt(_cmRuntimeFilter());
-      if (pf && pf !== 'all') rt = pf;
-    } catch (e) {}
-  }
-  if (!rt) rt = 'openclaw';
-  var data = null;
-  try {
-    var r = await fetch('/api/lifecycle/coverage?runtime=' + encodeURIComponent(rt));
-    if (!r.ok) return;
-    data = await r.json();
-    if (viewRequest !== window._transcriptViewRequest) return;
-  } catch (e) { return; }
-  if (!data || !data.facts) return;
-  var lines = (data.lines || []).filter(function(l){ return !!l; });
-  var full = (data.full || []).length;
-  var labels = { tool_failed: 'Tool failures', subagent_started: 'Subagent starts',
-                 subagent_stopped: 'Subagent stops', permission_denied: 'Permission denials',
-                 context_compacted: 'Context compactions', session_started: 'Session start',
-                 instructions_loaded: 'Instructions loaded' };
-  var label = rt;
-  try { label = _cmRuntimeLabel(rt) || rt; } catch (e) {}
-  var html = '<div id="lifecycle-coverage-line" class="stat-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-secondary);align-items:flex-start;">'
-    + '<span class="stat-label" title="' + escAttr(t('trail.facts_tip', {label: label}, 'Which lifecycle facts {label} can put on this trail. Full: reported as it happens. Partial: recovered after the event. Not exposed: the runtime never tells anyone.')) + '">Trail facts</span>'
-    + '<span class="stat-val" style="font-size:11px;line-height:1.5;">';
-  if (!lines.length) {
-    html += '<span style="color:#16a34a;">All ' + full + ' lifecycle facts reported as they happen</span>';
-  } else {
-    var fullNames = (data.full || []).map(function(f){ return labels[f] || f; });
-    if (fullNames.length) html += '<span style="color:#16a34a;">' + escHtml(fullNames.join(', ')) + ': live</span><br>';
-    html += lines.map(function(l){ return '<span style="color:#d97706;">' + escHtml(l) + '</span>'; }).join('<br>');
-  }
-  html += '</span></div>';
-  meta.insertAdjacentHTML('beforeend', html);
 }
 
 async function _loadAuthorityPanel(sessionId) {
