@@ -1,10 +1,5 @@
 ## Unreleased
 
-### Apply the account owner's encryption setting to each node
-
-- The daemon now applies the setting from the cloud heartbeat to sessions, events, snapshots and cache uploads. Encryption stays on unless the owner turns it off for that node.
-- Tests verify mode changes, upload formats and the return to encryption when the cloud omits the setting.
-
 ### Scan tool calls and results together in session transcripts (#7266)
 
 - Raw tool data took up space and made commands hard to find. Adjacent calls and matching results now share a compact block. Expand a row to see the raw data or more output.
