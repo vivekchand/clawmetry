@@ -1097,7 +1097,6 @@ def _cmd_connect(args) -> None:
     from clawmetry import connect_e2e
     automated = (_keep_local_signin or getattr(args, "start_sync_now", False)
                  or getattr(args, "defer_sync", False))
-    _non_interactive = automated or not sys.stdin.isatty()
     can_ask = not automated and (sys.stdin.isatty() or _tty is not None)
     preference = connect_e2e.preference(
         args, api_key, _saved_api_key, _saved_node_id,
@@ -1197,6 +1196,26 @@ def _cmd_connect(args) -> None:
     print()
     if not _keep_local_signin and not _server_plaintext:
         print("🔐 Encryption key protects your data end-to-end.")
+
+    # Non-interactive callers (--start-sync-now / --keep-local from the
+    # dashboard's OTP paste-and-go and the desktop pane's apply_cm_key
+    # subprocess; also any pipe/redirect where stdin isn't a TTY) must
+    # never hit `input()` — the desktop pane runs connect with
+    # capture_output=True and `input()` raises EOFError, killing the
+    # whole subprocess and leaving the user paired-but-trial-less.
+    # Founder 2026-08-13 hit exactly this: signed up via the desktop
+    # pane cloud pane, saw `Cloud Connected` in the dashboard (my
+    # _fallback_persist_cm_key from #4776 caught the failure and saved
+    # the token), but `clawmetry status` showed Free with no trial
+    # because the subprocess crashed BEFORE reaching
+    # _activate_signup_trial. In non-interactive mode we silently keep
+    # the existing key (keychain/config) or auto-generate one — the
+    # user can re-key later from Settings if they want a custom secret.
+    _non_interactive = (
+        bool(getattr(args, "start_sync_now", False))
+        or _keep_local_signin
+        or not sys.stdin.isatty()
+    )
 
     if _keep_local_signin:
         pass  # enc_key already chosen above, silently
