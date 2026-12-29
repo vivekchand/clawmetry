@@ -10,6 +10,7 @@ def node(tmp_path, monkeypatch):
     from clawmetry import config, local_store, sync
 
     monkeypatch.setattr(sync, "_CLOUD_E2E_CACHE_PATH", str(tmp_path / "cloud_e2e.json"))
+    monkeypatch.setattr(sync, "_e2e_refresh", {})
     monkeypatch.setattr(sync, "_e2e_transition", False)
     monkeypatch.setattr(sync, "_e2e_write_failed", False)
     monkeypatch.setattr(sync, "_brain_push_state", {})
@@ -54,12 +55,20 @@ def test_mirror_only_on_change(node, tmp_path):
         assert path.stat().st_mtime_ns == before.st_mtime_ns
 
 
-@pytest.mark.parametrize("response", [{}, {"e2e_enabled": 0}, {"e2e_enabled": None}])
-def test_old_or_invalid_response_revokes_plaintext(node, response):
+@pytest.mark.parametrize("response", [
+    None, {}, {"_cloud_disabled": True}, {"e2e_enabled": 0},
+    {"e2e_enabled": 1}, {"e2e_enabled": "true"}, {"e2e_enabled": None},
+])
+def test_invalid_reply_preserves_mirror(node, response, tmp_path):
     sync, config = node
     sync._mirror_heartbeat_e2e({"e2e_enabled": False}, config)
+    sync._e2e_transition = False
+    path = tmp_path / "cloud_e2e.json"
+    before = path.stat()
     sync._mirror_heartbeat_e2e(response, config)
-    assert sync._e2e_encryption_enabled(config)
+    assert not sync._e2e_encryption_enabled(config)
+    assert not sync._e2e_transition
+    assert path.stat().st_ino == before.st_ino and path.stat().st_mtime_ns == before.st_mtime_ns
 
 
 def test_failed_reenable_write_fails_closed(node, monkeypatch):
@@ -158,6 +167,7 @@ def test_log_upload(node, tmp_path, monkeypatch, endpoint, enabled, has_key):
     if not has_key:
         config.pop("encryption_key")
     sync._mirror_heartbeat_e2e({"e2e_enabled": enabled}, config)
+    sync._post.return_value = {"e2e_enabled": not enabled}
     monkeypatch.setattr(sync, "encrypt_payload", Mock(return_value="sealed"))
     monkeypatch.setattr(sync, "_NO_KEY_REFUSALS", {})
     if endpoint == "/ingest/stream":
@@ -168,6 +178,8 @@ def test_log_upload(node, tmp_path, monkeypatch, endpoint, enabled, has_key):
         sync._flush_log_batch(entries, "agent.log", config)
         payload = {"node_id": "n", "lines": entries, "log_file": "agent.log"}
         plain = {"node_id": "n", "lines": entries, "encrypted": False}
+    if sync._post.called:
+        assert sync._e2e_encryption_enabled(config) is not enabled
     if not enabled:
         sync.encrypt_payload.assert_not_called()
         sync._post.assert_called_once_with(endpoint, plain, "test")
@@ -200,7 +212,9 @@ def test_plain_snapshot_without_key(node, tmp_path, monkeypatch):
     config.pop("encryption_key")
     sync._mirror_heartbeat_e2e({"e2e_enabled": False}, config)
     paths = {"workspace": str(tmp_path), "sessions_dir": str(tmp_path)}
+    sync._post.return_value = {"e2e_enabled": True}
     assert sync.sync_system_snapshot(config, {"spending": {}}, paths) == 1
+    assert sync._e2e_encryption_enabled(config)
     path, body, _ = sync._post.call_args.args
     assert path == "/ingest/system-snapshot"
     assert body["node_id"] == "n" and body["encrypted"] is False
@@ -213,7 +227,9 @@ def test_plain_pending_result_without_key(node, monkeypatch):
     sync._mirror_heartbeat_e2e({"e2e_enabled": False}, config)
     monkeypatch.setattr(sync, "_build_brain_events", lambda: [{"id": "one"}])
     query = {"id": "q", "shape": "events", "cache_key": "brain:test:n:recent"}
+    sync._post.return_value = {"e2e_enabled": True}
     sync._dispatch_pending_queries(config, [query])
+    assert sync._e2e_encryption_enabled(config)
     path, body, _ = sync._post.call_args.args
     assert path == "/ingest/cache"
     assert body["cache_key"] == query["cache_key"] and body["ttl"] == 3600
@@ -247,3 +263,172 @@ def test_session_label_and_intent(node, tmp_path, monkeypatch, enabled):
     else:
         assert row["display_name"] == "Example title"
         assert row["display_name_blob"] is None and "intent_blob" not in row
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_events_refresh_all_gates_once(node, monkeypatch, enabled):
+    sync, config = node
+    monkeypatch.setattr(sync, "_local_ingest_session_batch", Mock())
+    sync._mirror_heartbeat_e2e({"e2e_enabled": not enabled}, config)
+    sync._e2e_transition = False
+    sync._e2e_refresh.clear()
+    for gate in (sync._brain_push_state, sync._memory_push_state):
+        gate.update(fingerprint="old", pending=("old", 1))
+    sync._Q1_LAST_PUSH["shape"] = 1
+    sync._post.return_value = {"e2e_enabled": enabled}
+    sync._flush_session_batch([{}], "file", "test", config["encryption_key"], "n")
+    assert sync._e2e_encryption_enabled(config) is enabled
+    assert sync._e2e_transition
+    sync._commit_cache_push_gates()
+    for gate in (sync._brain_push_state, sync._memory_push_state):
+        assert gate["fingerprint"] is None and "pending" not in gate
+    assert not sync._Q1_LAST_PUSH
+    monkeypatch.setattr(sync, "_build_brain_events", lambda: [{"id": "one"}])
+    rows = [{"path": "/m/a.md", "sha256": "h", "blob": b"x", "root": "/m"}]
+    monkeypatch.setattr(sync, "_memory_rows_by_runtime", lambda store: rows)
+    for build in (sync._build_brain_cache_pushes, sync._build_memory_cache_pushes):
+        entry, = build(config)
+        assert ("blob" in entry) is enabled
+        assert ("plain" in entry) is not enabled
+        sync._commit_cache_push_gates()
+        assert not build(config)
+    # The transition arms one-shot loop gates, consumed by the first due check.
+    assert sync._STALL_WATCH.pop("e2e_refresh_snapshot", False)
+    assert not sync._STALL_WATCH.pop("e2e_refresh_snapshot", False)
+    assert sync._STALL_WATCH.pop("e2e_refresh_family", False)
+    assert not sync._STALL_WATCH.pop("e2e_refresh_family", False)
+
+
+def test_metadata_refresh_keeps_event_cursor(node, monkeypatch, tmp_path):
+    from clawmetry import local_store
+
+    sync, config = node
+    monkeypatch.setenv("CLAWMETRY_RESYNC_RECENT_SESSIONS", "0")
+    source = {"directory": str(tmp_path), "key": "main", "agent": "main"}
+    session = tmp_path / "session123.jsonl"
+    session.write_text(json.dumps({"type": "session", "label": "Example title"}) + "\n")
+    monkeypatch.setattr(sync, "_openclaw_session_sources", lambda **kwargs: [source])
+    monkeypatch.setattr(sync, "_list_session_jsonls", lambda directory: [str(session)])
+    monkeypatch.setattr(sync, "_local_ingest_sessions_batch", Mock())
+    monkeypatch.setattr(sync, "_annotate_public_share", Mock())
+    local_store.get_store().query_session_intents.return_value = {}
+    state = {"last_event_ids": {"session123": 42}}
+    for enabled in (True, False, True):
+        sync._mirror_heartbeat_e2e({"e2e_enabled": enabled}, config)
+        assert sync.sync_session_metadata(config, state) == 1
+        row, = sync._post.call_args.args[1]["sessions"]
+        assert bool(row["display_name_blob"]) is enabled
+        assert sync.sync_session_metadata(config, state) == 0
+        assert state["last_event_ids"] == {"session123": 42}
+
+
+def test_family_refresh_skips_transcript_replay(node, monkeypatch):
+    from clawmetry.adapters.base import Session
+    from clawmetry import entitlements, local_store
+
+    sync, config = node
+    adapter = Mock()
+    adapter.name = "goose"
+    sessions = [
+        Session("goose", sid, title="Private title", started_at=100, ended_at=200)
+        for sid in ("current", "older", "unseen")
+    ]
+    adapter.list_sessions.side_effect = lambda limit: sessions[:limit]
+    monkeypatch.setattr(sync, "_effective_family_limit", lambda runtime: 2)
+    adapter.list_events.return_value = []
+    monkeypatch.setattr(sync, "_family_adapter_classes", lambda: [lambda: adapter])
+    monkeypatch.setattr(sync, "_ingest_keepalive_heartbeat", Mock())
+    monkeypatch.setattr(sync, "_openclaw_spawned_claude_ids", set)
+    monkeypatch.setattr(entitlements, "get_entitlement", Mock())
+    state = {}
+    for enabled in (True, False, True):
+        sync._mirror_heartbeat_e2e({"e2e_enabled": enabled}, config)
+        sync.sync_family_runtimes(config, state, {})
+        rows = sync._post.call_args.args[1]["sessions"]
+        assert [row["session_id"] for row in rows] == ["goose:current", "goose:older"]
+        assert all(bool(row["title_blob"]) is enabled for row in rows)
+        monkeypatch.setattr(sync, "_effective_family_limit", lambda runtime: 1)
+        sync._post.reset_mock()
+        sync.sync_family_runtimes(config, state, {})
+        sync._post.assert_not_called()
+    local_store.get_store().ingest_many.assert_not_called()
+
+
+@pytest.mark.parametrize("env, flag, answer, expected", [
+    ("OFF", True, None, False), ("0", True, None, False),
+    ("false", True, None, False), ("No", True, None, False),
+    ("ON", False, None, True), ("1", False, None, True),
+    ("true", False, None, True), ("Yes", False, None, True),
+    ("", False, None, False), ("", True, None, True),
+    ("", None, "", True), ("", None, "n", False), ("", None, "No", False),
+    ("", None, "yes", True), ("", None, "garbage", True),
+])
+def test_preference(monkeypatch, env, flag, answer, expected, capsys):
+    import argparse
+    from clawmetry import connect_e2e
+
+    parser = argparse.ArgumentParser()
+    connect_e2e.add_options(parser)
+    args = parser.parse_args([] if flag is None else ["--e2e" if flag else "--no-e2e"])
+    monkeypatch.setenv("CLAWMETRY_E2E", env)
+    read = Mock(return_value=answer)
+    monkeypatch.setattr("builtins.input", read)
+    assert connect_e2e.preference(args, "cm_test", "cm_old", "n", True, input) is expected
+    assert read.called == (answer is not None)
+    if answer == "garbage":
+        assert "Encryption stays on" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flag, flow, expected", [
+    (False, "", False), (True, "", True), (None, "", True), (None, "reconnect", None),
+    (None, "interactive", False), (None, "start_sync_now", True), (None, "defer_sync", True), (None, "keep_local", True),
+])
+def test_connect_auth_and_mirror(node, monkeypatch, tmp_path, capsys, flag, flow, expected):
+    import argparse
+    from clawmetry import cli, config, license, onboarding_state
+
+    sync, _ = node
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAWMETRY_E2E", raising=False)
+    monkeypatch.delenv("CM_KEY", raising=False)
+    monkeypatch.setattr(config, "NOCLOUD_MARKER_PATH", str(tmp_path / "nocloud"))
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: bool(flow))
+    if not flow:
+        monkeypatch.setattr(cli, "open", Mock(side_effect=OSError), raising=False)
+    read = Mock(return_value="n")
+    monkeypatch.setattr("builtins.input", read)
+    for name in ("_stop_existing_daemon", "_verify_key_ownership", "_keychain_set",
+                 "_reset_family_sync_marks", "_activate_signup_trial"):
+        monkeypatch.setattr(cli, name, Mock(return_value=False))
+    monkeypatch.setattr(cli, "_keychain_get", lambda node: "")
+    monkeypatch.setattr(config, "enable_cloud", lambda: False)
+    monkeypatch.setattr(license, "auto_provision_pro", lambda *args: (False, ""))
+    monkeypatch.setattr(onboarding_state, "record_choice", Mock())
+    monkeypatch.setattr(sync, "get_machine_id", lambda: "machine")
+    monkeypatch.setattr(sync, "save_config", Mock())
+    sync._post.return_value = {"node_id": "assigned"}
+    if flow == "reconnect":
+        saved = tmp_path / ".clawmetry" / "config.json"
+        saved.parent.mkdir(exist_ok=True)
+        saved.write_text(json.dumps({"api_key": "cm_test", "node_id": "assigned"}))
+    args = argparse.Namespace(key="cm_test", key_only=True, e2e=flag, enc_key="secret")
+    if flow:
+        setattr(args, flow, True)
+    if flow == "keep_local":
+        monkeypatch.setattr(cli, "_ensure_local_dashboard", lambda: True)
+    cli._cmd_connect(args)
+    assert read.call_count == int(flow == "interactive")
+    path, body, _ = sync._post.call_args.args
+    assert path == "/auth"
+    if expected is None:
+        assert "e2e_enabled" not in body
+    else:
+        assert body["e2e_enabled"] is expected
+    assert sync.save_config.call_args.args[0]["encryption_key"]
+    mirror = tmp_path / "cloud_e2e.json"
+    assert mirror.exists() == (expected is False)
+    assert ("Encryption is off for this node" in capsys.readouterr().out) == (expected is False)
+    if expected is False:
+        data = json.loads(mirror.read_text())
+        assert data["node_id"] == "assigned" and data["e2e_enabled"] is False
+        assert data["updated_at"] > 0

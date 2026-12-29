@@ -1650,11 +1650,12 @@ def _dlq_replay(api_key: str, enc_key: str | None) -> int:
                     pass
                 continue  # Still bad key — try next row, leave this one parked.
             try:
-                _post(
+                reply = _post(
                     row["endpoint"],
                     {"node_id": row["node_id"], "encrypted": True, "blob": blob},
                     api_key,
                 )
+                _mirror_heartbeat_e2e(reply, {"node_id": row["node_id"]})
             except Exception as _post_e:
                 try:
                     store.dlq_mark_attempt(dlq_id, f"post: {_post_e}")
@@ -2156,6 +2157,8 @@ _CLOUD_PLAN_CACHE_PATH = os.path.expanduser("~/.clawmetry/cloud_plan.json")
 _CLOUD_E2E_CACHE_PATH = os.path.expanduser("~/.clawmetry/cloud_e2e.json")
 _e2e_transition = False
 _e2e_write_failed = False
+_e2e_lock = threading.Lock()
+_e2e_refresh = {}
 
 
 def _e2e_setting_from_cloud(node_id: str | None = None) -> bool | None:
@@ -2176,15 +2179,18 @@ def _e2e_encryption_enabled(config: dict) -> bool:
 
 
 def _mirror_heartbeat_e2e(resp_json: dict, config: dict) -> None:
-    """Apply the authenticated heartbeat before dispatching pending reads."""
+    """Serialize setting changes from the heartbeat, upload and stream workers."""
+    if not isinstance(resp_json, dict) or not isinstance(resp_json.get("e2e_enabled"), bool):
+        return
+    with _e2e_lock:
+        _apply_e2e_setting(resp_json["e2e_enabled"], config.get("node_id"))
+
+
+def _apply_e2e_setting(enabled: bool, node_id: str) -> None:
     global _e2e_transition, _e2e_write_failed
     tmp = None
     try:
-        node_id = config.get("node_id")
         current = _e2e_setting_from_cloud(node_id)
-        enabled = resp_json.get("e2e_enabled") is not False
-        if current is None and "e2e_enabled" not in resp_json:
-            return
         if current is enabled and not _e2e_write_failed:
             return
         path = Path(_CLOUD_E2E_CACHE_PATH)
@@ -2195,7 +2201,13 @@ def _mirror_heartbeat_e2e(resp_json: dict, config: dict) -> None:
         os.replace(tmp, path)
         _e2e_write_failed = False
         _e2e_transition = True
-        # The heartbeat just acknowledged pushes in the previous mode.
+        _e2e_refresh.update(sessions=True, family=True)
+        # The steady-state loop may only reference injected names (see
+        # test_sync_cycle_fault_isolation), so its one-shot snapshot/family
+        # gates ride the watchdog dict it already receives.
+        _STALL_WATCH["e2e_refresh_snapshot"] = True
+        _STALL_WATCH["e2e_refresh_family"] = True
+        # A heartbeat in flight may still acknowledge the previous mode.
         # Discard their pending gates so failed refreshes remain retryable.
         for gate in (_brain_push_state, _memory_push_state):
             gate.pop("pending", None)
@@ -2847,9 +2859,12 @@ def get_machine_id() -> str:
 
 
 def validate_key(
-    api_key: str, hostname: str = "", existing_node_id: str = "", **kwargs
+    api_key: str, hostname: str = "", existing_node_id: str = "",
+    e2e_enabled: bool | None = None, **kwargs
 ) -> dict:
     payload = {"api_key": api_key}
+    if e2e_enabled is not None:
+        payload["e2e_enabled"] = e2e_enabled
     if hostname:
         payload["hostname"] = hostname
     if existing_node_id:
@@ -4470,13 +4485,16 @@ def _flush_session_batch(
         return
     try:
         if plain:
-            _post("/ingest/events", {**payload, "encrypted": False}, api_key)
+            reply = _post("/ingest/events", {**payload, "encrypted": False}, api_key)
         elif blob is not None:
-            _post(
+            reply = _post(
                 "/ingest/events",
                 {"node_id": node_id, "encrypted": True, "blob": blob},
                 api_key,
             )
+        else:
+            return
+        _mirror_heartbeat_e2e(reply, {"node_id": node_id})
     except Exception as _cloud_e:
         try:
             _dlq_enqueue_encryption_failure(
@@ -7638,7 +7656,8 @@ def _flush_log_batch(entries: list, fname: str, config: dict) -> None:
         body = {"node_id": node_id, "encrypted": True, "blob": encrypt_payload(payload, enc_key)}
     else:
         body = {"node_id": node_id, "encrypted": False, "lines": entries}
-    _post("/ingest/logs", body, config["api_key"])
+    reply = _post("/ingest/logs", body, config["api_key"])
+    _mirror_heartbeat_e2e(reply, config)
 
 
 # ── Heartbeat ─────────────────────────────────────────────────────────────────
@@ -11863,12 +11882,13 @@ def _post_process_control_result(config: dict, action: dict, result: dict) -> No
              "_shape": "process_control"},
             enc_key,
         )
-        _post(
+        reply = _post(
             "/ingest/cache",
             {"node_id": node_id, "id": action.get("id"), "cache_key": cache_key,
              "blob": blob, "shape": "process_control", "ttl": 600},
             api_key,
         )
+        _mirror_heartbeat_e2e(reply, config)
     except Exception as e:
         log.warning("process_control cache post failed: %s", e)
 
@@ -11996,7 +12016,7 @@ def _action_selfevolve_fix(config: dict, action: dict) -> None:
                 {"status": status, "summary": summary, "_shape": "selfevolve_fix"},
                 enc_key,
             )
-            _post(
+            reply = _post(
                 "/ingest/cache",
                 {
                     "node_id": node_id,
@@ -12008,6 +12028,7 @@ def _action_selfevolve_fix(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
+            _mirror_heartbeat_e2e(reply, config)
         except Exception as e:
             log.warning("selfevolve_fix cache post failed: %s", e)
 
@@ -12149,7 +12170,7 @@ def _action_cron_create(config: dict, action: dict) -> None:
                  "scope_pending": scope_pending, "_shape": "cron_create"},
                 enc_key,
             )
-            _post(
+            reply = _post(
                 "/ingest/cache",
                 {
                     "node_id": node_id,
@@ -12161,6 +12182,7 @@ def _action_cron_create(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
+            _mirror_heartbeat_e2e(reply, config)
         except Exception:
             log.warning("Cron creation result could not be posted")
 
@@ -12231,7 +12253,7 @@ def _action_dives_query(config: dict, action: dict) -> None:
             result["error"] = str(e)[:200]
         try:
             blob = encrypt_payload(result, enc_key)
-            _post(
+            reply = _post(
                 "/ingest/cache",
                 {
                     "node_id": node_id,
@@ -12243,6 +12265,7 @@ def _action_dives_query(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
+            _mirror_heartbeat_e2e(reply, config)
         except Exception as e:
             log.warning("dives_query cache post failed: %s", e)
 
@@ -12333,7 +12356,7 @@ def _action_cron_op(config: dict, action: dict) -> None:
                  "scope_pending": scope_pending, "_shape": "cron_action"},
                 enc_key,
             )
-            _post(
+            reply = _post(
                 "/ingest/cache",
                 {
                     "node_id": node_id,
@@ -12345,6 +12368,7 @@ def _action_cron_op(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
+            _mirror_heartbeat_e2e(reply, config)
         except Exception:
             log.warning("Cron action result could not be posted")
 
@@ -12414,12 +12438,13 @@ def _action_cron_killall(config: dict, action: dict) -> None:
                  "_shape": "cron_killall"},
                 enc_key,
             )
-            _post(
+            reply = _post(
                 "/ingest/cache",
                 {"node_id": node_id, "id": aid, "cache_key": cache_key,
                  "blob": blob, "shape": "cron_killall", "ttl": 3600},
                 api_key,
             )
+            _mirror_heartbeat_e2e(reply, config)
         except Exception:
             log.warning("Cron bulk action result could not be posted")
 
@@ -12502,12 +12527,13 @@ def _action_cron_fix(config: dict, action: dict) -> None:
                  "_shape": "cron_fix"},
                 enc_key,
             )
-            _post(
+            reply = _post(
                 "/ingest/cache",
                 {"node_id": node_id, "id": aid, "cache_key": cache_key,
                  "blob": blob, "shape": "cron_fix", "ttl": 3600},
                 api_key,
             )
+            _mirror_heartbeat_e2e(reply, config)
         except Exception:
             log.warning("Cron repair result could not be posted")
 
@@ -12550,7 +12576,7 @@ def _action_selfevolve_analyze(config: dict, action: dict) -> None:
                           "reason": "analysis failed — check the agent / gateway"}
         try:
             blob = encrypt_payload(out, enc_key)
-            _post(
+            reply = _post(
                 "/ingest/cache",
                 {
                     "node_id": node_id,
@@ -12562,6 +12588,7 @@ def _action_selfevolve_analyze(config: dict, action: dict) -> None:
                 },
                 api_key,
             )
+            _mirror_heartbeat_e2e(reply, config)
         except Exception as e:
             log.warning("selfevolve_analyze cache post failed: %s", e)
 
@@ -13098,7 +13125,7 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
             else:
                 response_key = enc_key
             result = {"plain": payload} if plain else {"blob": encrypt_payload(payload, response_key)}
-            _post("/ingest/cache", {
+            reply = _post("/ingest/cache", {
                 "node_id": node_id,
                 "id": qid,
                 "cache_key": cache_key,
@@ -13111,6 +13138,7 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
                         5 if shape in {"robotics_runs", "robotics_events", "physical_ai_runs", "physical_ai_events"} else
                         15 if shape in ("incidents", "investigation", "activity", "error_groups", "session_catalog") else 3600),
             }, api_key)
+            _mirror_heartbeat_e2e(reply, config)
         except Exception as e:
             log.warning("pending_query dispatch failed (id=%s shape=%s): %s",
                         (q or {}).get("id") if isinstance(q, dict) else None,
@@ -14787,6 +14815,7 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
     _record_sync_progress("session_metadata", 0)
     api_key = config["api_key"]
     node_id = config["node_id"]
+    refresh = _e2e_refresh.pop("sessions", False)
     plain = not _e2e_encryption_enabled(config)
     session_key = None if plain else config.get("encryption_key")
     if state is None:
@@ -14926,7 +14955,7 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
             _source = source_for_file[str(fpath)]
             group_stamps = {source_for_file[str(path)]["key"] + "/" + path.name: mtime
                             for path, mtime in group_files}
-            if _idx >= _ALWAYS_RESYNC_RECENT and all(
+            if not refresh and _idx >= _ALWAYS_RESYNC_RECENT and all(
                     last_mtimes.get(key) == stamp for key, stamp in group_stamps.items()):
                 continue
             try:
@@ -16826,6 +16855,7 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
     store = local_store.get_store()
     total_events = 0
     cloud_session_rows: list = []
+    refresh = _e2e_refresh.pop("family", False)
     plain = not _e2e_encryption_enabled(config)
     session_key = None if plain else config.get("encryption_key")
 
@@ -16887,7 +16917,16 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                 _audit_runtime_access(
                     state, runtime, True,
                     getattr(_ent_for_ingest, "tier", "") or "")
-            for s in adapter.list_sessions(limit=_effective_family_limit(runtime)):
+            limit = _effective_family_limit(runtime)
+            # Older rows can fall off the first page after a backfill. Refresh
+            # only previously ingested IDs beyond the normal collection depth.
+            known = state.get("family_event_high_water", {}) if refresh else {}
+            depth = limit
+            if any(key.startswith(runtime + ":") for key in known):
+                depth = max(limit, _RUNTIME_BACKFILL_MAX)
+            for index, s in enumerate(adapter.list_sessions(limit=depth)):
+                if index >= limit and f"{runtime}:{s.id}" not in known:
+                    continue
                 # A deep pass (runtime_backfill) makes this loop run for
                 # minutes; keep the relay responsive between sessions.
                 _ingest_keepalive_heartbeat(config)
@@ -16949,8 +16988,9 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                 # normal skip.
                 _child_running = bool(getattr(s, "parent_id", None)) and (
                     (getattr(s, "cost_status", "") or "") == "running")
-                if (_hw_ts and _activity and _activity <= _hw_ts
-                        and _hw_rev == _session_rev and not _child_running):
+                unchanged = (_hw_ts and _activity and _activity <= _hw_ts
+                             and _hw_rev == _session_rev and not _child_running)
+                if unchanged and not refresh:
                     continue
                 metadata = {
                     "runtime": runtime,
@@ -17280,6 +17320,8 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                     "tool_call_count": (
                         _session_tool_call_count(_events) if _events else None),
                 })
+                if unchanged:
+                    continue  # Only refresh the session row. Keep transcript marks intact.
                 # Events → transcript (rides the existing _build_transcripts path).
                 # Re-read the full event set for advanced sessions. Transcript
                 # IDs are insert-only; derived usage is reconciled separately
@@ -26196,12 +26238,13 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
             )
         return 0
     try:
-        _post(
+        reply = _post(
             "/ingest/system-snapshot",
             {"node_id": node_id, "encrypted": False, "snapshot": payload} if plain else
             {"node_id": node_id, "encrypted": True, "blob": blob},
             api_key,
         )
+        _mirror_heartbeat_e2e(reply, config)
         return 1
     except Exception as e:
         log.warning(f"System snapshot sync error: {e}")
@@ -26299,7 +26342,8 @@ def start_log_streamer(config: dict, paths: dict) -> threading.Thread:
                                     "encrypted": True,
                                     "blob": encrypt_payload(body, enc_key),
                                 }
-                            _post("/ingest/stream", body, api_key)
+                            reply = _post("/ingest/stream", body, api_key)
+                            _mirror_heartbeat_e2e(reply, config)
                         except Exception as e:
                             log.debug(f"Stream push error: {e}")
                     batch = []
@@ -26745,10 +26789,11 @@ def run_daemon() -> None:
             if is_cloud_disabled() or not _sync_allowed() or not config.get("api_key") or not config.get("encryption_key"):
                 return
             owner = _owner_hash_for_token(config["api_key"])
-            _post("/ingest/cache", {"node_id": config["node_id"],
+            reply = _post("/ingest/cache", {"node_id": config["node_id"],
                   "cache_key": "node_activity_live:" + owner + ":" + config["node_id"],
                   "shape": "node_activity_live", "ttl": 12,
                   "blob": encrypt_payload(frame, config["encryption_key"])}, config["api_key"], timeout=3)
+            _mirror_heartbeat_e2e(reply, config)
         from clawmetry import local_store as _node_store
         start_node_activity(_node_store.get_store(read_only=False), node_id=config.get("node_id", ""), publish=_publish_node_live)
     except Exception as exc:
@@ -27416,7 +27461,7 @@ def run_daemon() -> None:
             # Independent worker persists Node measurements even during this ingest pass.
             snap = 0
             now_snap = time.time()
-            if now_snap - last_snapshot > snapshot_interval:
+            if _STALL_WATCH.pop("e2e_refresh_snapshot", False) or now_snap - last_snapshot > snapshot_interval:
                 _STALL_WATCH["current_step"] = "sync_system_snapshot"
                 try:
                     snap = sync_system_snapshot(config, state, paths)  # subagents + flow
@@ -27468,7 +27513,7 @@ def run_daemon() -> None:
             # (detect() short-circuits), so the gate is just to bound the
             # per-session file/SQLite reads when one IS present.
             now_fam = time.time()
-            if now_fam - last_family > family_interval:
+            if _STALL_WATCH.pop("e2e_refresh_family", False) or now_fam - last_family > family_interval:
                 _STALL_WATCH["current_step"] = "sync_family_runtimes"
                 try:
                     ev += sync_family_runtimes(config, state, paths)
