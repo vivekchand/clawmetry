@@ -3,7 +3,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const src = fs.readFileSync(require('node:path').join(__dirname, '../clawmetry/static/js/app.js'), 'utf8');
-const names = ['_loadReplayTree', '_resetTranscriptReplay', '_updateReplayStatePanel', 'replayFilter', '_buildReplayEvent', 'viewTranscript', 'loadEarlierMessages', 'showTranscriptList', 'replayTogglePlay'];
+const names = [
+  '_toolValue', '_toolSummary', '_toolOutput', '_renderToolDiveChip', '_isToolPair',
+  '_renderReplayEvent', '_renderTurnChapter', '_turnAnchorPreview', '_turnDurationLabel',
+  '_groupIntoTurns', '_fmtDecodingParams', '_renderRawPayload',
+  '_loadReplayTree', '_resetTranscriptReplay', '_updateReplayStatePanel', 'replayFilter', '_buildReplayEvent', 'viewTranscript', 'loadEarlierMessages', 'showTranscriptList', 'replayTogglePlay'];
 const code = names.map(name => {
   const match = src.match(new RegExp('^(?:async )?function ' + name + '\\([^]*?^}', 'm'));
   assert.ok(match, name); return match[0];
@@ -19,12 +23,32 @@ for (const id of ['transcript-viewer', 'transcript-messages', 'replay-controls',
 const parent = new Element(); parent.appendChild(ids['transcript-messages']);
 const window = {_transcriptViewRequest: 1, _replayEvents: []};
 let timer;
-const context = {window, Number, clearInterval: () => {timer=null;}, setInterval: callback => {timer=callback; return 1;}, escHtml: value => String(value || ''), t: (key, vars, fallback) => fallback, document: {
+const context = {window, Number, clearInterval: () => {timer=null;}, setInterval: callback => {timer=callback; return 1;}, escAttr: value => String(value).replaceAll('"', '&quot;'), escHtml: value => String(value || '').replaceAll('<', '&lt;'), t: (key, vars, fallback) => fallback, document: {
   createElement: () => new Element(),
   getElementById: id => id === 'replay-tree-container' ? parent.children.find(el => el.id === id) : ids[id],
   querySelectorAll: () => [],
 }, _replayFilteredEvents: () => window._replayEvents, _replayRenderCurrent: () => {}, _isHistoryGapMsg: () => false};
 vm.createContext(context); vm.runInContext(code, context);
+// Render the same chapter as the reader, with both legacy and structured events.
+const call = context._buildReplayEvent({role:'tool', timestamp:1, content:'[Tool Call: exec]\n{}',
+  raw:{input:{script:"await eval(load(''))('git status')"}}},0);
+const result = context._buildReplayEvent({role:'tool', timestamp:2,
+  content:JSON.stringify([{type:'input_text', text:'changed <file>\nsecond\nlast'}])},1);
+const chapter = context._renderTurnChapter(context._groupIntoTurns([call,result])[0],1);
+assert.equal(chapter.match(/class="transcript-tool-group"/g).length,1);
+assert.equal(chapter.match(/<details class="timeline-raw">/g).length,2);
+assert.equal(chapter.match(/<time>/g).length,2);
+assert.match(chapter,/timeline-command">git status</);
+assert.match(chapter,/timeline-current.*changed &lt;file>/s);
+assert.match(chapter,/Show more.*last/s);
+assert.doesNotMatch(chapter.replace(/<details class="timeline-raw">.*?<\/details>/gs,''),/input_text|"script"|eval/);
+assert.match(context._renderReplayEvent({type:'thinking',content:'reason'},false),/^<details class="timeline-thinking"/);
+assert.equal(context._toolSummary({path:'src/a'},'edit'),'src/a');
+assert.equal(context._toolSummary('{"query":"needle","path":"src"}','search'),'needle');
+assert.equal(context._toolSummary('{"script":"truncated','exec'),'');
+assert.equal(context._isToolPair(call,{...result,originalIndex:3}),false);
+assert.equal(context._isToolPair({...call,raw:{call_id:'a'}},{...result,raw:{call_id:'b'}}),false);
+
 let requests = 0, renders = 0, pending;
 window._cmReplayTree = { fetchReplayTree: () => { requests++; return new Promise(resolve => {pending = resolve;}); }, renderTree: (tree, mount) => { renders++; mount.innerHTML = 'tree'; return !!tree.row_count; } };
 (async () => {
@@ -95,16 +119,21 @@ window._cmReplayTree = { fetchReplayTree: () => { requests++; return new Promise
   // out during loading must leave the list visible with playback stopped.
   const waiting = new Map();
   window.CLOUD_MODE = true;
-  window.cmProv = {of: () => null};
+  window.cmProv = {of: () => ({basis:'published'})};
   context.fetch = async url => ({ok:true, json: () => url.startsWith('/api/transcript/')
     ? new Promise(resolve => waiting.set(decodeURIComponent(url.split('/').pop()), resolve)) : Promise.resolve({})});
-  for (const name of ['_updateLoadEarlierBtn','_refreshHistoryGapRow','loadSimilarRuns','_loadInputsPanel','_loadLifecycleCoverageLine','_loadAuthorityPanel','_loadOrchestrationPanel','_loadSelfReportsPanel']) context[name] = () => {};
+  for (const name of ['_updateLoadEarlierBtn','_refreshHistoryGapRow','loadSimilarRuns','_loadInputsPanel','_loadAuthorityPanel','_loadOrchestrationPanel','_loadSelfReportsPanel']) context[name] = () => {};
   const first = context.viewTranscript('claude_code:A');
   await new Promise(resolve => setImmediate(resolve));
   const second = context.viewTranscript('codex:B');
   await new Promise(resolve => setImmediate(resolve));
-  waiting.get('codex:B')({name:'B',model:'model-B',messageCount:2,messages:[{role:'user',content:'prompt',timestamp:100},{role:'assistant',content:'answer',timestamp:100,tokens:7}]});
+  waiting.get('codex:B')({name:'B',status:'Active',duration:'3m',totalTokens:42,model:'model-B',messageCount:2,messages:[{role:'user',content:'prompt',timestamp:100},{role:'assistant',content:'answer',timestamp:100,tokens:7}]});
   await second;
+  const bar = ids['transcript-meta'].innerHTML;
+  assert.match(bar,/transcript-summary.*2 messages.*3m.*Active.*model-B.*42 tokens/s);
+  assert.equal(bar.match(/openSessionDeepDive/g).length,3);
+  assert.doesNotMatch(bar,/stat-row|Trail facts|transcript-cost-basis|Turn and tool costs/);
+  assert.doesNotMatch(src,/_loadLifecycleCoverageLine/);
   assert.equal(window._replayIndex, 1);
   assert.equal(window._replayEvents.length, 2);
   assert.equal(ids['replay-controls'].style.display, '');
