@@ -2161,11 +2161,6 @@ _e2e_lock = threading.Lock()
 _e2e_refresh = {}
 
 
-def _snapshot_due(elapsed, interval):
-    # Consume before building. A change in the reply schedules another refresh.
-    return _e2e_refresh.pop("snapshot", False) or elapsed > interval
-
-
 def _e2e_setting_from_cloud(node_id: str | None = None) -> bool | None:
     """Only a JSON boolean can authorize plaintext for this node."""
     try:
@@ -2206,7 +2201,12 @@ def _apply_e2e_setting(enabled: bool, node_id: str) -> None:
         os.replace(tmp, path)
         _e2e_write_failed = False
         _e2e_transition = True
-        _e2e_refresh.update(snapshot=True, sessions=True, family=True)
+        _e2e_refresh.update(sessions=True, family=True)
+        # The steady-state loop may only reference injected names (see
+        # test_sync_cycle_fault_isolation), so its one-shot snapshot/family
+        # gates ride the watchdog dict it already receives.
+        _STALL_WATCH["e2e_refresh_snapshot"] = True
+        _STALL_WATCH["e2e_refresh_family"] = True
         # A heartbeat in flight may still acknowledge the previous mode.
         # Discard their pending gates so failed refreshes remain retryable.
         for gate in (_brain_push_state, _memory_push_state):
@@ -27461,7 +27461,7 @@ def run_daemon() -> None:
             # Independent worker persists Node measurements even during this ingest pass.
             snap = 0
             now_snap = time.time()
-            if _snapshot_due(now_snap - last_snapshot, snapshot_interval):
+            if _STALL_WATCH.pop("e2e_refresh_snapshot", False) or now_snap - last_snapshot > snapshot_interval:
                 _STALL_WATCH["current_step"] = "sync_system_snapshot"
                 try:
                     snap = sync_system_snapshot(config, state, paths)  # subagents + flow
@@ -27513,7 +27513,7 @@ def run_daemon() -> None:
             # (detect() short-circuits), so the gate is just to bound the
             # per-session file/SQLite reads when one IS present.
             now_fam = time.time()
-            if "family" in _e2e_refresh or now_fam - last_family > family_interval:
+            if _STALL_WATCH.pop("e2e_refresh_family", False) or now_fam - last_family > family_interval:
                 _STALL_WATCH["current_step"] = "sync_family_runtimes"
                 try:
                     ev += sync_family_runtimes(config, state, paths)

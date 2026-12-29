@@ -292,9 +292,11 @@ def test_events_refresh_all_gates_once(node, monkeypatch, enabled):
         assert ("plain" in entry) is not enabled
         sync._commit_cache_push_gates()
         assert not build(config)
-    assert sync._snapshot_due(1, 60)
-    assert not sync._snapshot_due(2, 60)
-    assert sync._snapshot_due(61, 60)
+    # The transition arms one-shot loop gates, consumed by the first due check.
+    assert sync._STALL_WATCH.pop("e2e_refresh_snapshot", False)
+    assert not sync._STALL_WATCH.pop("e2e_refresh_snapshot", False)
+    assert sync._STALL_WATCH.pop("e2e_refresh_family", False)
+    assert not sync._STALL_WATCH.pop("e2e_refresh_family", False)
 
 
 def test_metadata_refresh_keeps_event_cursor(node, monkeypatch, tmp_path):
