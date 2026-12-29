@@ -100,9 +100,8 @@ def test_every_scoped_state_names_the_runtime(working, waiting):
     assert "Claude Code" in h, "scoped state left unnamed: %r" % h
 
 
-def test_the_unknown_state_is_unchanged():
-    """"Nothing to report yet." is about our own reach, not a runtime."""
-    assert _headline(0, 0, False, "codex") == "Nothing to report yet."
+def test_unknown_without_activity_has_no_headline():
+    assert _headline(0, 0, False, "codex") == ""
 
 
 def test_the_recency_fallback_is_also_named():

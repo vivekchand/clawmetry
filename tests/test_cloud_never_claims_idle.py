@@ -150,9 +150,7 @@ def test_live_sessions_still_answers_on_a_real_node(node_env, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_hero_treats_unavailable_as_unknown_not_idle():
-    """``available:false`` must reach the "Nothing to report yet." branch and
-    leave the recency fallback free to answer. If this ever collapses back
-    into a single boolean, the cloud hero lies again."""
+    """Unknown live state must leave the recency fallback available."""
     js = open(os.path.join(REPO, "clawmetry", "static", "js", "app.js"),
               encoding="utf-8").read()
     assert "available: !(d && d.available === false)" in js, (
@@ -160,5 +158,4 @@ def test_hero_treats_unavailable_as_unknown_not_idle():
     assert "_liveKnown = !!(_live && _live.available)" in js
     assert "if (_liveKnown) busy = _working > 0;" in js, (
         "the hero no longer gates its verdict on knownness")
-    assert "'Nothing to report yet.'" in js, (
-        "the unknown branch is gone; unknown would read as idle again")
+    assert "else if (!_liveKnown && busy)" in js

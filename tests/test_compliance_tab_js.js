@@ -107,11 +107,18 @@ test('AC-COMP-FWM-004.3 locked state is an upgrade prompt with no code', functio
   assert.ok(!/402|upgrade_required|error/i.test(html.replace(/https?:\/\/[^"]+/g, '')));
 });
 
-test('AC-COMP-FWM-004.4 hosted state explains local evaluation, no upgrade prompt', function () {
-  const html = C.localOnlyHtml();
-  assert.ok(html.indexOf('machine your agents run on') >= 0);
-  assert.ok(html.indexOf('localhost') >= 0 && html.indexOf('clawmetry compliance bundle') >= 0);
-  assert.ok(!/upgrade|trial|pricing|402/i.test(html));
+test('AC-COMP-FWM-004.4 hosted actions leave the body empty without fetching', function () {
+  const body = {};
+  const window = { CLOUD_MODE: true, document: {
+    getElementById: id => id === 'cm-comp-body' ? body : null
+  } };
+  const src = require('fs').readFileSync(require.resolve('../clawmetry/static/js/compliance.js'), 'utf8');
+  require('vm').runInNewContext(src, { window });
+  for (const action of ['loadComplianceTab', 'complianceEvaluate', 'complianceOpenReport', 'complianceDownloadBundle']) {
+    body.innerHTML = 'stale';
+    window[action]();
+    assert.strictEqual(body.innerHTML, '');
+  }
 });
 
 test('errors never show a status or an error code', function () {

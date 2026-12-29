@@ -47,39 +47,6 @@
     <div id="custom-dashboard-grid" class="cm-dashboard-grid"></div>
   </section>
 
-  <!-- Safe, evidence-backed operating habits inspired by the agent-maxing
-       discussion: parallel work, session reuse, unattended supervision, and
-       routing by outcomes. Each link opens the surface that measures the
-       habit, so this is guidance rather than a promise of savings. -->
-  <section id="agent-efficiency-playbook" class="card" style="margin-bottom:14px;padding:16px 18px;">
-    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-      <div style="font-size:13px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:1.2px;">⚡ Agent efficiency playbook</div>
-      <span style="font-size:11px;color:var(--text-muted);">Use measured evidence to get more useful work from your agents.</span>
-    </div>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:12px;">
-      <div style="padding:11px 12px;border:1px solid var(--border-secondary);border-radius:8px;">
-        <div style="font-weight:700;color:var(--text-primary);font-size:12px;">1. Parallelize independent work</div>
-        <div style="font-size:12px;color:var(--text-secondary);line-height:1.45;margin-top:4px;">Activity shows active sessions, throughput, and unproductive runs.</div>
-        <a href="#" onclick="switchTab('brain');return false;" style="display:inline-block;margin-top:7px;font-size:11px;color:#60a5fa;text-decoration:none;">Open Activity →</a>
-      </div>
-      <div style="padding:11px 12px;border:1px solid var(--border-secondary);border-radius:8px;">
-        <div style="font-weight:700;color:var(--text-primary);font-size:12px;">2. Continue work in the same session</div>
-        <div style="font-size:12px;color:var(--text-secondary);line-height:1.45;margin-top:4px;">Context usage shows prompt reuse, compactions, and what was measured.</div>
-        <a href="#" onclick="switchTab('context-economics');return false;" style="display:inline-block;margin-top:7px;font-size:11px;color:#60a5fa;text-decoration:none;">Open Context usage →</a>
-      </div>
-      <div style="padding:11px 12px;border:1px solid var(--border-secondary);border-radius:8px;">
-        <div style="font-weight:700;color:var(--text-primary);font-size:12px;">3. Let unattended work be watched</div>
-        <div style="font-size:12px;color:var(--text-secondary);line-height:1.45;margin-top:4px;">Guard and Sessions show what is still running, waiting, or needs review.</div>
-        <a href="#" onclick="switchTab('guard');return false;" style="display:inline-block;margin-top:7px;font-size:11px;color:#60a5fa;text-decoration:none;">Open Guard →</a>
-      </div>
-      <div style="padding:11px 12px;border:1px solid var(--border-secondary);border-radius:8px;">
-        <div style="font-weight:700;color:var(--text-primary);font-size:12px;">4. Route by outcome and cost</div>
-        <div style="font-size:12px;color:var(--text-secondary);line-height:1.45;margin-top:4px;">Models, Quality, and Cost together show whether a routing change helped.</div>
-        <a href="#" onclick="switchTab('models');return false;" style="display:inline-block;margin-top:7px;font-size:11px;color:#60a5fa;text-decoration:none;">Review routing →</a>
-      </div>
-    </div>
-  </section>
-
   <!-- Today's activity counters. JS: app.js loadActivityToday() -> /api/activity-today
        (cloud: cm-cloud-activity serves it from the snapshot's activityToday slice).
        Surfaces signals that were captured but never shown (UI-coverage audit 2026-06-06). -->

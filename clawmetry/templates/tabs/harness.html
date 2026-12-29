@@ -7,65 +7,6 @@
     <button onclick="loadHarness()" style="margin-left:auto;" class="btn-ghost" title="Refresh">↻</button>
   </div>
 
-  <!-- Anatomy of an AI harness: a plain-language map of the parts every agent
-       harness has, each linking to the ClawMetry tab where you can watch that
-       part live. Static content, no fetches: renders identically local + cloud. -->
-  <div class="card" style="padding:16px;margin-bottom:14px;" id="harness-anatomy">
-    <div style="font-size:15px;font-weight:700;margin-bottom:6px;">What is a harness?</div>
-    <div style="font-size:13px;color:var(--muted,#888);line-height:1.6;max-width:760px;">
-      A model processes input and produces a response.
-      The <b>harness</b> connects the model to tools, memory, and control rules.
-      It can call the model repeatedly to perform a task.
-      Agent runtimes such as Claude Code and Cursor provide a harness.
-      ClawMetry shows their recorded activity.
-      Use the links below to inspect each part.
-      (<a href="https://read.technically.dev/p/whats-harness-engineering"
-      target="_blank" rel="noopener" style="color:var(--accent,#6cf);">Read about harness engineering</a>)
-    </div>
-    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;margin-top:14px;">
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">🔁 The loop</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">An agent can read input, choose an action, use a tool, and check the result. This sequence can repeat until the agent finishes or reaches a limit.</div>
-        <a href="javascript:switchTab('brain')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">Watch it live in Activity →</a>
-      </div>
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">🔧 Tools</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">Tools let an agent read or edit files, run code, search the web, and call services. The available tools depend on the runtime and its permissions.</div>
-        <a href="javascript:switchTab('tool-catalog')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">See its tools →</a>
-      </div>
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">📚 Memory</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">A harness can save information from earlier sessions. It can supply this information to the model in a later session.</div>
-        <a href="javascript:switchTab('memory')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">Read its memory →</a>
-      </div>
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">🪟 Context</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">A model can process a limited amount of text at once. The harness manages that text and can remove older information.</div>
-        <a href="javascript:switchTab('context-economics')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">See context usage →</a>
-      </div>
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">📦 Sandbox</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">A sandbox limits the files, network connections, and other resources that agent code can access. The limits depend on its configuration.</div>
-        <a href="javascript:switchTab('security')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">Check its sandbox →</a>
-      </div>
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">🚦 Guardrails</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">Rules define which actions an agent can take and which actions need approval. Examples include file deletion and spending limits.</div>
-        <a href="javascript:switchTab('approvals')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">Review approvals →</a>
-      </div>
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">🤝 Teamwork</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">An agent can give parts of a task to other agents. It can then combine their results.</div>
-        <a href="javascript:switchTab('agents')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">See who spawned whom →</a>
-      </div>
-      <div class="card" style="padding:12px 14px;">
-        <div style="font-size:13px;font-weight:700;margin-bottom:4px;">💬 Interfaces</div>
-        <div style="font-size:12.5px;color:var(--muted,#888);line-height:1.5;">A runtime can provide access through a terminal, a browser, or a messaging service such as Telegram or Slack.</div>
-        <a href="javascript:switchTab('flow')" style="font-size:12px;color:var(--accent,#6cf);display:inline-block;margin-top:6px;">Follow the message flow →</a>
-      </div>
-    </div>
-  </div>
-
   <!-- Repo AI-readiness (WO-5). Before you blame the agent, look at what you
        handed it: a grade for how legible the repo is to an agent, sitting next
        to the stuck-loop counts the detectors recorded for sessions that

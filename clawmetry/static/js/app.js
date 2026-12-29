@@ -4935,7 +4935,7 @@ function _renderOverviewHero() {
   } else if (!_liveKnown && busy) {
     headline = _isIt ? 'It’s working right now.' : _subject + ' is working right now.';
   } else if (!_liveKnown) {
-    headline = 'Nothing to report yet.';
+    headline = '';
   } else {
     headline = _isIt ? 'It’s idle right now.' : _subject + ' is idle right now.';
   }
@@ -4998,8 +4998,7 @@ function _renderOverviewHero() {
   } else {
     lastLine = sayText
       ? 'Last thing it did: replied <strong style="color:var(--text-primary);">“' + escHtml(sayText) + '”</strong>.'
-      : (busy ? 'It’s working on something right now.'
-              : 'Send it a message and you’ll see what it does, right here.');
+      : (busy ? 'It’s working on something right now.' : '');
   }
   var stats = [];
   // When scoped to a runtime, `sessions` is that runtime's TOTAL footprint
@@ -5044,7 +5043,12 @@ function _renderOverviewHero() {
     window._cmHeroTpsPrev = { k: _tt, t: _nowMs, rt: _tpsRt };
   } catch (_e) {}
 
-  hero.innerHTML =
+  if (!headline && !lastLine && !_liveRows && !stats.length) {
+    hero.style.display = 'none';
+    hero.innerHTML = '';
+    return;
+  }
+  hero.innerHTML = (headline ?
     '<div style="display:flex;align-items:center;gap:11px;">'
       + '<span style="position:relative;display:inline-flex;width:14px;height:14px;flex-shrink:0;">'
         + '<span style="position:absolute;inset:0;border-radius:50%;background:' + dot + ';opacity:.35;animation:cmHeroPulse 2s ease-out infinite;"></span>'
@@ -5053,10 +5057,10 @@ function _renderOverviewHero() {
       + '<span style="font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--text-muted);">' + t('overview.hero_eyebrow', null, 'Your agent') + '</span>'
     + '</div>'
     + '<div style="font-family:Georgia,\'Times New Roman\',serif;font-size:32px;line-height:1.15;font-weight:600;color:var(--text-primary);margin:10px 0 4px;">'
-      + headline + '</div>'
+      + escHtml(headline) + '</div>' : '')
     // When the named rows render they ARE the story; a second "last thing it
     // did" line underneath just competes with them.
-    + (_liveRows
+    + (_liveRows || !lastLine
         ? ''
         : '<div style="font-size:15px;color:var(--text-secondary);margin-bottom:18px;">' + lastLine + '</div>')
     + _liveRows
@@ -5919,16 +5923,14 @@ async function _qLoadSpotCheck() {
     sec.setAttribute('hidden', '');
     return;
   }
-  sec.removeAttribute('hidden');
-
   try {
     var a = await fetch('/api/review/accuracy?window=30');
     if (a.ok) acc = await a.json();
   } catch (e) { acc = null; }
 
+  var g = (acc && acc.global) || {};
+  var judged = (g.correct || 0) + (g.wrong || 0) + (g.borderline || 0);
   if (score) {
-    var g = (acc && acc.global) || {};
-    var judged = (g.correct || 0) + (g.wrong || 0) + (g.borderline || 0);
     score.innerHTML = judged
       ? t('quality.spot_score', { right: g.correct || 0, n: judged },
           'You said the agent was right on <b>{right} of {n}</b> runs you checked.')
@@ -5936,16 +5938,11 @@ async function _qLoadSpotCheck() {
   }
 
   var rows = (queue.rows || []).filter(function(x) { return x && x.session_id; });
-  if (!rows.length) {
-    list.innerHTML =
-      '<li class="q-spot-empty">' +
-      escHtml(t('quality.spot_empty', null,
-                'Nothing waiting. A few runs are picked each night.')) +
-      '<button type="button" onclick="qSampleNow(this)">' +
-      escHtml(t('quality.spot_sample_now', null, 'Pick some now')) +
-      '</button></li>';
+  if (!rows.length && !(score && judged)) {
+    sec.setAttribute('hidden', '');
     return;
   }
+  sec.removeAttribute('hidden');
 
   var VERDICTS = [
     ['reviewed_correct',    t('quality.spot_right', null, 'Right'),    'right'],
@@ -11797,8 +11794,7 @@ async function saveRetentionSetting(usePlanDefault) {
 // and two panels stuck on "Scanning..." forever. That reads as broken
 // software, and the reading is fair: a control that claims a capability it
 // does not have costs more trust than the capability would have earned.
-// So on cloud those panels are removed outright, and #security-cloud-note
-// says in one line where those scans actually run. What survives is what the
+// On cloud, hide those panels. Keep what the encrypted
 // snapshot really carries: the tamper-evident log, the plan's retention, and
 // governance activity when there is any (loadSecurityAudit hides its own
 // panel when there is none).
@@ -11826,8 +11822,6 @@ function _cmSecurityCloudTrim() {
     var el = document.getElementById(id);
     if (el) el.style.display = 'none';
   });
-  var note = document.getElementById('security-cloud-note');
-  if (note) note.style.display = '';
 }
 
 // ── API keys: build your own UI (docs/BUILD_YOUR_OWN_UI.md) ──────────────

@@ -100,17 +100,6 @@
       '</div></div>';
   }
 
-  function localOnlyHtml() {
-    return '<div class="cm-comp-local-only" style="max-width:640px;' + CARD + '">' +
-      '<h3 style="margin:0 0 8px 0;font-size:15px;color:var(--text-primary);">Compliance evidence stays on the machine your agents run on</h3>' +
-      '<p style="margin:0 0 8px 0;font-size:13px;line-height:1.55;color:var(--text-secondary);">' +
-      'Controls are evaluated against the findings, policy decisions and audit records in that machine\'s local store. ' +
-      'They are not part of the encrypted snapshot this hosted dashboard receives, so nothing is evaluated here, and an empty report would be wrong.</p>' +
-      '<p style="margin:0;font-size:13px;line-height:1.55;color:var(--text-secondary);">' +
-      'Open the ClawMetry dashboard on that machine (usually http://localhost:8900) and choose Compliance, or run ' +
-      '<code>clawmetry compliance bundle --framework mitre-atlas --from 2026-08-01 --to 2026-08-31</code> there.</p></div>';
-  }
-
   function messageHtml(title, detail, problems) {
     var list = (problems || []).map(function (p) { return '<li>' + esc(p) + '</li>'; }).join('');
     return '<div class="cm-comp-message" style="max-width:720px;' + CARD + '">' +
@@ -287,7 +276,7 @@
   var api = {
     STATES: STATES, GUARD_ORDER: GUARD_ORDER, MAP_ORDER: MAP_ORDER, LINK_CLASSES: LINK_CLASSES,
     esc: esc, stateInfo: stateInfo, summaryCounts: summaryCounts, renderReport: renderReport,
-    lockedHtml: lockedHtml, localOnlyHtml: localOnlyHtml, errorHtml: errorHtml, query: query
+    lockedHtml: lockedHtml, errorHtml: errorHtml, query: query
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (!root || !root.document) return;
@@ -311,11 +300,11 @@
   }
 
   function loadComplianceTab() {
-    // Hosted dashboard: the evidence is not here. Say so; fetch nothing.
+    // Hosted dashboard: the evidence is not here. Fetch nothing.
     if (root.CLOUD_MODE) {
       showControls(false);
       setStatus('');
-      setBody(localOnlyHtml());
+      setBody('');
       return;
     }
     if (loaded) return;
@@ -350,7 +339,7 @@
   }
 
   function complianceEvaluate() {
-    if (root.CLOUD_MODE) { setBody(localOnlyHtml()); return; }
+    if (root.CLOUD_MODE) { setBody(''); return; }
     var p = params();
     if (!p.fw) return;
     setStatus('Evaluating controls…');
@@ -382,7 +371,7 @@
   }
 
   function complianceOpenReport() {
-    if (root.CLOUD_MODE) { setBody(localOnlyHtml()); return; }
+    if (root.CLOUD_MODE) { setBody(''); return; }
     var p = params();
     if (!p.fw) return;
     // Opened synchronously so a popup blocker treats it as the click's window.
@@ -397,7 +386,7 @@
   }
 
   function complianceDownloadBundle() {
-    if (root.CLOUD_MODE) { setBody(localOnlyHtml()); return; }
+    if (root.CLOUD_MODE) { setBody(''); return; }
     var p = params();
     if (!p.fw) return;
     setStatus('Building the evidence bundle…');

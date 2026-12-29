@@ -13,8 +13,7 @@ The rule these tests pin (FLYWHEEL "minimal that works beats broad that
 half-works"): a panel that cannot be filled is REMOVED on cloud, not filled
 with dashes or an apology. What stays is what the encrypted snapshot really
 carries — the tamper-evident log (``securityIntegrity``), the plan's
-retention, and the audit log (``auditLog``) when it has entries — plus one
-line saying where the local-only scans actually run.
+retention, and the audit log (``auditLog``) when it has entries.
 """
 import re
 from pathlib import Path
@@ -24,7 +23,6 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 APP_JS = REPO / "clawmetry" / "static" / "js" / "app.js"
 SEC_HTML = REPO / "clawmetry" / "templates" / "tabs" / "security.html"
-EN_JSON = REPO / "clawmetry" / "static" / "locales" / "en.json"
 
 # Every panel on the tab whose data source does not exist in the cloud
 # container. Each one must be reachable by id, because hiding it is how the
@@ -79,7 +77,7 @@ def test_the_trim_only_fires_on_cloud():
         "the local dashboard runs these scans for real; the trim must never "
         "touch it"
     )
-    assert "security-cloud-note" in body, "the hosted view must say where the scans run"
+
 
 
 def test_posture_hides_its_card_instead_of_painting_dashes():
@@ -116,27 +114,3 @@ def test_an_empty_hosted_audit_log_removes_its_panel():
     assert "'none'" in empty
     # ...and it comes back when there is something to say.
     assert "_ap2.style.display = ''" in body
-
-
-def test_the_hosted_note_is_hidden_by_default_and_i18n_keyed():
-    html = _html()
-    note = html[html.index('id="security-cloud-note"'):]
-    note = note[:note.index("</div>")]
-    assert "display:none" in note, (
-        "the local dashboard runs these scans, so it must not carry the "
-        "'they run elsewhere' line"
-    )
-    key = re.search(r'data-i18n="(security\.cloud_note)"', html)
-    assert key, "the hosted note must be translatable like the rest of the tab"
-    import json
-    assert key.group(1) in json.loads(EN_JSON.read_text(encoding="utf-8")), (
-        "a data-i18n key missing from en.json renders the raw key on screen"
-    )
-
-
-def test_the_note_names_no_raw_error_code_and_says_what_to_do():
-    import json
-    txt = json.loads(EN_JSON.read_text(encoding="utf-8"))["security.cloud_note"]
-    for code in ("forbidden", "500", "undefined", "null", "no_auth", "DuckDB"):
-        assert code not in txt, f"user-facing copy must not carry {code!r}"
-    assert "localhost:8900" in txt, "tell the reader where to go, not just what is missing"
