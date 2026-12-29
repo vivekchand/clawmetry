@@ -1,5 +1,10 @@
 ## Unreleased
 
+### Encryption toggle follow-up: fast propagation, full plaintext re-sync, installer question (#7274)
+
+- The daemon now learns an encryption setting change from every cloud reply, not only the heartbeat, so a change takes effect at the next contact of any kind. When encryption is turned off, the node re-sends its synced content in plaintext (snapshot, session list and titles, memory and brain data), so older content opens without the secret key as well. Turning encryption back on encrypts new uploads; older content is not re-encrypted.
+- `clawmetry connect` now asks on first connect whether to use end-to-end encryption, with yes as the default. The answer takes effect when the node registers. Non-interactive installs do not prompt and keep encryption on. Use `--no-e2e` or `CLAWMETRY_E2E=0` to choose plaintext sync without a prompt.
+
 ### Per-node encryption toggle: owners can turn off E2E encryption per node (#7270)
 
 - Cloud Settings now has a per-node encryption switch. Changing it in either direction requires a code emailed to the account owner. Nodes with encryption off sync in plaintext and open in the dashboard without the secret key, and carry an UNENCRYPTED badge.
