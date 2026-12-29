@@ -1365,7 +1365,7 @@ def encrypt_payload(data: dict, key_b64: str, compress: bool | None = None) -> s
 
 
 # ── The no-key rule ─────────────────────────────────────────────────────────
-# Every content-bearing upload goes through this gate. Content means anything
+# Content uploads require a key by default. Content means anything
 # carrying what the user or the agent actually said or did: prompts, replies,
 # tool arguments, file contents, log lines, cron prompts, session subjects.
 #
@@ -2152,6 +2152,71 @@ def _persist_trial_state_to_disk() -> None:
 # up a cloud Pro plan without re-running auth itself. Kept in sync with
 # ``clawmetry.entitlements._CLOUD_PLAN_CACHE``.
 _CLOUD_PLAN_CACHE_PATH = os.path.expanduser("~/.clawmetry/cloud_plan.json")
+
+_CLOUD_E2E_CACHE_PATH = os.path.expanduser("~/.clawmetry/cloud_e2e.json")
+_e2e_transition = False
+_e2e_write_failed = False
+
+
+def _e2e_setting_from_cloud(node_id: str | None = None) -> bool | None:
+    """Only a JSON boolean can authorize plaintext for this node."""
+    try:
+        with open(_CLOUD_E2E_CACHE_PATH, encoding="utf-8") as f:
+            state = json.load(f)
+        if node_id is not None and state.get("node_id", node_id) != node_id:
+            return None
+        value = state.get("e2e_enabled")
+        return value if isinstance(value, bool) else None
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+
+
+def _e2e_encryption_enabled(config: dict) -> bool:
+    return _e2e_write_failed or _e2e_setting_from_cloud(config.get("node_id")) is not False
+
+
+def _mirror_heartbeat_e2e(resp_json: dict, config: dict) -> None:
+    """Apply the authenticated heartbeat before dispatching pending reads."""
+    global _e2e_transition, _e2e_write_failed
+    tmp = None
+    try:
+        node_id = config.get("node_id")
+        current = _e2e_setting_from_cloud(node_id)
+        enabled = resp_json.get("e2e_enabled") is not False
+        if current is None and "e2e_enabled" not in resp_json:
+            return
+        if current is enabled and not _e2e_write_failed:
+            return
+        path = Path(_CLOUD_E2E_CACHE_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            json.dump({"node_id": node_id, "e2e_enabled": enabled, "updated_at": time.time()}, f)
+        os.replace(tmp, path)
+        _e2e_write_failed = False
+        _e2e_transition = True
+        # The heartbeat just acknowledged pushes in the previous mode.
+        # Discard their pending gates so failed refreshes remain retryable.
+        for gate in (_brain_push_state, _memory_push_state):
+            gate.pop("pending", None)
+            gate["fingerprint"] = None
+        _Q1_LAST_PUSH.clear()
+    except Exception:
+        _e2e_write_failed = True
+        log.warning("Could not save the cloud encryption setting. Encryption stays on.")
+        if tmp:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _seal_cache_push(payload: dict, config: dict) -> dict:
+    """Only an explicit opt-out permits a plain cache entry."""
+    if _e2e_encryption_enabled(config):
+        return {"blob": encrypt_payload(payload, config["encryption_key"])}
+    return {"plain": payload}
+
 
 # Heartbeat ``plan`` strings → entitlement tier codes. Anything not in this map
 # (incl. ``trial_expired`` / None / "") clears the cache so the resolver falls
@@ -4365,33 +4430,12 @@ def _flush_session_batch(
 
     payload = {"session_file": fname, "node_id": node_id, "events": batch}
     # Include subagent_id so the cloud can correlate blobs → sub-agent sessions.
-    # The session key UUID (subagent_id) differs from the .jsonl filename UUID.
     if subagent_id:
         payload["subagent_id"] = subagent_id
-    # Cloud-sync independence (audit fix, 2026-05-17):
-    #   The local DuckDB row above is ALREADY committed at this point, so
-    #   the cloud POST is best-effort relative to the local contract. We
-    #   catch the exception here so:
-    #     1. A cloud outage doesn't propagate out of _flush_session_batch and
-    #        abort the per-file iteration in sync_sessions (which then
-    #        skipped batches 2..N of the SAME file even though local could
-    #        have ingested them just fine).
-    #     2. The caller's cursor (``state["last_event_ids"][fname]``)
-    #        advances based on LOCAL durability, not cloud reachability —
-    #        matching the MOAT mandate that local is the source of truth and
-    #        cloud is a hot cache.
-    #   Cloud POST failures are now queued in sync_dlq (kind="post_failure")
-    #   and replayed on the next tick by _dlq_replay, closing the silent-drop
-    #   gap described in #1592. Local correctness is still the primary contract;
-    #   cloud is a hot cache that self-heals via the DLQ retry loop.
-    # Split encryption from POST so the diagnostic for each path is distinct
-    # and an encryption failure no longer silently drops the batch (#1601).
-    # Encryption can fail on: corrupted/rotated key, payload containing
-    # non-JSON-serialisable bytes, missing cryptography wheel. POST can fail
-    # on: network outage, cloud 5xx. Conflating them sends users on a
-    # wild-goose chase for a network problem when the real issue is the key.
+    # Park encryption and POST failures separately for DLQ replay.
+    plain = not _e2e_encryption_enabled({"node_id": node_id})
     blob: str | None = None
-    if enc_key:
+    if not plain and enc_key:
         try:
             blob = encrypt_payload(payload, enc_key)
         except Exception as _enc_e:
@@ -4422,10 +4466,13 @@ def _flush_session_batch(
                     fname, _enc_e,
                 )
             return
-    if blob is None and not content_egress_permitted(enc_key, "/ingest/events"):
+    if not plain and blob is None and not content_egress_permitted(enc_key, "/ingest/events"):
         return
     try:
-        if blob is not None:
+        if plain:
+            _post("/ingest/events", {"node_id": node_id, "encrypted": False,
+                                     "events": payload["events"]}, api_key)
+        elif blob is not None:
             _post(
                 "/ingest/events",
                 {"node_id": node_id, "encrypted": True, "blob": blob},
@@ -9771,13 +9818,14 @@ def send_heartbeat(config: dict) -> bool:
     if not (config or {}).get("api_key"):
         return False
     global _LAST_HEARTBEAT_RESPONSE
+    effective = bool(config.get("encryption_key")) and _e2e_encryption_enabled(config)
     payload = {
         "node_id": config["node_id"],
         "ts": datetime.now(timezone.utc).isoformat(),
         "platform": platform.system(),
         "version": _get_version(),
-        "encrypted": bool(config.get("encryption_key")),
-        "e2e": bool(config.get("encryption_key")) and config.get("key_mode") != "managed",
+        "encrypted": effective,
+        "e2e": effective and config.get("key_mode") != "managed",
         "ollama": _detect_ollama_for_heartbeat(),
         "node_meta": _build_node_meta(),
         # Persistent per-install identity (~/.clawmetry/install_id) so the
@@ -9888,11 +9936,7 @@ def send_heartbeat(config: dict) -> bool:
             payload.update(counters)
     except Exception as _ce:
         log.debug("activity counters build failed (continuing): %s", _ce)
-    # Phase 2 of relay-v2 (epic #1032): proactively push the top-50 brain
-    # events to the cloud cache so the Brain page paints in <100ms on first
-    # load instead of waiting for a relay round-trip. The blob is the same
-    # E2E ciphertext we use for /ingest/cache, so the cloud never sees
-    # plaintext. Best-effort — heartbeat MUST succeed even if this fails.
+    # Prime the Brain cache without blocking heartbeat delivery on failure.
     try:
         pushes = _build_brain_cache_pushes(config)
         if pushes:
@@ -9996,11 +10040,12 @@ def send_heartbeat(config: dict) -> bool:
             # so `_pick_heartbeat_interval` always sees a sensible shape even
             # if `_post` ever decides to return None on a 204.
             _LAST_HEARTBEAT_RESPONSE = resp_json if isinstance(resp_json, dict) else {}
+            _mirror_heartbeat_e2e(_LAST_HEARTBEAT_RESPONSE, config)
             _commit_cache_push_gates()
             # Phase 1 of relay-v2 (#1053): the cloud may piggyback a small
             # batch of `pending_queries` on the heartbeat response. Each is
             # a shape-allowlisted read against the local DuckDB; we run them,
-            # encrypt the result, and POST back to /ingest/cache so the
+            # POST the result in the selected mode to /ingest/cache so the
             # cloud-side dashboard can serve subsequent requests from the
             # warm cache without ever touching the local node.
             pending = (resp_json or {}).get("pending_queries") or []
@@ -10688,20 +10733,9 @@ def _build_brain_events_window(since=None, until=None, limit=BRAIN_WINDOW_LIMIT)
 
 
 def _build_brain_cache_pushes(config: dict) -> list:
-    """Return the heartbeat `cache_pushes` array — currently a single entry
-    holding the encrypted top-50 brain events for this node.
-
-    Returns an empty list when:
-      - The local store has no events yet (fresh install) — nothing to push.
-      - Encryption key is unset — we never push plaintext.
-      - The local store import fails — degrade silently.
-
-    The blob shape mirrors `routes.brain._try_local_store_brain` so the cloud
-    read path can hand the decrypted dict straight to the existing dashboard
-    JS without translation.
-    """
-    enc_key = config.get("encryption_key")
-    if not enc_key:
+    """Push recent Brain events once per fingerprint, mode or refresh interval."""
+    global _e2e_transition
+    if not config.get("encryption_key") and _e2e_encryption_enabled(config):
         return []
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
@@ -10721,7 +10755,7 @@ def _build_brain_cache_pushes(config: dict) -> list:
     except Exception:
         fp = None
     _now = time.time()
-    if (fp is not None and fp == _brain_push_state.get("fingerprint")
+    if (not _e2e_transition and fp is not None and fp == _brain_push_state.get("fingerprint")
             and (_now - float(_brain_push_state.get("ts") or 0)) < BRAIN_PUSH_MIN_INTERVAL_SEC):
         return []
     payload = {
@@ -10731,25 +10765,24 @@ def _build_brain_cache_pushes(config: dict) -> list:
         "_shape":  "brain_history",
     }
     try:
-        blob = encrypt_payload(payload, enc_key)
+        sealed = _seal_cache_push(payload, config)
     except Exception:
         return []
     # Pending until the heartbeat that carries it returns 2xx (see
     # _commit_cache_push_gates): a build the cloud never received must not
     # silence the next one.
     _brain_push_state["pending"] = (fp, _now)
+    _e2e_transition = False
     owner_hash = _owner_hash_for_token(api_key)
     return [{
         "key":    f"brain:{owner_hash}:{node_id}:recent",
         "ttl_s":  BRAIN_CACHE_TTL_SEC,
-        "blob":   blob,
+        **sealed,
     }]
 
 
 # ── Memory files cache push (epic #1032 — Memory tab fix) ───────────────────
-# The cloud Memory tab in Node Detail reads from a cache key populated here.
-# Same heartbeat-piggyback envelope as the Brain cache push: encrypted blob
-# under ``memory:{owner_hash}:{node_id}:files`` with the user's E2E key.
+# The Memory tab reads memory:{owner_hash}:{node_id}:files.
 # Cloud read path: ``routes/cloud.py:cloud_memory_files``.
 
 MEMORY_CACHE_TTL_SEC = 21600       # 6h — matches Brain TTL; files change slowly
@@ -10871,25 +10904,8 @@ def _memory_rows_by_runtime(store) -> list:
 
 
 def _build_memory_cache_pushes(config: dict) -> list:
-    """Heartbeat cache_push entry holding the encrypted memory-file snapshot.
-
-    Returns ``[]`` when:
-      - No encryption key (we never push plaintext).
-      - Local store unimportable / empty memory_blobs table.
-
-    Decrypted payload shape mirrors what the cloud dashboard JS reads in
-    ``_renderIDE`` / ``_selectFile`` (see clawmetry-cloud/dashboard.py
-    ``_cloudLoadMemory``):
-
-        {
-          "memory_state":   {"files": [{"name": <path>, "size": <bytes>}, ...]},
-          "memory_content": [{"path": <path>, "content": <utf8 str>}, ...]
-        }
-
-    The browser holds the key; cloud only ever stores ciphertext.
-    """
-    enc_key = config.get("encryption_key")
-    if not enc_key:
+    """Push the memory file index and bounded file contents for the cloud IDE."""
+    if not config.get("encryption_key") and _e2e_encryption_enabled(config):
         return []
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
@@ -11028,7 +11044,7 @@ def _build_memory_cache_pushes(config: dict) -> list:
         "_content_dropped": dropped,
     }
     try:
-        blob = encrypt_payload(payload, enc_key)
+        sealed = _seal_cache_push(payload, config)
     except Exception:
         return []
     # Only arm the gate once we have a blob to hand back — a failed encode
@@ -11040,7 +11056,7 @@ def _build_memory_cache_pushes(config: dict) -> list:
     return [{
         "key":    f"memory:{owner_hash}:{node_id}:files",
         "ttl_s":  MEMORY_CACHE_TTL_SEC,
-        "blob":   blob,
+        **sealed,
     }]
 
 
@@ -11061,27 +11077,8 @@ CRONS_CACHE_LIMIT = 500
 
 
 def _build_crons_cache_pushes(config: dict) -> list:
-    """Heartbeat cache_push entry with the encrypted cron job list.
-
-    Returns ``[]`` when:
-      - No encryption key (we never push plaintext).
-      - Local store unimportable / no crons rows yet (fresh install with
-        zero crons — cloud read returns ``cache_pending`` and the JS
-        renders the "no crons scheduled yet" empty state).
-
-    Payload shape mirrors what ``routes/crons.py:_try_local_store_crons``
-    returns (modulo cost attribution, which lives in the gateway-fetch
-    path only), so the cloud-side decrypt can hand the dict straight to
-    the dashboard JS that already renders ``snap.cronJobs``:
-
-        {"jobs": [{id, name, schedule, enabled, createdAtMs,
-                   state: {lastRunAtMs, lastStatus, nextRunAtMs, ...}},
-                  ...],
-         "_source": "local_store",
-         "_shape":  "crons_list"}
-    """
-    enc_key = config.get("encryption_key")
-    if not enc_key:
+    """Push the cron job list in the dashboard cronJobs format."""
+    if not config.get("encryption_key") and _e2e_encryption_enabled(config):
         return []
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
@@ -11169,14 +11166,14 @@ def _build_crons_cache_pushes(config: dict) -> list:
         "_shape":  "crons_list",
     }
     try:
-        blob = encrypt_payload(payload, enc_key)
+        sealed = _seal_cache_push(payload, config)
     except Exception:
         return []
     owner_hash = _owner_hash_for_token(api_key)
     return [{
         "key":    f"crons:{owner_hash}:{node_id}",
         "ttl_s":  CRONS_CACHE_TTL_SEC,
-        "blob":   blob,
+        **sealed,
     }]
 
 
@@ -11256,29 +11253,8 @@ def _remote_prompts_enabled(config: dict) -> bool:
 
 
 def _build_channel_config_status_cache_pushes(config: dict) -> list:
-    """Build the heartbeat cache_push entries for channel adapter status.
-
-    Returns ``[]`` when:
-      - No encryption key configured (status fields are non-secret BUT we
-        encrypt by convention so the cloud cache contract is uniform —
-        every cache_push blob is ciphertext).
-      - The local store has no channel_config rows yet.
-      - The local_store import fails.
-
-    Single entry shape:
-        {
-          key:   "channels:{owner_hash}:status",
-          ttl_s: 3600,
-          blob:  encrypt_payload({channels: [...], _source: "local_store",
-                                   _shape: "channel_config_status"}, key),
-        }
-
-    The ``channels`` payload is a list of per-provider status dicts —
-    NEVER the encrypted config blob. Plaintext tokens NEVER traverse the
-    wire, even encrypted, on this key.
-    """
-    enc_key = config.get("encryption_key")
-    if not enc_key:
+    """Push channel status only. Never include configuration tokens."""
+    if not config.get("encryption_key") and _e2e_encryption_enabled(config):
         return []
     api_key = config.get("api_key", "")
     node_id = config.get("node_id", "")
@@ -11312,14 +11288,14 @@ def _build_channel_config_status_cache_pushes(config: dict) -> list:
         "_shape":   "channel_config_status",
     }
     try:
-        blob = encrypt_payload(payload, enc_key)
+        sealed = _seal_cache_push(payload, config)
     except Exception:
         return []
     owner_hash = _owner_hash_for_token(api_key)
     return [{
         "key":   f"channels:{owner_hash}:status",
         "ttl_s": CHANNEL_STATUS_CACHE_TTL_SEC,
-        "blob":  blob,
+        **sealed,
     }]
 
 
@@ -11341,20 +11317,8 @@ ALERT_RULES_CACHE_LIMIT = 500
 
 
 def _build_alert_rules_cache_pushes(config: dict) -> list:
-    """Return the heartbeat `cache_pushes` array for alert rules — currently
-    a single entry holding the full enabled+disabled rule list owned by this
-    cm_ token.
-
-    Returns an empty list when:
-      - The local store has no alert rules yet (no cloud has authored any).
-      - Encryption key is unset — we never push plaintext.
-      - The local store import fails — degrade silently.
-
-    The blob shape mirrors `/api/alerts/rules` so the cloud read path can
-    hand the decrypted dict straight to the existing dashboard JS.
-    """
-    enc_key = config.get("encryption_key")
-    if not enc_key:
+    """Push enabled and disabled alert rules owned by this token."""
+    if not config.get("encryption_key") and _e2e_encryption_enabled(config):
         return []
     api_key = config.get("api_key", "")
     if not api_key:
@@ -11385,13 +11349,13 @@ def _build_alert_rules_cache_pushes(config: dict) -> list:
         "_shape":  "alert_rules",
     }
     try:
-        blob = encrypt_payload(payload, enc_key)
+        sealed = _seal_cache_push(payload, config)
     except Exception:
         return []
     return [{
         "key":    f"alerts:{owner_hash}:rules",
         "ttl_s":  ALERT_RULES_CACHE_TTL_SEC,
-        "blob":   blob,
+        **sealed,
     }]
 
 
@@ -12752,20 +12716,8 @@ APPROVALS_CACHE_LIMIT = 200
 
 
 def _build_approvals_cache_pushes(config: dict) -> list:
-    """Return the heartbeat `cache_pushes` array for pending approvals —
-    a single entry holding the current pending queue owned by this cm_ token.
-
-    Returns an empty list when:
-      - The local store has no pending approvals (the cloud inbox correctly
-        renders empty in that case — no push needed).
-      - Encryption key is unset — we never push plaintext.
-      - The local store import fails — degrade silently.
-
-    The blob shape mirrors `/api/cloud/approvals` (cloud-side list endpoint)
-    so the cloud read path can return the decrypted dict straight to the
-    dashboard JS without translation."""
-    enc_key = config.get("encryption_key")
-    if not enc_key:
+    """Push pending approvals owned by this token."""
+    if not config.get("encryption_key") and _e2e_encryption_enabled(config):
         return []
     api_key = config.get("api_key", "")
     if not api_key:
@@ -12793,13 +12745,13 @@ def _build_approvals_cache_pushes(config: dict) -> list:
         "_shape":    "approvals_queue",
     }
     try:
-        blob = encrypt_payload(payload, enc_key)
+        sealed = _seal_cache_push(payload, config)
     except Exception:
         return []
     return [{
         "key":    f"approvals:{owner_hash}:queue",
         "ttl_s":  APPROVALS_CACHE_TTL_SEC,
-        "blob":   blob,
+        **sealed,
     }]
 
 
@@ -12837,15 +12789,8 @@ CRON_RUNS_LIMIT_PER_JOB = 20    # most-recent runs included per job
 
 
 def _build_cron_runs_cache_pushes(config: dict) -> list:
-    """Return heartbeat ``cache_pushes`` entries for cron-run history.
-
-    One entry per distinct ``job_id`` found in the local store, keyed as
-    ``cron_runs:{owner_hash}:{node_id}:{job_id}``.  Returns an empty list
-    when encryption key is absent, the local store is unavailable, or no
-    cron runs have been ingested yet.
-    """
-    enc_key = config.get("encryption_key")
-    if not enc_key:
+    """Push one cache entry per job with local cron history."""
+    if not config.get("encryption_key") and _e2e_encryption_enabled(config):
         return []
     api_key = config.get("api_key", "")
     if not api_key:
@@ -12886,40 +12831,26 @@ def _build_cron_runs_cache_pushes(config: dict) -> list:
             "_shape":  "cron_runs",
         }
         try:
-            blob = encrypt_payload(payload, enc_key)
+            sealed = _seal_cache_push(payload, config)
         except Exception:
             continue
         pushes.append({
             "key":   f"cron_runs:{owner_hash}:{node_id}:{jid}",
             "ttl_s": CRON_RUNS_CACHE_TTL_SEC,
-            "blob":  blob,
+            **sealed,
         })
     return pushes
 
 
 # ── Query Spine P4 (#2990): per-method q/1 proactive cache push ───────────────
-# Pushes each no-required-arg live q/1 shape as its own keyed cache entry
-# alongside the monolith snapshot. Plaintext-classed shapes are stored as
-# base64url-encoded JSON (no encryption needed); e2e-classed shapes use
-# AES-256-GCM (only when enc_key is present). Gated by
-# CLAWMETRY_QUERY_CACHE_PUSH env var — default off for the first release.
+# Public shapes use base64url JSON. Content shapes follow the node setting.
 Q1_PUSH_CACHE_TTL_SEC = 300   # 5 min — aggregate rollups update every ~60s
 _Q1_PUSH_DEBOUNCE_SEC = 60    # at most one push per shape per heartbeat window
 _Q1_LAST_PUSH: dict = {}      # {shape: float} last-push unix timestamp
 
 
 def _build_q1_cache_pushes(config: dict) -> list:
-    """Return cache_push entries for all no-required-arg live q/1 shapes.
-
-    Plaintext-classed methods (aggregates, health, runtimes, models) are stored
-    as base64url JSON — the cloud can read them without a decryption key.
-    E2e-classed methods (rollup_sessions) are AES-256-GCM encrypted and are
-    skipped when no encryption key is configured.
-
-    The CI guard in ``tests/test_sync_q1_cache_pushes.py`` asserts that no
-    e2e-classed method is ever pushed without an encryption key (enforcing the
-    trust-class contract declared in ``clawmetry/query_contract.py``).
-    """
+    """Push live q/1 shapes with no required arguments."""
     if not os.environ.get("CLAWMETRY_QUERY_CACHE_PUSH", "").lower() in (
         "1", "true", "yes"
     ):
@@ -12960,20 +12891,20 @@ def _build_q1_cache_pushes(config: dict) -> list:
         if now - _Q1_LAST_PUSH.get(shape, 0) < _Q1_PUSH_DEBOUNCE_SEC:
             continue
         is_e2e = spec["trust"] == TRUST_E2E
-        if is_e2e and not enc_key:
-            continue  # hard guard: never push e2e content without encryption
+        if is_e2e and not enc_key and _e2e_encryption_enabled(config):
+            continue
         try:
             payload = _local_dispatch(shape, {})
             if is_e2e:
-                blob = encrypt_payload(payload, enc_key)
+                sealed = _seal_cache_push(payload, config)
             else:
-                blob = base64.urlsafe_b64encode(
+                sealed = {"blob": base64.urlsafe_b64encode(
                     json.dumps(payload, default=str).encode()
-                ).rstrip(b"=").decode()
+                ).rstrip(b"=").decode()}
             pushes.append({
                 "key":   f"q1:{shape}:{owner_hash}:{node_id}",
                 "ttl_s": Q1_PUSH_CACHE_TTL_SEC,
-                "blob":  blob,
+                **sealed,
             })
             _Q1_LAST_PUSH[shape] = now
         except Exception as _e:
@@ -13095,7 +13026,8 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
             qid = q.get("id")
             cache_key = q.get("cache_key")
             args = q.get("args") or {}
-            if not enc_key:
+            plain = not _e2e_encryption_enabled(config)
+            if not plain and not enc_key:
                 log.debug("pending_query %s: no encryption key; skipping", qid)
                 continue
             # When this pending_query targets the Brain cache key
@@ -13164,20 +13096,20 @@ def _dispatch_pending_queries(config: dict, pending: list) -> None:
             else:
                 payload = _local_dispatch(shape, args)
             # History has a versioned cross-runtime normalization contract.
-            if shape == "application_history":
+            if not plain and shape == "application_history":
                 from clawmetry.history_protocol import result_key
                 response_key = result_key(enc_key)
-            elif shape == "quality_review":
+            elif not plain and shape == "quality_review":
                 from clawmetry.quality_protocol import result_key as _quality_result_key
                 response_key = _quality_result_key(enc_key, node_id)
             else:
                 response_key = enc_key
-            blob = encrypt_payload(payload, response_key)
+            result = {"plain": payload} if plain else {"blob": encrypt_payload(payload, response_key)}
             _post("/ingest/cache", {
                 "node_id": node_id,
                 "id": qid,
                 "cache_key": cache_key,
-                "blob": blob,
+                **result,
                 "shape": shape,
                 "args_hash": _canonical_args_hash(args),
                 **({"quality_lease": {key: payload["quality_binding"][key] for key in
@@ -14862,6 +14794,8 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
     _record_sync_progress("session_metadata", 0)
     api_key = config["api_key"]
     node_id = config["node_id"]
+    plain = not _e2e_encryption_enabled(config)
+    session_key = None if plain else config.get("encryption_key")
     if state is None:
         state = {}
     last_mtimes: dict = state.setdefault("session_mtimes", {})
@@ -14975,7 +14909,7 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
             pending_mtimes.clear()
             # Trail: sealed intent + plaintext commit/PR counts.
             try:
-                _trail_decorate_cloud_session_rows(rows, config.get("encryption_key"))
+                _trail_decorate_cloud_session_rows(rows, session_key)
             except Exception as _e:
                 log.debug("trail decoration skipped (non-fatal): %s", _e)
             _post("/ingest/sessions", {"node_id": node_id, "sessions": rows}, api_key)
@@ -15113,7 +15047,7 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                 _sm = _sid_to_meta.get(sid, {})
                 _dn_full = label or _sm.get("subject") or _sk or sid[:8]
                 _dn, _dn_blob = split_session_title(
-                    _dn_full, config.get("encryption_key"), _sk or sid[:8]
+                    _dn_full, session_key, _dn_full if plain else _sk or sid[:8]
                 )
                 # OpenClaw is the one runtime that emits a REAL end signal:
                 # the transcript's ``type=="session"`` frame carries
@@ -16899,6 +16833,8 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
     store = local_store.get_store()
     total_events = 0
     cloud_session_rows: list = []
+    plain = not _e2e_encryption_enabled(config)
+    session_key = None if plain else config.get("encryption_key")
 
     # Claude Code sessions that OpenClaw SPAWNED are already ingested under the
     # OpenClaw session UUID by sync_openclaw_claude_sessions_via_index. Skip them
@@ -17291,13 +17227,9 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                 # shows it (top-level sessions only; children ride the
                 # snapshot subagents[] slice instead).
                 if not _is_child:
-                    # SECURITY (2026-08-24 review, finding 4): `_ftitle` is
-                    # derived from the session's first real user prompt, so it
-                    # is content and must not ride in the server-parsed row.
-                    # The readable title goes in an encrypted companion field;
-                    # the cleartext row falls back to the session id.
+                    # Only an explicit plaintext setting allows a prompt-derived label.
                     _t_clear, _t_blob = split_session_title(
-                        _ftitle, config.get("encryption_key"), s.id
+                        _ftitle, session_key, (_ftitle or s.id) if plain else s.id
                     )
                     cloud_session_rows.append({
                     "agent_type": "openclaw",
@@ -17474,7 +17406,7 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
         # as ``title_blob``.
         try:
             _trail_decorate_cloud_session_rows(
-                cloud_session_rows, config.get("encryption_key"))
+                cloud_session_rows, session_key)
         except Exception as _e:
             log.debug("trail decoration skipped (non-fatal): %s", _e)
         try:
@@ -25028,7 +24960,7 @@ def _snapshot_dlq_payload(payload: dict) -> dict:
 
 
 def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
-    """Push system info + subagent data as encrypted snapshot.
+    """Push system info + subagent data in the current upload mode.
 
     Skipped when sync is paused (expired trial), or when the user has opted
     out of cloud entirely (#1937, local-only mode) -- snapshot construction
@@ -25047,7 +24979,7 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
     api_key = config["api_key"]
     enc_key = config.get("encryption_key")
     node_id = config["node_id"]
-    if not enc_key:
+    if not enc_key and _e2e_encryption_enabled(config):
         return 0
 
     # System info
@@ -26241,18 +26173,12 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
     except Exception as _e:
         log.debug("local_store: snapshot/subagent write-through failed: %s", _e)
 
-    # Split encryption from POST so the two failure modes have distinct
-    # diagnostics + dispositions (sibling of #1601 / PR #1624).
-    #   - Encryption failure → park in sync_dlq (corrupt/rotated key, payload
-    #     containing non-JSON-serialisable bytes, missing cryptography wheel).
-    #     The next sync tick's _dlq_replay picks it up automatically — the
-    #     drainer is kind-agnostic and uses each row's stored endpoint.
-    #   - POST failure → existing log.warning + drop. Lower severity than the
-    #     session-batch path because the snapshot is re-emitted every cycle
-    #     (no cumulative loss); cloud catches up on the next heartbeat.
-    blob: str | None = None
+    # Recheck after collection. Only encryption failures go to the snapshot DLQ.
+    plain = not _e2e_encryption_enabled(config)
+    if not plain and not enc_key:
+        return 0
     try:
-        blob = encrypt_payload(payload, enc_key)
+        blob = None if plain else encrypt_payload(payload, enc_key)
     except Exception as _enc_e:
         try:
             _dlq_enqueue_encryption_failure(
@@ -26279,6 +26205,7 @@ def sync_system_snapshot(config: dict, state: dict, paths: dict) -> int:
     try:
         _post(
             "/ingest/system-snapshot",
+            {"node_id": node_id, "encrypted": False, "snapshot": payload} if plain else
             {"node_id": node_id, "encrypted": True, "blob": blob},
             api_key,
         )
