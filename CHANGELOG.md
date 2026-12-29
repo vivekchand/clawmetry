@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Show measured activity on the dashboard (#7263)
+
+- Generic advice and empty messages made it harder to find activity. Overview now hides the summary when it has no data. Quality keeps the review score when the queue is empty.
+- Removed the Overview playbook, the Harness introduction and the hosted Security and Compliance notes. Harness still shows repository readiness.
+- Verified the rendered dashboard, the route map, empty and populated views, and the local Compliance controls.
+
 ### Fleet node endpoints now require authentication (#7238)
 
 - Security fix: the fleet node endpoints (/api/nodes*) now require authentication; previously they could be reached without credentials when no fleet key was configured (CWE-306). Local loopback dashboard access is unchanged.
