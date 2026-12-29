@@ -5057,7 +5057,7 @@ function _renderOverviewHero() {
       + '<span style="font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--text-muted);">' + t('overview.hero_eyebrow', null, 'Your agent') + '</span>'
     + '</div>'
     + '<div style="font-family:Georgia,\'Times New Roman\',serif;font-size:32px;line-height:1.15;font-weight:600;color:var(--text-primary);margin:10px 0 4px;">'
-      + headline + '</div>' : '')
+      + escHtml(headline) + '</div>' : '')
     // When the named rows render they ARE the story; a second "last thing it
     // did" line underneath just competes with them.
     + (_liveRows || !lastLine
