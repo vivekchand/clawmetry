@@ -110,28 +110,50 @@ CONTENT_ENDPOINTS = (
 )
 
 
-@pytest.mark.parametrize("endpoint", CONTENT_ENDPOINTS)
-def test_no_content_endpoint_has_a_plaintext_post(endpoint):
-    """No call site may POST a content endpoint outside the AES-GCM envelope.
-
-    Reads the source rather than exercising each daemon path, because the
-    thing being guarded is the *shape* — ``if enc_key: blob else: payload`` —
-    and a new one can be added anywhere in an 20k-line module.
-    """
+def _plaintext_post_spans(endpoint):
+    """Yield the call head and enclosing top-level function for each candidate."""
     path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "clawmetry",
         "sync.py",
     )
-    src = open(path, encoding="utf-8").read()
-    for chunk in src.split('_post(')[1:]:
-        head = chunk[:400]
-        if endpoint not in head:
+    with open(path, encoding="utf-8") as source:
+        src = "\n" + source.read()
+    for post in re.finditer(r"_post\(", src):
+        head = src[post.end():post.end() + 400].split("_post(", 1)[0]
+        if endpoint not in head or '"encrypted": True' in head or '"blob"' in head:
             continue
-        assert '"encrypted": True' in head or '"blob"' in head, (
+        start = src.rfind("\ndef ", 0, post.start())
+        end = src.find("\ndef ", post.end())
+        span = src[start:end if end != -1 else None] if start != -1 else ""
+        yield head, span
+
+
+@pytest.mark.parametrize("endpoint", CONTENT_ENDPOINTS)
+def test_no_content_endpoint_has_a_plaintext_post(endpoint):
+    """E2E encryption is on by default. Only the account owner can opt out
+    for a node in cloud settings after confirming with an emailed OTP.
+    Every plaintext content post must be gated by _e2e_encryption_enabled.
+    The exception list is closed and checked separately.
+    """
+    for head, span in _plaintext_post_spans(endpoint):
+        plain_selects_body = re.search(
+            r"^ +plain = not _e2e_encryption_enabled\(.*?^ +if not plain:\s+body =",
+            span, re.MULTILINE | re.DOTALL,
+        )
+        assert "_e2e_encryption_enabled(" in span and (
+            '"encrypted": False' in span or plain_selects_body
+        ), (
             f"a _post() to {endpoint} does not carry an encrypted blob:\n"
             f"{head[:300]}"
         )
+
+
+def test_plaintext_content_post_exceptions():
+    exceptions = {
+        endpoint for endpoint in CONTENT_ENDPOINTS if any(_plaintext_post_spans(endpoint))
+    }
+    assert exceptions == {"/ingest/events", "/ingest/logs", "/ingest/stream"}
 
 
 def test_the_no_key_rule_is_logged_once_per_endpoint():

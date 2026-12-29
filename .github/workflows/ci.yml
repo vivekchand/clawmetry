@@ -1651,6 +1651,14 @@ jobs:
           CI: "true"
         run: python3 -m pytest tests/test_answer_window_heartbeat.py -q
 
+      # The per-node cloud encryption setting arrives on the heartbeat
+      # response; these pin the fail-closed mirror, the node binding and
+      # the plaintext upload bodies for nodes whose owner disabled E2E.
+      - name: E2E cloud encryption setting
+        env:
+          CI: "true"
+        run: python3 -m pytest tests/test_e2e_cloud_setting.py -q
+
       # A hook-parked request is stamped ...Z (UTC); _seconds_since must not
       # read it as local wall-clock (2026-09-11: a 4-minute-old question
       # showed "waiting 2h 2m" on a CEST machine).
