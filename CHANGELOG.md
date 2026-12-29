@@ -1,5 +1,10 @@
 ## Unreleased
 
+### Per-node encryption toggle: owners can turn off E2E encryption per node (#7270)
+
+- Cloud Settings now has a per-node encryption switch. Changing it in either direction requires a code emailed to the account owner. Nodes with encryption off sync in plaintext and open in the dashboard without the secret key, and carry an UNENCRYPTED badge.
+- The daemon learns the setting from the cloud heartbeat and applies it to sessions, events, snapshots, cache pushes and logs. Encryption stays on unless the owner turns it off for that node; content already synced stays encrypted until it re-syncs.
+
 ### Scan tool calls and results together in session transcripts (#7266)
 
 - Raw tool data took up space and made commands hard to find. Adjacent calls and matching results now share a compact block. Expand a row to see the raw data or more output.
