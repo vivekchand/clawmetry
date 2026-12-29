@@ -4470,8 +4470,7 @@ def _flush_session_batch(
         return
     try:
         if plain:
-            _post("/ingest/events", {"node_id": node_id, "encrypted": False,
-                                     "events": payload["events"]}, api_key)
+            _post("/ingest/events", {**payload, "encrypted": False}, api_key)
         elif blob is not None:
             _post(
                 "/ingest/events",
@@ -7281,8 +7280,6 @@ def sync_logs(config: dict, state: dict, paths: dict) -> int:
     if not _sync_allowed():
         return 0
     log_dir = paths["log_dir"]
-    api_key = config["api_key"]
-    enc_key = config.get("encryption_key")
     node_id = config["node_id"]
     offsets: dict = state.setdefault("last_log_offsets", {})
     total = 0
@@ -7363,13 +7360,13 @@ def sync_logs(config: dict, state: dict, paths: dict) -> int:
                             _le,
                         )
                     if len(entries) >= BATCH_SIZE:
-                        _flush_log_batch(entries, fname, api_key, enc_key, node_id)
+                        _flush_log_batch(entries, fname, config)
                         total += len(entries)
                         entries = []
                 offsets[fname] = f.tell()
 
             if entries:
-                _flush_log_batch(entries, fname, api_key, enc_key, node_id)
+                _flush_log_batch(entries, fname, config)
                 total += len(entries)
 
         except Exception as e:
@@ -7631,21 +7628,17 @@ def sync_numbat_events(config: dict, state: dict, paths: dict) -> int:
     return ingested
 
 
-def _flush_log_batch(
-    entries: list, fname: str, api_key: str, enc_key: str | None, node_id: str
-) -> None:
-    payload = {"log_file": fname, "node_id": node_id, "lines": entries}
-    if not content_egress_permitted(enc_key, "/ingest/logs"):
-        return
-    _post(
-        "/ingest/logs",
-        {
-            "node_id": node_id,
-            "encrypted": True,
-            "blob": encrypt_payload(payload, enc_key),
-        },
-        api_key,
-    )
+def _flush_log_batch(entries: list, fname: str, config: dict) -> None:
+    node_id = config["node_id"]
+    if _e2e_encryption_enabled(config):
+        enc_key = config.get("encryption_key")
+        if not content_egress_permitted(enc_key, "/ingest/logs"):
+            return
+        payload = {"log_file": fname, "node_id": node_id, "lines": entries}
+        body = {"node_id": node_id, "encrypted": True, "blob": encrypt_payload(payload, enc_key)}
+    else:
+        body = {"node_id": node_id, "encrypted": False, "lines": entries}
+    _post("/ingest/logs", body, config["api_key"])
 
 
 # ── Heartbeat ─────────────────────────────────────────────────────────────────
@@ -26227,6 +26220,7 @@ def start_log_streamer(config: dict, paths: dict) -> threading.Thread:
     # to POST them as plain JSON every few seconds even on a node with a key
     # configured. They now travel inside the same AES-GCM envelope as every
     # other content upload, and a keyless node streams nothing.
+    # Only an explicit E2E opt-out permits plaintext streaming, with or without a key.
     enc_key = config.get("encryption_key")
     log_dir = paths.get("log_dir", "")
 
@@ -26295,19 +26289,17 @@ def start_log_streamer(config: dict, paths: dict) -> threading.Thread:
                 # Push batch every STREAM_INTERVAL seconds
                 now = time.time()
                 if batch and (now - last_push >= STREAM_INTERVAL or len(batch) >= 50):
-                    if content_egress_permitted(enc_key, "/ingest/stream"):
+                    plain = not _e2e_encryption_enabled(config)
+                    if plain or content_egress_permitted(enc_key, "/ingest/stream"):
                         try:
-                            _post(
-                                "/ingest/stream",
-                                {
+                            body = {"node_id": node_id, "lines": batch}
+                            if not plain:
+                                body = {
                                     "node_id": node_id,
                                     "encrypted": True,
-                                    "blob": encrypt_payload(
-                                        {"node_id": node_id, "lines": batch}, enc_key
-                                    ),
-                                },
-                                api_key,
-                            )
+                                    "blob": encrypt_payload(body, enc_key),
+                                }
+                            _post("/ingest/stream", body, api_key)
                         except Exception as e:
                             log.debug(f"Stream push error: {e}")
                     batch = []

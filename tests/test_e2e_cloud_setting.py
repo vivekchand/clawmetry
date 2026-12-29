@@ -108,22 +108,76 @@ def test_brain_refreshes_unchanged_events_once_per_transition(node, monkeypatch)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_events(node, monkeypatch, enabled):
+@pytest.mark.parametrize("subagent_id", [None, "child"])
+def test_events(node, monkeypatch, enabled, subagent_id):
     sync, config = node
     monkeypatch.setattr(sync, "_local_ingest_session_batch", Mock())
     sync._mirror_heartbeat_e2e({"e2e_enabled": enabled}, config)
     events = [{"id": "one"}]
     key = config["encryption_key"]
-    sync._flush_session_batch(events, "file", "test", key, "n", "child")
+    sync._flush_session_batch(events, "file", "test", key, "n", subagent_id)
     path, body, _ = sync._post.call_args.args
     assert path == "/ingest/events"
+    expected = {"events": events, "node_id": "n", "session_file": "file"}
+    if subagent_id:
+        expected["subagent_id"] = subagent_id
     if enabled:
         assert body["encrypted"] is True and "events" not in body
-        assert sync.decrypt_payload(body["blob"], key) == {
-            "events": events, "node_id": "n", "session_file": "file", "subagent_id": "child",
-        }
+        assert sync.decrypt_payload(body["blob"], key) == expected
     else:
-        assert body == {"node_id": "n", "encrypted": False, "events": events}
+        assert body == {**expected, "encrypted": False}
+
+
+def _stream_one_line(sync, config, tmp_path, monkeypatch):
+    class StopStream(BaseException):
+        pass
+
+    # Run the worker synchronously. Append after its initial seek to EOF.
+    path = tmp_path / "agent.log"
+    path.touch()
+
+    def on_sleep(_delay):
+        if path.stat().st_size:
+            raise StopStream
+        with path.open("a") as log:
+            log.write("hello\n")
+
+    monkeypatch.setattr(sync.threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr(sync, "STREAM_INTERVAL", 0)
+    monkeypatch.setattr(sync.time, "sleep", on_sleep)
+    worker = sync.start_log_streamer(config, {"log_dir": str(tmp_path)})
+    with pytest.raises(StopStream):
+        worker.run()
+
+
+@pytest.mark.parametrize("endpoint", ["/ingest/stream", "/ingest/logs"])
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("has_key", [True, False])
+def test_log_upload(node, tmp_path, monkeypatch, endpoint, enabled, has_key):
+    sync, config = node
+    if not has_key:
+        config.pop("encryption_key")
+    sync._mirror_heartbeat_e2e({"e2e_enabled": enabled}, config)
+    monkeypatch.setattr(sync, "encrypt_payload", Mock(return_value="sealed"))
+    monkeypatch.setattr(sync, "_NO_KEY_REFUSALS", {})
+    if endpoint == "/ingest/stream":
+        _stream_one_line(sync, config, tmp_path, monkeypatch)
+        payload = plain = {"node_id": "n", "lines": ["hello"]}
+    else:
+        entries = [{"message": "hello"}]
+        sync._flush_log_batch(entries, "agent.log", config)
+        payload = {"node_id": "n", "lines": entries, "log_file": "agent.log"}
+        plain = {"node_id": "n", "lines": entries, "encrypted": False}
+    if not enabled:
+        sync.encrypt_payload.assert_not_called()
+        sync._post.assert_called_once_with(endpoint, plain, "test")
+    elif has_key:
+        sync.encrypt_payload.assert_called_once_with(payload, config["encryption_key"])
+        body = {"node_id": "n", "encrypted": True, "blob": "sealed"}
+        sync._post.assert_called_once_with(endpoint, body, "test")
+    else:
+        sync.encrypt_payload.assert_not_called()
+        sync._post.assert_not_called()
 
 
 def test_plain_event_post_failure(node, monkeypatch):
