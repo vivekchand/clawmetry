@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Scan tool calls and results together in session transcripts (#7266)
+
+- Raw tool data took up space and made commands hard to find. Adjacent calls and matching results now share a compact block. Expand a row to see the raw data or more output.
+- The session header now shows key details and actions in one bar. It omits the list of missing facts. The Cost view still explains published rates.
+- Verified tool grouping, expansion controls and header layout in desktop and mobile browser views.
+
 ### Show measured activity on the dashboard (#7263)
 
 - Generic advice and empty messages made it harder to find activity. Overview now hides the summary when it has no data. Quality keeps the review score when the queue is empty.
