@@ -43,7 +43,7 @@ jobs:
       - name: Install locked test dependencies
         run: pip install --require-hashes -r .github/requirements/ci-api-tests.txt
       - name: Verify mandatory masking and local restoration
-        run: python -m pytest tests/test_assessment_privacy.py tests/test_redaction_pii.py tests/test_session_content_redaction.py tests/test_empty_heartbeat_contract.py tests/test_e2e_cloud_setting.py tests/test_device_pairing_privacy.py tests/test_aggregate_token_capacity.py -q --tb=short
+        run: python -m pytest tests/test_assessment_privacy.py tests/test_redaction_pii.py tests/test_session_content_redaction.py tests/test_empty_heartbeat_contract.py tests/test_device_pairing_privacy.py tests/test_aggregate_token_capacity.py -q --tb=short
 
   # The v2 React bundle is built from source into the published wheel, but
   # until this job existed that build ran ONLY in publish.yml and
@@ -1650,6 +1650,14 @@ jobs:
         env:
           CI: "true"
         run: python3 -m pytest tests/test_answer_window_heartbeat.py -q
+
+      # The per-node cloud encryption setting arrives on the heartbeat
+      # response; these pin the fail-closed mirror, the node binding and
+      # the plaintext upload bodies for nodes whose owner disabled E2E.
+      - name: E2E cloud encryption setting
+        env:
+          CI: "true"
+        run: python3 -m pytest tests/test_e2e_cloud_setting.py -q
 
       # A hook-parked request is stamped ...Z (UTC); _seconds_since must not
       # read it as local wall-clock (2026-09-11: a 4-minute-old question
