@@ -533,13 +533,23 @@
     "roll-up this block now clears. The two copies share a mechanism rather than a",
     "release cadence, so this is reported there rather than cross-pushed; the fix",
     "there is an overrides block like this one, not another lockfile refresh,",
-    "because a refresh is what it already did."
+    "because a refresh is what it already did.",
+    "",
+    "WHAT THIS MOVES (2026-12-30). The tar override moves 8.1.6 -> 8.1.12 for",
+    "GHSA-4fq2-59rh-c7cw (moderate: node-tar creates a symlink pointing outside",
+    "the extraction directory; introduced 8.0.0, fixed 8.1.9). 8.1.12",
+    "(2026-12-21) is the newest 8.1.x release past this repository's 7-day",
+    "cooldown; 8.2.0 (2026-12-23) is newer but still inside it. Same major line,",
+    "Verification is the CI OSV ratchet over this lockfile: the OSV record",
+    "for the advisory lists 8.1.9 as the fixed version, and this pin is above",
+    "it. (A local npm audit could not be run from the authoring sandbox; the",
+    "registry audit endpoint was unreachable from there.)"
   ],
   "dependencies": {
     "openclaw": "2026.9.2"
   },
   "overrides": {
-    "tar": "8.1.6",
+    "tar": "8.1.12",
     "undici@8": "8.12.4",
     "ws@8": "8.23.0",
     "brace-expansion@5": "5.0.13",
