@@ -1,4 +1,4 @@
-"""Agent-facing read CLI — `clawmetry sessions|activity|waste|progress|usage|selfevolve`.
+"""Agent-facing read CLI — `clawmetry sessions|activity|waste|progress|usage|selfevolve|report`.
 
 Phase 1 of the Agent CLI (docs/CLI.md): the observability
 surface the UI serves, readable from a terminal by humans, CI, and AI agents
@@ -25,6 +25,7 @@ AGENT_COMMANDS = (
     "progress",
     "usage",
     "selfevolve",
+    "report",
 )
 
 
@@ -42,7 +43,14 @@ def dispatch(argv: list[str]) -> int:
                     'Install the paid ClawMetry extension to use session investigations.',
                     _common.EXIT_ENTITLEMENT)
             return int(result)
-        parser = _common.build_parser()
+        if argv and argv[0] == "report":
+            import argparse
+            from clawmetry.cli_cmds import report
+
+            parser = argparse.ArgumentParser(prog="clawmetry")
+            report.register(parser.add_subparsers(dest="cmd"))
+        else:
+            parser = _common.build_parser()
         args = parser.parse_args(argv)
         handler = getattr(args, "_handler", None)
         if handler is None:  # pragma: no cover - argparse enforces a command

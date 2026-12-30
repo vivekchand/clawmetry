@@ -1,5 +1,9 @@
 ## Unreleased
 
+### Instant report from local logs
+
+- Run `clawmetry report` to see Claude Code and Codex activity and estimated cost on this machine. No account or daemon is necessary.
+
 ### Encryption toggle follow-up: fast propagation, full plaintext re-sync, installer question (#7274)
 
 - The daemon now learns an encryption setting change from every cloud reply, not only the heartbeat, so a change takes effect at the next contact of any kind. When encryption is turned off, the node re-sends its synced content in plaintext (snapshot, session list and titles, memory and brain data), so older content opens without the secret key as well. Turning encryption back on encrypts new uploads; older content is not re-encrypted.
