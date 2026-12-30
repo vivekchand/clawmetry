@@ -32,7 +32,7 @@ To roll back, stop using the command. Keep the evidence and receipt. No store mi
 ## Blueprint
 
 The CLI registers a local command in `cli_cmds`. The standard library module `session_manifest` reads every regular file.
-It rejects links and special files. It checks file identity and size during reads.
+It canonicalises the operator-supplied root. It rejects links and special files at or below the root. It checks file identity and size during reads.
 It writes the digital profile of `clawmetry-session-manifest/v1` with an exclusive create, mode 0600 and fsync.
 SHA-256 covers compact ASCII JSON with sorted keys and one final LF.
 The loader verifies the receipt before decoding and checks the canonical form.
