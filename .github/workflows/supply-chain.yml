@@ -948,13 +948,26 @@ jobs:
       # bandit baseline uses. Prefer fixing the advisory; an override pin in
       # the affected lockfile's package.json is usually the smaller change.
       #
+      # NPM_ADVISORY_BASELINE is 4 (raised 2026-12-30, time-boxed; see the
+      # dated entry below). It returns to 0 when the pins it covers move.
+      #
+      # ENTRY 2026-12-30. npm audit reports 4 advisories in the
+      # setup-openclaw lockfile -- the same disclosure batch as the OSV
+      # ENTRY 2026-12-30 below (the minimatch and tar advisories against
+      # that lockfile, counted by npm across its advisory records). The
+      # fixed versions (minimatch 11.0.25, tar 8.2.1, both 2026-12-25) are
+      # inside this tree's 7-day cooldown, so the pins cannot move yet.
+      # EXIT: on or after 2027-01-02, move the setup-openclaw overrides to
+      # minimatch >= 11.0.25 and tar >= 8.2.1, regenerate the lockfile,
+      # and return BOTH this baseline and OSV_ADVISORY_BASELINE to 0.
+      #
       # Skipped when the scan did not produce a usable report -- red condition
       # 1 already owns that case, and a missing report must not read here as
       # "zero advisories".
       - name: npm advisory ratchet (committed lockfiles)
         if: always()
         env:
-          NPM_ADVISORY_BASELINE: "0"
+          NPM_ADVISORY_BASELINE: "4"
         run: |
           if [ -f audit/npm-audit.failed ]; then
             echo "npm audit produced no usable report; the outage gate above owns this. Skipping ratchet."
