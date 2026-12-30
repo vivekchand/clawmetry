@@ -1023,9 +1023,25 @@ jobs:
       # OSV. Same one-way ratchet as condition 3, over the feed condition 3
       # cannot see.
       #
-      # OSV_ADVISORY_BASELINE is 0. All six committed lockfiles are at zero,
-      # so this condition is closed: the next advisory OSV reports against
-      # any of them is red on the run that finds it.
+      # OSV_ADVISORY_BASELINE is 2 (raised 2026-12-30, time-boxed; see the
+      # dated entry below). It returns to 0 when the two pins it covers move.
+      #
+      # ENTRY 2026-12-30. Two advisories were published against the
+      # setup-openclaw lockfile in one disclosure batch:
+      #   - GHSA-p9q2-3w37-w9wr (MODERATE, minimatch 11.0.10, compile-time
+      #     CPU DoS), fixed in minimatch 11.0.25 (2026-12-25).
+      #   - GHSA-q375-c72j-q2hj (LOW, tar 8.1.12, Windows drive-root bypass
+      #     in Pack), fixed in tar 8.2.1 (2026-12-25).
+      # Both fixes exist, so this is not a "no fix available" baseline. It
+      # is a cooldown baseline: every fixed release is still inside the
+      # 7-day cooldown .github/dependabot.yml holds this repository to,
+      # and adopting a release inside the window a compromised version is
+      # published into is the exact failure that cooldown exists to
+      # prevent. Both fixes age past the cooldown on 2027-01-01. EXIT: on
+      # or after 2027-01-02, move the minimatch override to the newest
+      # cooldown-clean release at or above 11.0.25 and the tar override to
+      # the newest cooldown-clean release at or above 8.2.1, regenerate
+      # the lockfile, and return this baseline to 0 in the same PR.
       #
       # It was 1 for the few hours between the two merges that bracket it.
       # The one was GHSA-25mm-r35j-6hgm, a HIGH advisory against tar 7.5.23
@@ -1049,7 +1065,7 @@ jobs:
       - name: OSV advisory ratchet (committed lockfiles)
         if: always()
         env:
-          OSV_ADVISORY_BASELINE: "0"
+          OSV_ADVISORY_BASELINE: "2"
         run: |
           if [ -f audit/osv.failed ]; then
             echo "the OSV query produced no usable report; the outage gate above owns this. Skipping ratchet."
