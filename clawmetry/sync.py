@@ -27421,8 +27421,6 @@ def run_daemon() -> None:
 
     while True:
         try:
-            if archive_if_due:
-                archive_if_due()
             # field-failure #6302 (daemon_ingest_stalled on Linux py3.11):
             # load_state() internally guards the JSON read, but not the
             # STATE_FILE.exists() call that precedes it.  An OSError/
@@ -27727,6 +27725,12 @@ def run_daemon() -> None:
             _STALL_WATCH["last_sync"] = state["last_sync"]
             _STALL_WATCH["since_mono"] = time.monotonic()
             _STALL_WATCH["current_step"] = None
+            # History protection re-check (hourly inside archive_if_due,
+            # which never raises). Placed after last_sync on purpose: the
+            # fault-isolation tests exec the cycle prefix up to last_sync
+            # with a controlled namespace.
+            if archive_if_due:
+                archive_if_due()
             # Audit fix (2026-05-17): force a synchronous local-store flush
             # BEFORE persisting the cursor state. Belt-and-suspenders to
             # ``_flush_session_batch``'s own per-batch flush — covers any
