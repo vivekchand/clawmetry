@@ -89,11 +89,14 @@ def test_heartbeat_reports_current_mode_and_applies_response(node, monkeypatch):
             "_build_billing_payload", "_collect_activity_counters_today",
         ):
             monkeypatch.setattr(sync, name, Mock(return_value=[]))
+    scans = {"codex": {"status": "healthy"}}
+    monkeypatch.setattr(sync.parser_coverage, "heartbeat", lambda: scans)
     for expected in (True, False, True):
         sync._post.return_value = {"e2e_enabled": not expected}
         assert sync.send_heartbeat(config)
         path, body, _ = sync._post.call_args.args
         assert path == "/ingest/heartbeat"
+        assert body["parser_coverage"] == scans
         assert body["encrypted"] is expected
         assert body["e2e"] is expected
 
@@ -256,6 +259,7 @@ def test_session_label_and_intent(node, tmp_path, monkeypatch, enabled):
     path, body, _ = sync._post.call_args.args
     assert path == "/ingest/sessions"
     row, = body["sessions"]
+    assert row["cost_origin"] == "unknown"
     assert "intent" not in row
     if enabled:
         assert row["display_name"] != "Example title"

@@ -9746,6 +9746,7 @@ def send_heartbeat(config: dict) -> bool:
         # upgrade to observe them". Free lite-detection so the nudge reaches
         # accounts without the clawmetry-pro adapters too.
         "detected_runtimes": _detect_runtimes_for_heartbeat(),
+        "parser_coverage": parser_coverage.heartbeat(),
     }
     try:
         from clawmetry.assistant_relay import capability
@@ -14811,6 +14812,9 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                             continue
                         s["total_tokens"] = max(int(s.get("total_tokens") or 0),
                                                 int(_t.get("tokens") or 0))
+                        if float(_t.get("cost_usd") or 0) > float(s.get("total_cost") or 0):
+                            # The event sum won. Its origin may differ from the transcript.
+                            s["cost_origin"] = "unknown"
                         s["total_cost"] = max(float(s.get("total_cost") or 0.0),
                                               float(_t.get("cost_usd") or 0.0))
             except Exception as _e:
@@ -14999,6 +15003,7 @@ def sync_session_metadata(config: dict, state: dict = None) -> int:
                         "thinking_level": last_seen_thinking_level,
                         "total_tokens": total_tokens,
                         "total_cost": total_cost,
+                        "cost_origin": "runtime_reported" if total_cost > 0 else "unknown",
                         "started_at": started_at,
                         "updated_at": updated_at,
                         # Plaintext aggregates so the cloud Embodied tab can
