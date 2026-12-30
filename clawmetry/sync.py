@@ -27725,12 +27725,6 @@ def run_daemon() -> None:
             _STALL_WATCH["last_sync"] = state["last_sync"]
             _STALL_WATCH["since_mono"] = time.monotonic()
             _STALL_WATCH["current_step"] = None
-            # History protection re-check (hourly inside archive_if_due,
-            # which never raises). Placed after last_sync on purpose: the
-            # fault-isolation tests exec the cycle prefix up to last_sync
-            # with a controlled namespace.
-            if archive_if_due:
-                archive_if_due()
             # Audit fix (2026-05-17): force a synchronous local-store flush
             # BEFORE persisting the cursor state. Belt-and-suspenders to
             # ``_flush_session_batch``'s own per-batch flush — covers any
@@ -28102,6 +28096,13 @@ def run_daemon() -> None:
                     # `send_heartbeat` already covers retry, and the next
                     # cycle inherits whatever interval we set here.
                     heartbeat_interval = HEARTBEAT_INTERVAL_SLOW
+
+            # History protection re-check (hourly inside archive_if_due,
+            # which never raises). Kept at the end of the cycle body on
+            # purpose: the fault-isolation tests exec cycle slices with a
+            # controlled namespace and must not meet this name.
+            if archive_if_due:
+                archive_if_due()
 
         except Exception as e:
             # #2073: self-heal DuckDB ART-index corruption from a prior
