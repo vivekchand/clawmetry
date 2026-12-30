@@ -231,12 +231,36 @@ def test_reject_unsorted_or_duplicate_entries(tree, tmp_path):
             sm.load_pin(path, digest(data))
 
 
-def test_unsafe_output_directory(tree, tmp_path, capsys):
+def make_symlink(source, target, *, directory=False):
+    try:
+        os.symlink(source, target, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symlink creation unavailable: {exc}")
+
+
+def test_symlinked_output_directory(tree, tmp_path, capsys):
     alias = tmp_path / "alias"
-    alias.symlink_to(tmp_path, target_is_directory=True)
-    result = cli(capsys, tree, "pin", 2, "--session-id", "s42", "--out", alias / "pin")
+    make_symlink(tmp_path, alias, directory=True)
+    result = cli(capsys, tree, "pin", 0, "--session-id", "s42", "--out", alias / "pin")
     assert result["checks"]["files"] == "pass"
-    assert not (tmp_path / "pin").exists()
+    pin = sm.load_pin(alias / "pin", result["pin_sha256"])
+    assert sm.diff_pins(pin, sm.inspect_directory(tree))["verdict"] == "intact"
+    assert cli(capsys, tree, "verify", 0, "--pin", alias / "pin",
+               "--pin-sha256", result["pin_sha256"])["verdict"] == "intact"
+
+
+def test_inspect_directory_through_symlinked_prefix(tree, tmp_path):
+    alias = tmp_path / "alias"
+    make_symlink(tmp_path, alias, directory=True)
+    assert sm.inspect_directory(alias / "session") == sm.inspect_directory(tree)
+
+
+def test_inspect_directory_rejects_in_tree_symlink(tree, tmp_path):
+    target = tmp_path / "outside"
+    target.write_bytes(b"outside")
+    make_symlink(target, tree / "link")
+    with pytest.raises(sm.UnsafeEvidence, match="Symbolic link"):
+        sm.inspect_directory(tree)
 
 
 def test_interrupted_verification(tree, capsys, monkeypatch):
