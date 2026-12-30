@@ -4819,7 +4819,7 @@ function _cmNoteRtActivity(runtimes) {
       var v = Number(runtimes[k] && runtimes[k].last_activity_ms) || 0;
       map[k] = v; if (v > mx) mx = v;
     });
-    window._cmRtAct = { ts: Date.now(), map: map, max: mx };
+    window._cmRtAct = { ts: Date.now(), map: map, max: mx, runtimes: runtimes };
   } catch (e) {}
 }
 function _cmRtRecentlyActive() {
@@ -4861,7 +4861,7 @@ function _renderOverviewHero() {
         _cmNoteRtActivity((d && d.runtimes) || {});
       }).catch(function () {
         var _old = window._cmRtAct || {};
-        window._cmRtAct = { ts: Date.now(), map: _old.map || {}, max: _old.max || 0, err: true };
+        window._cmRtAct = { ts: Date.now(), map: _old.map || {}, max: _old.max || 0, runtimes: _old.runtimes, err: true };
       }).then(function () {
         window._cmRtActWait = false;
         try { _renderOverviewHero(); } catch (e) {}
@@ -5043,6 +5043,13 @@ function _renderOverviewHero() {
     window._cmHeroTpsPrev = { k: _tt, t: _nowMs, rt: _tpsRt };
   } catch (_e) {}
 
+  var summaries = (window._cmRtAct || {}).runtimes || {};
+  Object.keys(summaries).forEach(function (rt) {
+    var coverage = summaries[rt] && summaries[rt].parserCoverage;
+    if (coverage && (!_scoped || rt === _liveRt) && window.cmProv && window.cmProv.parserCoverage) {
+      stats.push(window.cmProv.parserCoverage(rt, coverage));
+    }
+  });
   if (!headline && !lastLine && !_liveRows && !stats.length) {
     hero.style.display = 'none';
     hero.innerHTML = '';

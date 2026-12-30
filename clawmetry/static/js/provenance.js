@@ -351,7 +351,29 @@
     }, true);
   }
 
+  function parserCoverage(runtime, scan) {
+    var parts = [runtime + ' parser ' + scan.status];
+    if (isNum(scan.files_seen) && isNum(scan.files_parsed)) {
+      parts.push(scan.files_parsed + '/' + scan.files_seen + ' files parsed');
+    } else if (isNum(scan.records_parsed)) {
+      parts.push(scan.records_parsed + ' records parsed');
+    }
+    if (scan.records_dropped) {
+      var total = 0;
+      var reasons = Object.keys(scan.records_dropped).map(function (reason) {
+        var count = scan.records_dropped[reason];
+        total += count;
+        return count + ' ' + reason;
+      });
+      parts.push(total + ' dropped' + (total ? ' (' + reasons.join(', ') + ')' : ''));
+    }
+    var last = scan.last_success_at;
+    parts.push('Last success ' + (last ? new Date(last).toLocaleString() : 'unknown'));
+    return esc(parts.join(' · '));
+  }
+
   window.cmProv = {
+    parserCoverage: parserCoverage,
     MEASURED: MEASURED, DERIVED: DERIVED,
     ESTIMATED: ESTIMATED, UNKNOWN: UNKNOWN,
     LABEL: LABEL, HINT: HINT, COST_LABEL: COST_LABEL, COST_HINT: COST_HINT,

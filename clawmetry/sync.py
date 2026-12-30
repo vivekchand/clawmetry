@@ -31,7 +31,7 @@ from itertools import islice
 from typing import Any
 
 # Leaf module (typing-only deps) — safe to import at package load, no cycle.
-from clawmetry import cost_origin as _origin
+from clawmetry import cost_origin as _origin, parser_coverage
 from clawmetry import error_signal as _error_signal
 from clawmetry import nonsecret_hash as _nsh
 from clawmetry import session_titles as _session_titles
@@ -3825,11 +3825,13 @@ def sync_sessions(config: dict, state: dict, paths: dict) -> int:
     # OpenClaw 2026.9.x+ keeps live transcripts in SQLite; _openclaw_sessions_dir
     # above mirrors them back to .jsonl. Still nothing to read while the state
     # DB exists means the mirror could not be built -- say so once. (#6173)
-    if not jsonl_files and _openclaw_state_sqlite().exists():
+    sqlite_only = not jsonl_files and _openclaw_state_sqlite().exists()
+    if sqlite_only:
         _warn_sqlite_migration_once()
 
     turn = int(state.get("openclaw_file_turn", 0)) % max(1, len(source_files))
     source_files = source_files[turn:] + source_files[:turn]
+    scan = parser_coverage.Scan("openclaw")
     source_count = len(source_files)
     for source, fpath, _mtime in source_files:
         if scanned >= MAX_EVENTS_PER_CYCLE or time.monotonic() >= deadline:
@@ -3847,7 +3849,7 @@ def sync_sessions(config: dict, state: dict, paths: dict) -> int:
         offset = int(offsets.get(cursor_key, 0))
         fingerprints = state.setdefault("openclaw_source_files", {})
         try:
-            stat = os.stat(fpath)
+            stat = scan.read(os.stat, fpath)
         except OSError:
             continue
         previous = fingerprints.get(cursor_key) or {}
@@ -3855,9 +3857,10 @@ def sync_sessions(config: dict, state: dict, paths: dict) -> int:
         try:
             cursor = dict(previous)
             cursor["offset"] = offset
-            page = read_page(fpath, cursor, records=min(BATCH_SIZE, MAX_EVENTS_PER_CYCLE - scanned),
+            page = scan.read(read_page, fpath, cursor, records=min(BATCH_SIZE, MAX_EVENTS_PER_CYCLE - scanned),
                              byte_limit=byte_budget)
             candidate = page["cursor"]
+            scan.page(cursor_key, page, stat.st_size)
             batch = page["records"]
             scanned += page["records_read"]
             byte_budget -= page["bytes_read"]
@@ -3887,12 +3890,16 @@ def sync_sessions(config: dict, state: dict, paths: dict) -> int:
     # Inputs & context: the trajectory sidecars this loop deliberately skips
     # (they would mint phantom sessions) are the ONLY place OpenClaw writes
     # what the agent was given. Read just that event type out of them.
+    sources = []
     try:
-        for source in _openclaw_session_sources(paths):
+        sources = _openclaw_session_sources(paths)
+        for source in sources:
             total += _sync_trajectory_context(source["directory"], state, node_id,
                                               source_agent=source["agent"])
     except Exception as _e:
         log.debug("trajectory context sync skipped: %s", _e)
+    if source_count or sources or sqlite_only:
+        scan.finish(source_count)
 
     try:
         from clawmetry import local_store as _ls_replay
@@ -16756,17 +16763,7 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
     openclaw_spawned_claude = _openclaw_spawned_claude_ids()
 
     _ingest_rev = _family_ingest_rev()
-    # Starvation-proof ordering: rotate the adapter start position every pass.
-    # A daemon that dies mid-pass (live-hit 2026-08-03: duckdb SIGTRAP crash
-    # loop, launchd KeepAlive respawn every ~8 min) used to restart the walk
-    # from the SAME fixed order each run — adapters early in the list
-    # (claude_code, with hundreds of sessions) always ingested while adapters
-    # at the tail (copilot, antigravity) were NEVER reached: their sessions
-    # silently missing, per-runtime rollups/alerts reading $0. Rotating the
-    # start index each pass guarantees every adapter is first-in-line within
-    # N passes, so even a chronically bounced daemon converges on full
-    # coverage. The rotation cursor lives in daemon state (survives restarts
-    # via sync-state.json).
+    # Rotate the first adapter across restarts so slow scans cannot starve later runtimes.
     _classes = list(_family_adapter_classes())
     if _classes:
         try:
@@ -16775,24 +16772,14 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
             _rot = 0
         state["family_adapter_rotation"] = _rot + 1
         _classes = _classes[_rot:] + _classes[:_rot]
-    # Live per-runtime entitlement check, not just an install-time decision.
-    # `_family_adapter_classes()` keeps successfully importing an
-    # already-installed clawmetry-pro wheel forever -- nothing uninstalls it
-    # -- so without this, a lapsed trial (or an account that was never
-    # entitled in the first place) kept ingesting NEW Claude Code/Codex/etc.
-    # sessions indefinitely once the wheel had landed once. allows_runtime()
-    # already denies an EXPIRED entitlement even while the rest of the
-    # engine runs in GRACE mode (founder directive 2026-07-28: "it should
-    # stop working after the trial period") -- this just wires that existing
-    # resolver rule into the ingest loop that skipped it. Free runtimes
-    # (OpenClaw/NemoClaw) are never in `_classes` (a separate, always-on
-    # ingest path), so this only ever gates paid ones.
+    # Check access every pass. An installed plugin can outlive its entitlement.
     try:
         from clawmetry import entitlements as _ent_fam
         _ent_for_ingest = _ent_fam.get_entitlement()
     except Exception:
         _ent_for_ingest = None
     for cls in _classes:
+        scan = None
         try:
             adapter = cls()  # construct once (discovery globs/DB opens are not free)
             if not adapter.detect().detected:
@@ -16813,7 +16800,8 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
             depth = limit
             if any(key.startswith(runtime + ":") for key in known):
                 depth = max(limit, _RUNTIME_BACKFILL_MAX)
-            for index, s in enumerate(adapter.list_sessions(limit=depth)):
+            scan = parser_coverage.Scan(runtime)
+            for index, s in enumerate(scan.sessions(adapter, depth)):
                 if index >= limit and f"{runtime}:{s.id}" not in known:
                     continue
                 # A deep pass (runtime_backfill) makes this loop run for
@@ -16905,7 +16893,7 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                 # Read deep enough to reach the NEWEST events (the adapter returns
                 # oldest-first, so a low cap drops the freshest activity); the
                 # high-water filter below keeps the actual ingest to new events.
-                _events = list(adapter.list_events(s.id, limit=_family_event_read_cap()))
+                _events = scan.events(adapter, s.id, _family_event_read_cap())
                 if runtime == "muse":
                     _audit_muse_external_actions(state, ns_id, _events)
                 # A session the adapter could not place in time (no started_at,
@@ -17319,6 +17307,9 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                 "family runtime ingest failed for %s: %s",
                 getattr(cls, "name", cls.__name__), exc,
             )
+        finally:
+            if scan is not None:
+                scan.finish()
 
     if total_events or cloud_session_rows:
         try:
@@ -17645,13 +17636,7 @@ def _build_runtime_summary(limit: int = 20000):
         store = _ls.get_store()
         if store is None:
             return {}
-        # Uncapped SQL rollup over the FULL events table. The previous
-        # query_events(limit=20000) scan returned only the 20k most-recent events
-        # GLOBALLY, so a high-volume runtime (claude_code at 100k+ events)
-        # consumed the entire budget — smaller runtimes (goose/hermes/opencode/
-        # qwen_code) dropped out of the snapshot entirely and the big runtime was
-        # undercounted ~5× (#web-accuracy). The ``limit`` kwarg is retained for
-        # signature compatibility but no longer caps the aggregate.
+        # The uncapped rollup prevents starvation of quiet runtimes (#web-accuracy).
         rollup = store.query_model_rollup() or {}
         by_runtime = rollup.get("by_runtime") or {}
         by_rtm = rollup.get("by_runtime_model") or []
@@ -17711,7 +17696,8 @@ def _build_runtime_summary(limit: int = 20000):
         # Union of runtimes seen in the per-runtime totals, the per-model rows,
         # and the rolling-window rollup (a runtime with only model-less events,
         # or one present only in rollup_runtime_daily, still gets a card).
-        for rt in set(by_runtime) | set(rt_models) | set(rt_windows):
+        coverage = rollup.get("parserCoverage") or {}
+        for rt in set(by_runtime) | set(rt_models) | set(rt_windows) | set(coverage):
             totals = by_runtime.get(rt) or {}
             models = rt_models.get(rt) or {}
             total = sum(mm["turns"] for mm in models.values())
@@ -17747,6 +17733,8 @@ def _build_runtime_summary(limit: int = 20000):
                 # terminals were busy read as idle (founder report 2026-08-02).
                 "last_activity_ms": int(totals.get("last_activity_ms") or 0),
             }
+            if rt in coverage:
+                out[rt]["parserCoverage"] = coverage[rt]
             _origin.runtime_summary(out[rt], totals, _w)
         # Fold in foreign OTLP / OpenLLMetry apps (#2822/#2853 follow-up). These
         # derive ``agent_type`` from the resource ``service.name`` and have NO
