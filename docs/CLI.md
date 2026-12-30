@@ -13,12 +13,29 @@ the observability reads.
 
 | Command | What it answers |
 |---|---|
+| `clawmetry report` | How many tokens did Claude Code and Codex use on this machine? What is the estimated cost? |
 | `clawmetry sessions` | What sessions ran? `sessions <SID> --transcript/--cost/--errors/--lineage/--journey` drills in. |
 | `clawmetry activity` | What is the agent doing right now? (`--follow` streams; `--type`, `--session` filter) |
 | `clawmetry waste` | Which files did the agent pay to re-read? (the re-read tax) |
 | `clawmetry progress` | Is the agent making forward progress or spinning? (+ loop signals) |
 | `clawmetry usage` | Tokens and cost. `--by model\|day\|team`, `--efficiency` for the A-F grade. |
 | `clawmetry selfevolve` | [pro] Analyze and apply agent improvements. OSS prints the upgrade path (exit 4). |
+
+## Instant report
+
+Run `clawmetry report` to read local logs for the last 30 days. No account,
+daemon, database or network connection is necessary. The command writes no files.
+It reads Claude Code projects under `CLAUDE_CONFIG_DIR` (default `~/.claude`)
+and active and archived sessions under `CODEX_HOME` (default `~/.codex`).
+
+Use `clawmetry report --since 7d` for one week or `clawmetry report --all`
+for all history. The text report shows up to ten models by token count and
+activity in the last seven UTC days of the window. Undated turns contribute
+to totals and runtime and model groups only. Codex input includes cached reads.
+Claude Code reports cache tokens separately. Estimated costs can differ from bills.
+
+`clawmetry report --json` includes all matching models and days. It returns
+`totals`, `by_runtime`, `by_model`, `by_day` and `provenance` (`estimated-from-local-logs`).
 
 ## Interface contract
 
@@ -53,10 +70,10 @@ Errors print a one-line human sentence plus a JSON body on stderr:
 
 ## Transport (invisible)
 
-Reads go through the sync daemon's local query server when the daemon is
+Except for `report`, reads go through the sync daemon's local query server when the daemon is
 running (the daemon owns the DuckDB writer lock), and fall back to a direct
 read-only DuckDB open on single-process installs. No dashboard process is
-required for any read, including `activity --follow`. Every JSON payload
+required for any read, including `activity --follow`. Each store response
 carries a `source` field (`daemon` or `direct`) so consumers know which rung
 answered.
 
