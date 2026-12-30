@@ -1667,6 +1667,11 @@ jobs:
           CI: "true"
         run: python3 -m pytest tests/test_instant_report.py -q
 
+      - name: Cost and token sources
+        env:
+          CI: "true"
+        run: python3 -m pytest tests/test_cost_origin.py -q
+
       # A hook-parked request is stamped ...Z (UTC); _seconds_since must not
       # read it as local wall-clock (2026-09-11: a 4-minute-old question
       # showed "waiting 2h 2m" on a CEST machine).

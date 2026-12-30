@@ -5280,9 +5280,7 @@ async function loadMiniWidgets(overview, usage) {
   var baseMatches = !widgetScoped || !!localPeriods;
   // 💰 Cost Ticker. provenance.js loads before app.js (asserted by
   // tests/test_provenance.py), so every figure below goes through it.
-  // How these three numbers were obtained, on the tile's label. One badge for
-  // the tile: today, week and month all come out of the same rollup by the
-  // same rule, so they share a basis.
+  // Share the financial basis. Each window has its own source.
   var _costEntry = window.cmProv ? window.cmProv.of(usage, 'todayCost') : null;
   // The hero chip prints this same entry beside this same number.
   window._cmCostTodayEntry = baseMatches ? _costEntry : null;
@@ -5290,7 +5288,7 @@ async function loadMiniWidgets(overview, usage) {
   var _costUnknown = window.cmProv ? window.cmProv.isUnknown(_costEntry) : false;
   var _basisEl = document.getElementById('cost-basis-badge');
   if (_basisEl && window.cmProv) {
-    _basisEl.innerHTML = baseMatches ? window.cmProv.badge(_costEntry, { label: 'Cost' }) : '';
+    _basisEl.innerHTML = baseMatches ? window.cmProv.badge(_costEntry, { label: 'Cost', noOrigin: true }) : '';
   }
   // Record the value we actually rendered so the hero can tell a real $0.00
   // from the placeholder it would otherwise read off the DOM. When the cost
@@ -5306,13 +5304,8 @@ async function loadMiniWidgets(overview, usage) {
     if (!el) return;
     if (!baseMatches) { el.textContent = 'Loading...'; return; }
     if (window.cmProv) {
-      // Each window gets its OWN entry: they share a basis but not a period,
-      // and a week figure whose tooltip says "over today" is a new small lie
-      // in the place built to stop them.
-      // noBadge: the tile's single label badge already says how, and the
-      // figure keeps a plain textContent so the hero can read it back.
       el.innerHTML = window.cmProv.money(usage, key,
-                                         { label: label, noBadge: true });
+                                         { label: label, noBadge: true }) + (window.cmProv.origin?.(usage, key) || '');
     } else {
       el.textContent = (usage[key] == null) ? 'not available' : String(usage[key]);
     }
@@ -5366,7 +5359,7 @@ async function loadMiniWidgets(overview, usage) {
   function fmtTokens(n) { return n == null ? 'Not measured' : n >= 1000000 ? (n/1000000).toFixed(1) + 'M' : n >= 1000 ? (n/1000).toFixed(0) + 'K' : String(n); }
   document.getElementById('token-rate').textContent = fmtTokens(baseMatches ? usage.month : null);
   document.getElementById('tokens-today').textContent = fmtTokens(baseMatches ? usage.today : null);
-  // Raw today-token total (unformatted) so the hero can compute live tokens/sec.
+  window.cmProv?.tokenOrigins?.(baseMatches && usage);
   window._cmTodayTokensRaw = baseMatches ? usage.today : null;
   
   // SESSIONS card — show "sessions today" (overview.sessionCount), the SAME
@@ -5435,14 +5428,11 @@ async function loadMiniWidgets(overview, usage) {
         _set('hot-sessions-count', _scope.sessions);
         _set('tokens-today', _fmtT(_scope.tokensToday));
         _set('token-rate', _fmtT(_scope.tokensMonth));
+        window.cmProv?.tokenOrigins?.(localPeriods && usage);
         window._cmCostTodayRaw = _scope.cost;
         window._cmCostTodayRuntime = _ovRt;
         // These windows come from confirmed runtime-scoped usage. Missing
         // period data remains unknown; lifetime totals never substitute.
-        // The tile and hero share the same figure and financial basis. This
-        // block used to call an fmtCost that does not exist in this scope:
-        // the ReferenceError was swallowed below, the tile kept node-wide
-        // figures and the hero printed the runtime's.
         var _split = _scope.periodSplit;
         var _scopeEntry = {
           basis: _split ? 'derived' : 'unknown',
@@ -5469,7 +5459,7 @@ async function loadMiniWidgets(overview, usage) {
           var entry = _scopeEntry;
           if (localPeriods && window.cmProv) entry = window.cmProv.of(usage,
             {'cost-today':'todayCost', 'cost-week':'weekCost', 'cost-month':'monthCost'}[id]);
-          if (e) e.innerHTML = v == null ? 'Not measured' : window.cmProv.figure(v, entry, { label: label, noBadge: true });
+          if (e) e.innerHTML = v == null ? 'Not measured' : window.cmProv.figure(v, entry, { label: label, noBadge: true }) + (window.cmProv.origin?.(entry) || '');
         };
         _setScopedCost('cost-today', _scope.cost, 'Cost today');
         // SPENDING wk/mo sub-figures scope too (were node-wide projections).
@@ -5477,7 +5467,7 @@ async function loadMiniWidgets(overview, usage) {
         _setScopedCost('cost-month', _scope.costMonth, 'Cost this month');
         try {
           var _sBadge = document.getElementById('cost-basis-badge');
-          if (_sBadge) _sBadge.innerHTML = _scopeEntry ? window.cmProv.badge(_scopeEntry, { label: 'Cost' }) : 'Not measured';
+          if (_sBadge) _sBadge.innerHTML = _scopeEntry ? window.cmProv.badge(_scopeEntry, { label: 'Cost', noOrigin: true }) : 'Not measured';
         } catch (_eb) {}
         window._cmTodayTokensRaw = _scope.tokensToday;
       }
@@ -14683,8 +14673,9 @@ async function loadSessions() {
     // Absent for runtimes that only have one surface — no badge, no noise.
     html += _cmSurfaceBadge(s.surface);
     html += _cmModeBadge(s);
-    if (sessCost && sessCost.cost_usd > 0) {
-      html += '<span style="font-size:11px;color:var(--text-success);font-weight:600;">💰 $' + Number(sessCost.cost_usd||0).toFixed(4) + ' total</span>';
+    var costChip = window.cmProv?.origin?.(sessCost, 'cost_usd') || '';
+    if (sessCost && (sessCost.cost_usd > 0 || costChip)) {
+      html += '<span style="font-size:11px;color:var(--text-success);font-weight:600;">💰 $' + Number(sessCost.cost_usd||0).toFixed(4) + ' total</span>' + costChip;
     }
     // Cost-intelligence chips (foundation): reasoning-tax $ + cache-hit %, shown
     // only for runtimes whose adapter reports the field (others omit it).
@@ -14735,7 +14726,7 @@ async function loadSessions() {
     html += '<span style="font-size:12px;color:var(--text-secondary);">Burn: <strong style="color:var(--text-primary);">' + Number(s.tokensPerMin || 0).toFixed(1) + ' tok/min</strong></span>';
     html += '<span style="font-size:12px;color:var(--text-secondary);">Projected (1h): <strong style="color:var(--text-primary);">$' + Number(s.projectedCostUsd || 0).toFixed(4) + '</strong></span>';
     if (sessCost && sessCost.tokens > 0) {
-      html += '<span style="font-size:12px;color:var(--text-muted);">Total: <strong style="color:var(--text-secondary);">' + (sessCost.tokens >= 1000 ? (sessCost.tokens/1000).toFixed(0)+'K' : sessCost.tokens) + ' tok / $' + Number(sessCost.cost_usd||0).toFixed(4) + '</strong></span>';
+      html += '<span style="font-size:12px;color:var(--text-muted);">Total: <strong style="color:var(--text-secondary);">' + (sessCost.tokens >= 1000 ? (sessCost.tokens/1000).toFixed(0)+'K' : sessCost.tokens) + ' tok' + (window.cmProv?.origin?.(sessCost, 'tokens') || '') + ' / $' + Number(sessCost.cost_usd||0).toFixed(4) + '</strong></span>';
     }
     html += '</div>';
     html += '<canvas id="' + sparkId + '" width="220" height="28" style="margin-top:6px;width:100%;height:28px;"></canvas>';
@@ -19394,7 +19385,7 @@ async function loadUsage() {
                                   : t('usage.card_rest_unknown', null, 'route not detected') },
           '{covered} included in plan, {rest} {kind}');
       }
-      s.textContent = subText + coverExtra;
+      s.innerHTML = _e(subText + coverExtra) + window.cmProv.origin(data, periodKey);
       if (coverExtra) {
         s.style.color = 'var(--success, #16a34a)';
         s.title = 'Included in ' + planName + ': usage value at published rates, not an extra bill. '
@@ -19494,17 +19485,14 @@ async function loadUsage() {
       }
     }
 
-    // The cost column no longer needs a label that guesses ("Estimated
-    // Cost"): each cell now carries its own basis, which is the accurate
-    // version of what that heading was reaching for.
     var costLabel = 'Cost';
     var _cmCell = function (key, name) {
       return window.cmProv.money(data, key, { label: name });
     };
     var tableHtml = '<thead><tr><th>Period</th><th>Tokens</th><th>' + costLabel + '</th></tr></thead><tbody>';
-    tableHtml += '<tr><td>Today</td><td>' + fmtTokens(data.today) + '</td><td>' + _cmCell('todayCost', 'Cost today') + '</td></tr>';
-    tableHtml += '<tr><td>This Week</td><td>' + fmtTokens(data.week) + '</td><td>' + _cmCell('weekCost', 'Cost this week') + '</td></tr>';
-    tableHtml += '<tr><td>This Month</td><td>' + fmtTokens(data.month) + '</td><td>' + _cmCell('monthCost', 'Cost this month') + '</td></tr>';
+    tableHtml += '<tr><td>Today</td><td>' + fmtTokens(data.today) + window.cmProv.origin(data, 'today') + '</td><td>' + _cmCell('todayCost', 'Cost today') + '</td></tr>';
+    tableHtml += '<tr><td>This Week</td><td>' + fmtTokens(data.week) + window.cmProv.origin(data, 'week') + '</td><td>' + _cmCell('weekCost', 'Cost this week') + '</td></tr>';
+    tableHtml += '<tr><td>This Month</td><td>' + fmtTokens(data.month) + window.cmProv.origin(data, 'month') + '</td><td>' + _cmCell('monthCost', 'Cost this month') + '</td></tr>';
     tableHtml += '</tbody>';
     document.getElementById('usage-cost-table').innerHTML = tableHtml;
     // Issue #68 — per-session cost breakdown table.
@@ -19701,7 +19689,7 @@ function renderTopSessionsByCost(rows, usageData) {
       + '<td style="text-align:right;font-weight:600;">'
         + (window.cmProv
             ? window.cmProv.figure(r.total_cost_usd, costEntry,
-                                   { label: 'Session cost', noBadge: true })
+                                   { label: 'Session cost', noBadge: true }) + window.cmProv.origin(r, 'total_cost_usd')
             : _e(String(r.total_cost_usd == null ? 'not available' : r.total_cost_usd)))
         + '</td>'
       + '<td style="text-align:right;">' + (r.message_count || 0) + '</td>'
@@ -20698,7 +20686,7 @@ function renderSessionCostChart() {
       tableHtml += '<td style="text-align:right;padding:4px 8px;font-size:12px;color:' + (over ? '#ef4444' : 'var(--text-success)') + ';font-weight:600;">'
         + (window.cmProv
             ? window.cmProv.figure(r.cost_usd == null ? null : '$' + Number(r.cost_usd).toFixed(4), costEntry,
-                                   { format: 'raw', noBadge: true, label: 'Session cost' })
+                                   { format: 'raw', noBadge: true, label: 'Session cost' }) + window.cmProv.origin(r, 'cost_usd')
             : escHtml(r.cost_usd == null ? 'not available' : '$' + Number(r.cost_usd).toFixed(4)))
         + '</td>';
       tableHtml += '<td style="padding:4px 8px;font-size:11px;color:var(--text-muted);">' + escHtml(r.model||'') + '</td>';
@@ -21572,7 +21560,7 @@ function _buildReplayEvent(m, idx) {
     tokens: (typeof m.tokens === 'number' && Number.isFinite(m.tokens) && m.tokens >= 0) ? m.tokens : null,
     // Daemon-stamped per-event cost (stamped on the first message of each
     // event row) — summed per turn for the chapter-header cost badge.
-    cost: m.cost_usd || null,
+    cost: m.cost_usd ?? null,
     params: m.params || null,
     // #1911: structured tool call/result detail for the deep-dive chip.
     tool: m.tool || null,
@@ -22661,7 +22649,7 @@ async function viewTranscript(sessionId) {
     if (data.duration != null) metaHtml += '<span>' + escHtml(String(data.duration)) + '</span>';
     if (data.status) metaHtml += '<span>' + escHtml(data.status) + '</span>';
     if (data.model) metaHtml += '<span class="badge model" title="' + escAttr(data.model) + '">' + escHtml(data.model) + '</span>';
-    if (Number.isFinite(data.totalTokens)) metaHtml += '<span class="badge tokens">' + data.totalTokens.toLocaleString() + ' tokens</span>';
+    if (Number.isFinite(data.totalTokens)) metaHtml += '<span class="badge tokens">' + data.totalTokens.toLocaleString() + ' tokens</span>' + (window.cmProv?.origin?.(data, 'totalTokens') || '');
     if (evalChips.length) metaHtml += '<span class="timeline-checks">' + t("evals.col_checks", null, "Checks") + ' ' + _evalMetricChips(evalChips) + '</span>';
     metaHtml += '<div class="timeline-actions">'
       + '<button class="refresh-btn" onclick="openSessionDeepDive(\'trace\', ' + _ddSid + ')" title="Span tree + waterfall for this session">' + t('transcript.view_trace', null, 'Trace') + '</button>'

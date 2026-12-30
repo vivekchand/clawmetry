@@ -31,6 +31,7 @@ from itertools import islice
 from typing import Any
 
 # Leaf module (typing-only deps) — safe to import at package load, no cycle.
+from clawmetry import cost_origin as _origin
 from clawmetry import error_signal as _error_signal
 from clawmetry import nonsecret_hash as _nsh
 from clawmetry import session_titles as _session_titles
@@ -4521,122 +4522,7 @@ def _flush_session_batch(
 
 
 def _extract_cost_tokens_model(obj: dict) -> tuple:
-    """Pull (cost_usd, token_count, model) out of a raw OpenClaw transcript event.
-
-    Real OpenClaw events nest these under ``obj["message"]["usage"]``:
-
-        {
-          "type": "message",
-          "message": {
-            "model": "claude-opus-4-7",
-            "usage": {
-              "totalTokens": 162,
-              "cost": {"total": 0.00495, ...}
-            }
-          }
-        }
-
-    Older / synthesised events sometimes carry top-level ``cost_usd`` /
-    ``tokens`` / ``model``. We accept either shape so tests, sub-agent
-    adapters, and the real OpenClaw harness all populate the columns
-    (previously the nested shape silently became NULL — see MOAT_E2E_REPORT
-    2026-05-13 root-cause #4)."""
-    cost_usd = obj.get("cost_usd")
-    if cost_usd is None:
-        cost_usd = obj.get("costUsd")
-    token_count = obj.get("token_count")
-    if token_count is None:
-        token_count = obj.get("tokens")
-    model = obj.get("model")
-
-    msg = obj.get("message")
-    if isinstance(msg, dict):
-        if model is None:
-            model = msg.get("model")
-        usage = msg.get("usage")
-        if isinstance(usage, dict):
-            if token_count is None:
-                tt = usage.get("totalTokens")
-                if tt is None:
-                    tt = usage.get("total_tokens")
-                if tt is not None:
-                    try:
-                        token_count = int(tt)
-                    except (TypeError, ValueError):
-                        token_count = None
-            if cost_usd is None:
-                cost = usage.get("cost")
-                if isinstance(cost, dict):
-                    cv = cost.get("total")
-                    if cv is None:
-                        cv = cost.get("total_usd")
-                else:
-                    cv = cost  # rare: cost itself is a number
-                if cv is not None:
-                    try:
-                        cost_usd = float(cv)
-                    except (TypeError, ValueError):
-                        cost_usd = None
-    else:
-        # Compaction events (harness fix #93084) and other non-message events
-        # carry usage at the top level, not nested under message.usage (#3199).
-        top_usage = obj.get("usage")
-        if isinstance(top_usage, dict):
-            if token_count is None:
-                tt = top_usage.get("totalTokens") or top_usage.get("total_tokens")
-                if tt is not None:
-                    try:
-                        token_count = int(tt)
-                    except (TypeError, ValueError):
-                        pass
-            if cost_usd is None:
-                cost = top_usage.get("cost")
-                if isinstance(cost, dict):
-                    cv = cost.get("total") or cost.get("total_usd")
-                else:
-                    cv = cost if isinstance(cost, (int, float)) else None
-                if cv is not None:
-                    try:
-                        cost_usd = float(cv)
-                    except (TypeError, ValueError):
-                        pass
-
-    # #2049: derive cost when the provider didn't report it. OpenClaw / OAuth
-    # events carry tokens + model but no cost_usd, so the Cost tab showed ~$0
-    # for heavy usage (1.5M tokens -> $0.008). Compute the API-equivalent cost
-    # from this event's own token split x model pricing (cache-aware) and store
-    # it — chosen semantics: derive-at-ingest, store-as-cost, so aggregates,
-    # budgets and per-session costs all see a real number. Local/self-hosted
-    # models resolve to 0 (no per-token charge). Best-effort, never raises.
-    if cost_usd is None and model:
-        u = usage if (isinstance(msg, dict) and isinstance(usage, dict)) else {}
-        if not u and isinstance(obj.get("usage"), dict):
-            u = obj["usage"]
-
-        def _utok(*keys):
-            for _k in keys:
-                _v = u.get(_k)
-                if _v is not None:
-                    try:
-                        return int(_v)
-                    except (TypeError, ValueError):
-                        pass
-            return 0
-
-        _in = _utok("input_tokens", "inputTokens", "prompt_tokens", "promptTokens", "input")
-        _out = _utok("output_tokens", "outputTokens", "completion_tokens", "completionTokens", "output")
-        _cr = _utok("cache_read_input_tokens", "cacheReadInputTokens", "cache_read_tokens", "cacheRead")
-        _cw = _utok("cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_tokens", "cacheWrite")
-        if _in or _out or _cr or _cw:
-            try:
-                from clawmetry.providers_pricing import estimate_event_cost_usd
-                _derived = estimate_event_cost_usd(model, _in, _out, _cr, _cw)
-                if _derived and _derived > 0:
-                    cost_usd = _derived
-            except Exception:
-                pass
-
-    return cost_usd, token_count, model
+    return _origin.openclaw_metrics(obj)[:3]
 
 
 def _extract_channel_message(
@@ -4927,6 +4813,7 @@ def _parse_v3_event(
     inner: dict = {}  # nested ``data.data`` payload — matches trajectory shape
     cost_usd: float | None = None
     token_count: int | None = None
+    usage_origin = None
     model: str | None = None
 
     if t == "session":
@@ -4985,10 +4872,12 @@ def _parse_v3_event(
                 try:
                     last_call_usage["total"] = int(tot)
                     token_count = int(tot)
+                    usage_origin = _origin.REPORTED
                 except (TypeError, ValueError):
                     pass
             elif inp is not None and outp is not None:
                 token_count = int(inp) + int(outp)
+                usage_origin = _origin.ESTIMATED
 
             cost = usage.get("cost")
             if isinstance(cost, dict):
@@ -5164,8 +5053,8 @@ def _parse_v3_event(
         "event_type": event_type,
         "ts": _native_event_timestamp(ts),
         "data": data,
-        "cost_usd": cost_usd,
-        "token_count": token_count,
+        "cost_usd": cost_usd, "cost_origin": _origin.recorded(cost_usd),
+        "token_count": token_count, "usage_origin": usage_origin,
         "model": model,
     }
 
@@ -5286,7 +5175,7 @@ def _local_ingest_session_batch(
         # ~/.openclaw/agents/main/sessions/*.jsonl). Top-level ``cost_usd`` /
         # ``tokens`` only appear in synthesised events (e.g. our own tests).
         # See MOAT_E2E_REPORT_2026-05-13 root-cause #4.
-        cost_usd, token_count, model = _extract_cost_tokens_model(obj)
+        cost_usd, token_count, model, origin = _origin.openclaw_metrics(obj)
         # Strip private routing markers (_cc_source, _nemo_rk) so they never
         # reach the stored data BLOB.
         _private = {k for k in ("_cc_source", "_nemo_rk") if obj.get(k)}
@@ -5304,7 +5193,7 @@ def _local_ingest_session_batch(
             "event_type": str(obj.get("type") or obj.get("event_type") or "unknown"),
             "ts": _native_event_timestamp(ts),
             "data": data_payload,
-            "cost_usd": cost_usd,
+            "cost_usd": cost_usd, "cost_origin": origin,
             "token_count": token_count,
             "model": model,
             "runtime_kind": obj.get("_nemo_rk") or None,
@@ -6234,7 +6123,7 @@ def _translate_claude_session_line(
         # through the canonical CC id — see the comment block above
         # ``_canonical_event_id`` for the full design rationale.
         eid = _canonical_event_id(obj, session_id=join_id)
-    cost_usd, token_count, model = _extract_cost_tokens_model(obj)
+    cost_usd, token_count, model, origin = _origin.openclaw_metrics(obj)
     # Embed cross-ref metadata in data so Brain / debugging can correlate
     # the OpenClaw side ↔ Claude CLI side without a schema change. We copy
     # the dict so we don't mutate the caller's parsed line.
@@ -6256,7 +6145,7 @@ def _translate_claude_session_line(
         "event_type": evt_type,
         "ts": str(ts),
         "data": out_data,
-        "cost_usd": cost_usd,
+        "cost_usd": cost_usd, "cost_origin": origin,
         "token_count": token_count,
         "model": model,
     }
@@ -17000,6 +16889,7 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                     # the model column (OpenClaw rows use the same key).
                     "recent_model": s.model or "",
                     "source": s.source or "",
+                    "cost_origin": _origin.adapter_origin(getattr(s, "cost_status", None)),
                 }
                 if isinstance(s.extra, dict):
                     metadata.update(
@@ -17277,6 +17167,7 @@ def sync_family_runtimes(config: dict, state: dict, paths: dict) -> int:
                     "status": _fstatus,
                     "total_tokens": int(s.total_tokens or 0),
                     "cost_usd": s.cost_usd,
+                    "cost_origin": metadata["cost_origin"],
                     "message_count": int(s.message_count or 0),
                     # The hosted session page renders "Messages" from
                     # sessions.event_count, which is the ONLY count the cloud
@@ -17806,9 +17697,11 @@ def _build_runtime_summary(limit: int = 20000):
                 })
                 tk = int(r.get("tokens") or 0)
                 ct = float(r.get("cost_usd") or 0.0)
+                _origin.add(w.setdefault("origins_30d", [0]*6), _origin.row_counts(r))
                 w["tokens_30d"] += tk
                 w["cost_30d"] += ct
                 if d >= _d7:
+                    _origin.add(w.setdefault("origins_7d", [0]*6), _origin.row_counts(r))
                     w["tokens_7d"] += tk
                     w["cost_7d"] += ct
         except Exception as _e_w:
@@ -17854,6 +17747,7 @@ def _build_runtime_summary(limit: int = 20000):
                 # terminals were busy read as idle (founder report 2026-08-02).
                 "last_activity_ms": int(totals.get("last_activity_ms") or 0),
             }
+            _origin.runtime_summary(out[rt], totals, _w)
         # Fold in foreign OTLP / OpenLLMetry apps (#2822/#2853 follow-up). These
         # derive ``agent_type`` from the resource ``service.name`` and have NO
         # session-id prefix, so they appear in NONE of the buckets above. One
@@ -17945,6 +17839,7 @@ def _merge_otlp_apps_into_summary(out: dict, store) -> None:
             # not have. Numbers take the larger of the two measurements of the
             # SAME underlying spans (never a sum — that would double-count).
             if isinstance(existing, dict):
+                _origin.otlp_summary(existing, r)
                 existing["otlp"] = True
                 existing["tokens_recorded"] = bool(r.get("token_fields")) or bool(r.get("tokens"))
                 existing["cost_recorded"] = bool(r.get("cost_fields")) or bool(r.get("cost_usd"))
@@ -17996,6 +17891,7 @@ def _merge_otlp_apps_into_summary(out: dict, store) -> None:
             "traces": int(r.get("traces") or 0),
             "spans": int(r.get("spans") or 0),
         }
+        _origin.figures(out[at], _origin.row_counts(r))
 
 
 # Friendly per-runtime label map for the Agent Inventory roster. Mirrors the
@@ -19992,12 +19888,12 @@ def _resolve_spending(daily_usage, state_spending):
         out["source"] = "live"
         from clawmetry import cost_basis as _cb
         return _prov.stamp(out, {
-            k: _cb.published_rate(
+            k: _origin.spending(live, _src, _cb.published_rate(
                 "the runtime's own cost when it reported one, otherwise "
                 "measured token counts priced against the provider's "
                 "published rate card",
                 "DuckDB rollups on this node, this tick",
-                window=windows[k])
+                window=windows[k]))
             for k, _src in keys})
     # The live rollup did not answer, so this is the last triple the daemon
     # managed to record. It is a real measurement of a moment that has passed,
@@ -20007,13 +19903,13 @@ def _resolve_spending(daily_usage, state_spending):
     out["source"] = "state"
     from clawmetry import cost_basis as _cb
     return _prov.stamp(out, {
-        k: _cb.published_rate(
+        k: _origin.with_origin(_cb.published_rate(
             "the last spend the daemon successfully recorded, standing in "
             "for a live read that did not answer this tick, so it may be out "
             "of date",
             "~/.clawmetry/state.json",
             basis=_prov.ESTIMATED,
-            window=windows[k])
+            window=windows[k]), [0, 0, 1])
         for k, _src in keys})
 
 
@@ -20050,7 +19946,8 @@ def _build_daily_usage(days=14):
         _backfill_benign_errors_once(store)
         daily_tok: dict = {}
         daily_cost: dict = {}
-        for r in (store.query_aggregates() or []):
+        agg_rows = store.query_aggregates() or []
+        for r in agg_rows:
             d = r.get("day") or ""
             if not d:
                 continue
@@ -20060,8 +19957,10 @@ def _build_daily_usage(days=14):
         do: dict = {}
         dcr: dict = {}
         dcw: dict = {}
+        splits = runtime_rows = ()
         try:
-            for s in (store.query_daily_usage_splits() or []):
+            splits = store.query_daily_usage_splits() or []
+            for s in splits:
                 d = s.get("day")
                 if not d:
                     continue
@@ -20140,7 +20039,7 @@ def _build_daily_usage(days=14):
         except Exception as _e_rt:
             log.debug("daily usage byRuntime build failed: %s", _e_rt)
             by_runtime = {}
-        return _stamp_daily_usage({
+        return _origin.periods(_stamp_daily_usage({
             "days": out_days,
             "today": int(daily_tok.get(tstr, 0)),
             "week": int(sum(v for k, v in daily_tok.items() if k >= wk)),
@@ -20150,7 +20049,7 @@ def _build_daily_usage(days=14):
             "monthCost": round(sum(v for k, v in daily_cost.items() if k >= mo), 6),
             "byRuntime": by_runtime,
             "periodsByRuntime": periods_by_runtime,
-        })
+        }), agg_rows, (tstr, wk, mo), splits, runtime_rows)
     except Exception as _e:
         log.debug("daily usage snapshot build failed: %s", _e)
         return {}
@@ -20197,7 +20096,7 @@ def _stamp_daily_usage(payload):
     fails to build is a far worse outcome than one that ships unlabelled."""
     try:
         from clawmetry import provenance as _prov
-        return _prov.stamp(payload, _daily_usage_provenance())
+        return _prov.stamp(payload, _origin.period_entries(_daily_usage_provenance()))
     except Exception as _e:
         log.debug("dailyUsage provenance stamp failed: %s", _e)
         return payload

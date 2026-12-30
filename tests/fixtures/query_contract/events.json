@@ -7,6 +7,7 @@
     {
       "agent_id": "worker",
       "agent_type": "openclaw",
+      "cost_origin": "runtime_reported",
       "cost_usd": 0.004,
       "data": {
         "seq": 3,
@@ -19,11 +20,13 @@
       "session_id": "sess-b",
       "token_count": 40,
       "ts": "2026-01-02T10:00:03Z",
+      "usage_origin": "runtime_reported",
       "workspace_id": null
     },
     {
       "agent_id": "main",
       "agent_type": "openclaw",
+      "cost_origin": "runtime_reported",
       "cost_usd": 0.003,
       "data": {
         "seq": 2,
@@ -36,11 +39,13 @@
       "session_id": "sess-a",
       "token_count": 30,
       "ts": "2026-01-02T10:00:02Z",
+      "usage_origin": "runtime_reported",
       "workspace_id": null
     },
     {
       "agent_id": "main",
       "agent_type": "openclaw",
+      "cost_origin": "runtime_reported",
       "cost_usd": 0.002,
       "data": {
         "text": "golden alpha"
@@ -52,11 +57,13 @@
       "session_id": "sess-a",
       "token_count": 20,
       "ts": "2026-01-02T10:00:01Z",
+      "usage_origin": "runtime_reported",
       "workspace_id": null
     },
     {
       "agent_id": "main",
       "agent_type": "openclaw",
+      "cost_origin": "runtime_reported",
       "cost_usd": 0.001,
       "data": {
         "seq": 0,
@@ -69,6 +76,7 @@
       "session_id": "sess-a",
       "token_count": 10,
       "ts": "2026-01-02T10:00:00Z",
+      "usage_origin": "runtime_reported",
       "workspace_id": null
     }
   ]

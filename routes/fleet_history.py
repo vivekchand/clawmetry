@@ -45,6 +45,7 @@ from flask import Blueprint, jsonify, request
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@-]{0,127}$")
 
 from clawmetry._gate import gate
+from clawmetry import cost_origin as _origin
 
 bp_fleet = Blueprint('fleet', __name__)
 
@@ -182,9 +183,7 @@ def api_nodes_list():
 
         db.close()
 
-    # Enrich the local node's entry with accurate DuckDB-derived totals so
-    # the fleet view can show real cost/token data without relying on the
-    # heartbeat payload (which doesn't include these fields today).
+    origins = _origin.fleet_counts(result)
     try:
         from clawmetry.local_store import get_store
         today = datetime.date.today().isoformat()
@@ -202,8 +201,9 @@ def api_nodes_list():
                         "source": "local_duckdb",
                     }
                     n["is_local"] = True
-                    # Use DuckDB-sourced cost as the authoritative value for
-                    # fleet_summary rather than the (often empty) heartbeat figure.
+                    local = _origin.local_node(n["duckdb_summary"], agg_rows)
+                    if cost_today > total_cost:
+                        origins = local
                     total_cost = max(total_cost, cost_today)
                     break
     except Exception:
@@ -212,17 +212,14 @@ def api_nodes_list():
     return jsonify(
         {
             "nodes": result,
-            "fleet_summary": {
+            "fleet_summary": _origin.figures({
                 "total_nodes": len(result),
                 "online": online_count,
                 "offline": offline_count,
                 "total_cost_today": round(total_cost, 2),
                 "total_sessions_today": total_sessions,
-                # data_scope signals to callers that analytics tabs show
-                # local-node data only; multi_node_partial means remote nodes
-                # rely on heartbeat payloads which may lack DuckDB summaries.
                 "data_scope": "single_node" if len(result) <= 1 else "multi_node_partial",
-            },
+            }, origins, "total_cost_today"),
         }
     )
 
