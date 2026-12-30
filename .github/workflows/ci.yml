@@ -1631,7 +1631,7 @@ jobs:
       - name: Run store invariants
         env:
           CI: "true"
-        run: python3 -m pytest tests/test_store_invariants.py -q
+        run: python3 -m pytest tests/test_store_invariants.py tests/test_session_manifest.py -q
 
       # An agent's question (Claude Code AskUserQuestion) reaches the snapshot
       # with its options, a sealed answer from the cloud strip lands on the

@@ -12,7 +12,7 @@ daemon HTTP proxy when the sync daemon owns the writer lock, direct read-only
 DuckDB in single-process installs.
 
 Grammar (one rule, no exceptions): ``clawmetry NOUN [ID] [read-facet flags]``.
-Everything here is read-only; mutations stay in their existing commands.
+Session manifests can also write a new pin outside the evidence directory.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ AGENT_COMMANDS = (
     "usage",
     "selfevolve",
     "report",
+    "session-manifest",
 )
 
 
@@ -43,12 +44,15 @@ def dispatch(argv: list[str]) -> int:
                     'Install the paid ClawMetry extension to use session investigations.',
                     _common.EXIT_ENTITLEMENT)
             return int(result)
-        if argv and argv[0] == "report":
+        if argv and argv[0] in ("report", "session-manifest"):
             import argparse
-            from clawmetry.cli_cmds import report
+            if argv[0] == "report":
+                from clawmetry.cli_cmds import report as command
+            else:
+                from clawmetry.cli_cmds import session_manifest as command
 
             parser = argparse.ArgumentParser(prog="clawmetry")
-            report.register(parser.add_subparsers(dest="cmd"))
+            command.register(parser.add_subparsers(dest="cmd"))
         else:
             parser = _common.build_parser()
         args = parser.parse_args(argv)

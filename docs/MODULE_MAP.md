@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-400 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+402 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -387,6 +387,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/selfhosted.py` | medium | clawmetry.selfhosted — ClawMetry Enterprise single-tenant server mode. |
 | `clawmetry/session_content.py` | medium | Bounded repair of session content written before session redaction. |
 | `clawmetry/session_context.py` | medium | Inputs & context: what the agent was actually given, per session. |
+| `clawmetry/session_manifest.py` | medium | Pin a frozen digital session directory and compare it with a trusted receipt. |
 | `clawmetry/session_titles.py` | medium | ChatGPT-style session titles from the first real user prompt. |
 | `clawmetry/setup_prompt.py` | small | the copy-paste prompt you hand your agent. |
 | `clawmetry/siem.py` | small | OSS delegating shim after the impl moved to clawmetry-pro. |
@@ -460,6 +461,7 @@ Subcommands dispatched by `clawmetry/cli.py`.
 | `clawmetry/cli_cmds/progress.py` | small | `clawmetry progress` — is the agent actually getting anywhere? |
 | `clawmetry/cli_cmds/report.py` | small | Show local Claude Code and Codex usage without a store. |
 | `clawmetry/cli_cmds/selfevolve.py` | small | `clawmetry selfevolve` — OSS 402 stub for the Pro self-improvement engine. |
+| `clawmetry/cli_cmds/session_manifest.py` | small | CLI for frozen digital session directories. |
 | `clawmetry/cli_cmds/sessions.py` | medium | `clawmetry sessions` — list sessions; drill into one with facets. |
 | `clawmetry/cli_cmds/usage.py` | small | `clawmetry usage` — token/cost analytics from the terminal. |
 | `clawmetry/cli_cmds/waste.py` | small | `clawmetry waste` — the re-read tax, from the terminal. |
