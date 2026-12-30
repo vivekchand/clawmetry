@@ -9,6 +9,14 @@
       "cost_usd": 0.006,
       "day": "2026-01-02",
       "event_count": 3,
+      "origin_counts": [
+        3,
+        0,
+        0,
+        3,
+        0,
+        0
+      ],
       "token_count": 60
     },
     {
@@ -16,6 +24,14 @@
       "cost_usd": 0.004,
       "day": "2026-01-02",
       "event_count": 1,
+      "origin_counts": [
+        1,
+        0,
+        0,
+        1,
+        0,
+        0
+      ],
       "token_count": 40
     }
   ]
