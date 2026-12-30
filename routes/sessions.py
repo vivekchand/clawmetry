@@ -43,6 +43,7 @@ from flask import Blueprint, jsonify, request, Response
 from clawmetry._gate import gate
 from clawmetry.config import is_local_store_read_enabled, hide_clawmetry_session
 from clawmetry._gate import gate
+from clawmetry import cost_origin as _origin
 from clawmetry import event_shape as _event_shape
 from routes._dedupe import build_sibling_bucket_max, is_sibling_dup
 
@@ -4046,24 +4047,14 @@ def _stamp_cost_breakdown(payload, source, *, blended_rows=0):
                         "cache_saved_usd", "compression_recoverable_usd",
                         "downstream_cost_usd"):
             entries["top10[]." + row_key] = entries["sessions[]." + row_key]
-        _pv.stamp(payload, entries)
+        _origin.breakdown(_pv.stamp(payload, entries))
     except Exception:
         pass
     return payload
 
 
 def _try_local_store_cost_breakdown():
-    """Fast path for /api/sessions/cost-breakdown. Aggregates per-session
-    total cost + tokens straight out of DuckDB's ``sessions`` view.
-
-    Issue #1088: routes through the daemon HTTP proxy first (cross-process
-    safe), with a direct ``get_store()`` fallback for single-process boots.
-
-    Returns ``None`` to defer to ``_compute_transcript_analytics`` if:
-      - neither path can reach the local store
-      - the sessions table is empty
-      - any unexpected error happens
-    """
+    """Use deduped session aggregates from the daemon or the local store."""
     rows = _ls_call("query_sessions", limit=1000)
     if not rows:
         return None
@@ -4088,6 +4079,7 @@ def _try_local_store_cost_breakdown():
             "session_id": sid,
             "tokens": tokens,
             "cost_usd": round(cost, 6),
+            "origin_counts": _origin.row_counts(r),
             "model": "",  # not stored at session level; UI tolerates blank
             "day": day,
             "start_ts": start_ts,
@@ -4218,7 +4210,8 @@ def api_sessions_cost_breakdown():
         cost = s.get("cost_usd", 0.0) or 0.0
         tokens = s.get("tokens", 0) or 0
         # Estimate cost from tokens if cost is zero
-        if cost == 0.0 and tokens > 0:
+        blended = cost == 0.0 and tokens > 0 and not _origin.reported_cost(s)
+        if blended:
             cost = tokens * usd_per_token
             blended_rows += 1
         result.append(
@@ -4226,6 +4219,7 @@ def api_sessions_cost_breakdown():
                 "session_id": s.get("session_id", ""),
                 "tokens": tokens,
                 "cost_usd": round(cost, 6),
+                "origin_counts": _origin.counts(cost, tokens, _origin.ESTIMATED) if blended else _origin.row_counts(s),
                 "model": s.get("model", "unknown"),
                 "day": s.get("day", ""),
                 "start_ts": s.get("start_ts", 0),
@@ -5035,10 +5029,7 @@ def _stamp_row_usage(messages: list, mark: int, ev: dict) -> None:
         cost = float(ev.get("cost_usd") or 0.0)
     except (TypeError, ValueError):
         return
-    if tokens > 0:
-        messages[mark].setdefault("tokens", tokens)
-    if cost > 0:
-        messages[mark]["cost_usd"] = cost
+    _origin.message_usage(messages[mark], ev, tokens, cost)
 
 
 def _anthropic_tool_turns(blocks, ts_ms, name_by_id):
@@ -5429,6 +5420,7 @@ def _try_local_store_transcript(session_id: str, _events=None, _msg_cap: int = 5
     messages: list[dict] = []
     model = None
     total_tokens = 0
+    origins = [0] * 6
     first_ts = None
     last_ts = None
     # Anthropic ``tool_result`` blocks reference their call by id only; map
@@ -5502,7 +5494,7 @@ def _try_local_store_transcript(session_id: str, _events=None, _msg_cap: int = 5
             if not model:
                 model = obj.get("modelId") or obj.get("model") or ev.get("model")
             data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
-            total_tokens += _openclaw_event_tokens(data)
+            total_tokens += _origin.transcript_tokens(origins, ev, _openclaw_event_tokens(data))
             # Issue #564: surface decoding params on assistant turns so the UI
             # can show the "T=… top_p=… max=…" pill inline with the reply.
             decoding = _extract_decoding_params(obj)
@@ -5531,10 +5523,10 @@ def _try_local_store_transcript(session_id: str, _events=None, _msg_cap: int = 5
                 model = msg_obj.get("model") or obj.get("model") or ev.get("model")
             usage = msg_obj.get("usage")
             if isinstance(usage, dict):
-                total_tokens += usage.get("total_tokens", 0) or (
+                total_tokens += _origin.transcript_tokens(origins, ev, usage.get("total_tokens", 0) or (
                     (usage.get("input_tokens", 0) or 0)
                     + (usage.get("output_tokens", 0) or 0)
-                )
+                ))
             tool_turns, block_text, thinking_text = _anthropic_tool_turns(
                 msg_obj.get("content"), ts_ms, tool_name_by_id)
             _mark = len(messages)
@@ -5584,9 +5576,9 @@ def _try_local_store_transcript(session_id: str, _events=None, _msg_cap: int = 5
             model = obj.get("model") or ev.get("model")
         usage = obj.get("usage", {})
         if isinstance(usage, dict):
-            total_tokens += usage.get("total_tokens", 0) or (
+            total_tokens += _origin.transcript_tokens(origins, ev, usage.get("total_tokens", 0) or (
                 usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
-            )
+            ))
         if content or role in ("user", "assistant", "system"):
             msg_entry = {"role": role, "content": content, "timestamp": ts_ms}
             # Family-adapter thinking rows (Claude Code extended-thinking
@@ -5672,11 +5664,10 @@ def _try_local_store_transcript(session_id: str, _events=None, _msg_cap: int = 5
         "intent_source": _intent.get("intent_source") or "",
         "_source": "local_store",
     }
-    # Per-message cost is what the Sessions tab's per-turn and per-tool chips
-    # sum and print (REQ-OBS-CEA-025.8). The hosted snapshot's transcripts
-    # slice reuses this dict, so the basis reaches the hosted replay too.
+    # REQ-OBS-CEA-025.8 covers the transcript and its hosted copy.
     try:
         from clawmetry import cost_basis_surfaces as _cost_labels
+        _origin.figures(ret, origins, token_key="totalTokens")
         _cost_labels.stamp(ret, _cost_labels.transcript_entries(
             "DuckDB events on this node"))
     except Exception:
