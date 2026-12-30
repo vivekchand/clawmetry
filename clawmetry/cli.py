@@ -1401,20 +1401,17 @@ def _cmd_connect(args) -> None:
         print(f"  {enc_key}")
         print()
 
-    # --no-daemon: skip daemon start (managed by supervisord externally)
+    # Normal connect archives at daemon startup. Managed or deferred sync can start later.
+    if getattr(args, "no_daemon", False) or getattr(args, "defer_sync", False):
+        try:
+            from clawmetry.history_archive import archive_if_due
+            archive_if_due()
+        except Exception as error:
+            print(f"Cannot start the history archive. {error}", file=sys.stderr)
     if getattr(args, "no_daemon", False):
         print()
         return
 
-    # Default (2026-06-01): start the sync daemon immediately on connect, so
-    # the dashboard populates without an extra step. A user who runs
-    # `clawmetry connect` wants their observability now; the previous deferred
-    # default ("Sync is paused") was a confusing trap where the node never
-    # heartbeated and the dashboard stayed empty. Pass `--defer-sync` to keep
-    # the old behavior (e.g. provisioning a node you do not want syncing yet).
-    # `--start-sync-now` no longer changes anything here (sync-on-connect is
-    # the default); its remaining effect is upstream — it skips the ownership
-    # OTP for keys pasted from the authenticated dashboard command.
     if getattr(args, "defer_sync", False):
         print("  Sync is paused (--defer-sync). Start it whenever you're ready:")
         print("    clawmetry sync")

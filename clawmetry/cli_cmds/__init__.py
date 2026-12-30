@@ -12,7 +12,8 @@ daemon HTTP proxy when the sync daemon owns the writer lock, direct read-only
 DuckDB in single-process installs.
 
 Grammar (one rule, no exceptions): ``clawmetry NOUN [ID] [read-facet flags]``.
-Session manifests can also write a new pin outside the evidence directory.
+Archive-history writes local preservation copies. Session manifests can
+also write a new pin outside the evidence directory.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ AGENT_COMMANDS = (
     "selfevolve",
     "report",
     "session-manifest",
+    "archive-history",
 )
 
 
@@ -44,12 +46,14 @@ def dispatch(argv: list[str]) -> int:
                     'Install the paid ClawMetry extension to use session investigations.',
                     _common.EXIT_ENTITLEMENT)
             return int(result)
-        if argv and argv[0] in ("report", "session-manifest"):
+        if argv and argv[0] in ("report", "session-manifest", "archive-history"):
             import argparse
             if argv[0] == "report":
                 from clawmetry.cli_cmds import report as command
-            else:
+            elif argv[0] == "session-manifest":
                 from clawmetry.cli_cmds import session_manifest as command
+            else:
+                from clawmetry.cli_cmds import archive_history as command
 
             parser = argparse.ArgumentParser(prog="clawmetry")
             command.register(parser.add_subparsers(dest="cmd"))

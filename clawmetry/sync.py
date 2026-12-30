@@ -26472,6 +26472,14 @@ def run_daemon() -> None:
     # done, instead of starting a second daemon mid-drain.
     _install_shutdown_handlers()
     _start_lock_heartbeat()
+    archive_if_due = None
+    try:
+        from clawmetry.history_archive import archive_if_due as _archive_if_due
+        archive_if_due = _archive_if_due
+        archive_if_due()
+    except Exception as error:
+        archive_if_due = None
+        log.warning("Cannot start the history archive. %s", error)
 
     # Open-core plugin discovery. dashboard.py runs this at import time so the
     # dashboard process picks up entry-point plugins (clawmetry-pro adapters,
@@ -27987,6 +27995,13 @@ def run_daemon() -> None:
                     # `send_heartbeat` already covers retry, and the next
                     # cycle inherits whatever interval we set here.
                     heartbeat_interval = HEARTBEAT_INTERVAL_SLOW
+
+            # History protection re-check (hourly inside archive_if_due,
+            # which never raises). Kept at the end of the cycle body on
+            # purpose: the fault-isolation tests exec cycle slices with a
+            # controlled namespace and must not meet this name.
+            if archive_if_due:
+                archive_if_due()
 
         except Exception as e:
             # #2073: self-heal DuckDB ART-index corruption from a prior
