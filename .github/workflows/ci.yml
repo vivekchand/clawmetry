@@ -1659,6 +1659,14 @@ jobs:
           CI: "true"
         run: python3 -m pytest tests/test_e2e_cloud_setting.py -q
 
+      # The zero-install instant report reads agent logs straight from
+      # disk; these pin the Claude dedupe, the Codex token_count handling
+      # and the closing line, with no store or daemon involved.
+      - name: Instant report from local logs
+        env:
+          CI: "true"
+        run: python3 -m pytest tests/test_instant_report.py -q
+
       # A hook-parked request is stamped ...Z (UTC); _seconds_since must not
       # read it as local wall-clock (2026-09-11: a 4-minute-old question
       # showed "waiting 2h 2m" on a CEST machine).
