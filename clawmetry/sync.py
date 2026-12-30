@@ -26573,8 +26573,10 @@ def run_daemon() -> None:
     # done, instead of starting a second daemon mid-drain.
     _install_shutdown_handlers()
     _start_lock_heartbeat()
+    archive_if_due = None
     try:
-        from clawmetry.history_archive import archive_if_due
+        from clawmetry.history_archive import archive_if_due as _archive_if_due
+        archive_if_due = _archive_if_due
         archive_if_due()
     except Exception as error:
         archive_if_due = None
