@@ -4884,8 +4884,22 @@ function _renderOverviewHero() {
   var _liveKnown = !!(_live && _live.available);
   if (_liveKnown) busy = _working > 0;
 
-  // Name the runtime for filtered live session counts. Use _liveRt because
-  // _scoped is not initialized yet.
+  // Headline. Say the number and let it carry the news; fall back to the old
+  // single-boolean sentence only when the session list can't be read.
+  //
+  // NAME THE RUNTIME WHEN SCOPED. These counts come from
+  // /api/live-sessions?runtime=<id>, so under a filter they describe ONE
+  // runtime while the sentence described the machine. Founder report
+  // 2026-10-07: with the switcher on Codex (genuinely idle) the hero read
+  // "It's idle right now." directly beneath a red CRITICAL banner about a
+  // Claude Code agent that was running at that moment. Both were true and
+  // the screen still contradicted itself, because only one of them said
+  // which runtime it meant. FLYWHEEL section 0a.2 is the rule: a number
+  // shown under a runtime filter either scopes or says it is node-wide,
+  // and a scoped number phrased node-wide breaks it from the other side.
+  // NB: `_scoped` is declared further down, so it is hoisted-but-undefined
+  // here and would silently disable this. Derive it from _liveRt, which is
+  // already in hand.
   // The endpoint refuses the realtime claim when the process table shows
   // agents the store has not caught up with. Honour that refusal here: the
   // recency fallback below would otherwise step in and assert "working"
