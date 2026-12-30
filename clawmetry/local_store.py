@@ -45,6 +45,7 @@ import logging
 import os
 import subprocess
 import sys
+from clawmetry import cost_origin as _origin
 from clawmetry import ccr as _ccr  # reversible event-payload compression (#2843)
 from clawmetry import event_shape as _event_shape  # v15 typed event columns
 from clawmetry import nonsecret_hash as _nsh
@@ -736,6 +737,7 @@ _DDL = [
         token_count     INTEGER,
         model           VARCHAR,
         created_at      BIGINT NOT NULL,
+        cost_origin VARCHAR, usage_origin VARCHAR,
         chain_prev_hash VARCHAR,
         chain_hash      VARCHAR,
         runtime_kind    VARCHAR,
@@ -906,6 +908,7 @@ _DDL = [
         cost_usd         DOUBLE  DEFAULT 0,
         sessions         BIGINT  DEFAULT 0,
         active_sessions  BIGINT  DEFAULT 0,
+        origin_counts BIGINT[],
         PRIMARY KEY (day, runtime)
     )
     """,
@@ -3117,6 +3120,9 @@ def _session_phase_row(row) -> dict:
 # Idempotent: safe to call on a v2 store.
 
 _MIGRATIONS_V2 = [
+    ("events", "cost_origin", "VARCHAR"),
+    ("events", "usage_origin", "VARCHAR"),
+    ("rollup_runtime_daily", "origin_counts", "BIGINT[]"),
     ("sessions", "redaction_version", "INTEGER DEFAULT 0"),
     ("rollup_session", "redaction_version", "INTEGER DEFAULT 0"),
     # Existing 0.12.164 stores have `events` without agent_type — backfill it
@@ -4416,7 +4422,7 @@ def heal_index_corruption() -> int:
 # Fixed CTE: its only interpolation is built from allowlisted internal identifiers.
 _DEDUPED_EVENTS_CTE = f"""
   _ranked AS (
-    SELECT session_id, ts, cost_usd, token_count, model, event_type,
+    SELECT session_id, ts, cost_usd, token_count, model, event_type, cost_origin, usage_origin,
       CASE event_type
         WHEN 'assistant'       THEN 2
         WHEN 'message'         THEN 2
@@ -12904,13 +12910,15 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                 ev AS (
                     SELECT session_id,
                            SUM(COALESCE(token_count, 0)) AS tok,
-                           SUM(COALESCE(cost_usd, 0.0))  AS cost,
+                           SUM(COALESCE(cost_usd, 0.0))  AS cost, {_origin.COUNT_SQL} AS origins,
                            MAX(epoch_ms(TRY_CAST(ts AS TIMESTAMPTZ))) AS last_ms
                     FROM deduped GROUP BY session_id
                 ),
                 combined AS (
                     SELECT COALESCE(s.session_id, ev.session_id) AS session_id,
-                           s.agent_type                          AS agent_type,
+                           s.agent_type AS agent_type,
+                           coalesce(try(decode(s.metadata)::JSON)->>'cost_origin', '') AS session_origin,
+                           {_origin.SESSION_SQL} AS origins,
                            GREATEST(COALESCE(s.total_tokens, 0),
                                     COALESCE(ev.tok, 0))         AS tokens,
                            GREATEST(COALESCE(s.cost_usd, 0.0),
@@ -12926,7 +12934,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                        COUNT(*)      AS sessions,
                        SUM(tokens)   AS tokens,
                        SUM(cost_usd) AS cost_usd,
-                       MAX(last_ms)  AS last_activity_ms
+                       MAX(last_ms) AS last_activity_ms, {_origin.SUM_SQL}
                 FROM combined
                 GROUP BY 1
             """  # nosec B608 - interpolates only {rt_case_sessions}, whose own interpolation is a comma-joined run of "?" placeholders sized by len(_NON_OPENCLAW_RUNTIME_PREFIXES), and {_DEDUPED_EVENTS_CTE}, a module-level literal already declared at its definition; every value binds as a parameter
@@ -12944,7 +12952,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                     # (epoch ms). Main terminal sessions never appear in
                     # /api/subagents, so the Overview alive-state needs a
                     # recency signal that covers ALL of a runtime's sessions.
-                    "last_activity_ms": int(r[4] or 0),
+                    "last_activity_ms": int(r[4] or 0), "origin_counts": r[5],
                 }
             # Rolling LAST-24h cost/tokens per runtime, from events in the trailing
             # 24 hours. (A rolling window, not a calendar "today" — a calendar day
@@ -12960,7 +12968,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                 WITH {_DEDUPED_EVENTS_CTE}
                 SELECT {rt_case} AS runtime,
                        SUM(COALESCE(cost_usd, 0.0))    AS cost_24h,
-                       SUM(COALESCE(token_count, 0))   AS tokens_24h
+                       SUM(COALESCE(token_count, 0))   AS tokens_24h, {_origin.COUNT_SQL}
                 FROM deduped
                 WHERE ts >= ?
                 GROUP BY 1
@@ -12972,6 +12980,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                     "cost_24h_usd": 0.0, "tokens_24h": 0})
                 b["cost_24h_usd"] = float(r[1] or 0.0)
                 b["tokens_24h"] = int(r[2] or 0)
+                b["origins_24h"] = r[3]
             by_runtime_model: list[dict[str, Any]] = []
             sql_rtm = f"""
                 WITH {_DEDUPED_EVENTS_CTE}
@@ -13538,7 +13547,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                         i for i in uniq if str(batch[i]["id"]) not in existing
                     ]
                     model_d, runtime_d = _rollup_deltas(
-                        (batch[i], usages[i]) for i in new_idx
+                        ((batch[i], usages[i]) for i in new_idx), origins=True
                     )
                     # Integrity chain (#2200) computed in Python BEFORE the
                     # insert so the hashes ride the INSERT itself — the old
@@ -13816,9 +13825,9 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         "id, agent_type, node_id, agent_id, session_id, workspace_id, "
         "event_type, ts, data, cost_usd, token_count, model, created_at, "
         "runtime_kind, role, block_kind, tool_name, is_error, "
-        "chain_prev_hash, chain_hash"
+        "cost_origin, usage_origin, chain_prev_hash, chain_hash"
     )
-    _EVENT_INSERT_NCOLS = 20
+    _EVENT_INSERT_NCOLS = 22
 
     def _insert_event_rows_locked(self, rows16: list[tuple]) -> None:
         """Bulk INSERT of fully-built event rows (the 20 ``_event_to_row``
@@ -13880,15 +13889,8 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             )
         if runtime_deltas:
             self._conn.executemany(
-                """
-                INSERT INTO rollup_runtime_daily
-                  (day, runtime, tokens, cost_usd, sessions, active_sessions)
-                VALUES (CAST(? AS DATE),?,?,?,0,0)
-                ON CONFLICT (day, runtime) DO UPDATE SET
-                    tokens   = rollup_runtime_daily.tokens   + excluded.tokens,
-                    cost_usd = rollup_runtime_daily.cost_usd + excluded.cost_usd
-                """,
-                [[day, runtime, *vals]
+                _origin.ROLLUP_SQL,
+                [[day, runtime, *vals[:2], vals[2:]]
                  for (day, runtime), vals in runtime_deltas.items()],
             )
 
@@ -14048,7 +14050,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                     cur = self._conn.execute(
                         """
                         SELECT rowid, agent_type, session_id, ts, data,
-                               cost_usd, token_count, model
+                               cost_usd, token_count, model, cost_origin, usage_origin
                         FROM events WHERE rowid > ?
                         ORDER BY rowid LIMIT ?
                         """,
@@ -14059,7 +14061,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                         break
                     last_rowid = rows[-1][0]
                     pairs = []
-                    for (_rid, atype, sid, ts, blob, cost, tokens, model) in rows:
+                    for (_rid, atype, sid, ts, blob, cost, tokens, model, co, uo) in rows:
                         data = None
                         if blob is not None:
                             try:
@@ -14077,11 +14079,11 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                         pseudo = {
                             "agent_type": atype, "session_id": sid, "ts": ts,
                             "cost_usd": cost, "token_count": tokens,
-                            "model": model,
+                            "model": model, "cost_origin": co, "usage_origin": uo,
                             "data": data if isinstance(data, dict) else None,
                         }
                         pairs.append((pseudo, _extract_event_usage(pseudo)))
-                    model_d, runtime_d = _rollup_deltas(pairs)
+                    model_d, runtime_d = _rollup_deltas(pairs, origins=True)
                     self._apply_rollup_deltas_locked(model_d, runtime_d)
                     done += len(rows)
                     log.info(
@@ -14350,7 +14352,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         rows = self._fetch(
             f"""
             SELECT CAST(day AS VARCHAR) AS day, runtime, tokens,
-                   ROUND(cost_usd, 8) AS cost_usd, sessions, active_sessions
+                   ROUND(cost_usd, 8) AS cost_usd, sessions, active_sessions, origin_counts
             FROM rollup_runtime_daily {where}
             ORDER BY day DESC, runtime
             LIMIT ?
@@ -14358,7 +14360,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             params,
         )
         cols = ["day", "runtime", "tokens", "cost_usd", "sessions",
-                "active_sessions"]
+                "active_sessions", "origin_counts"]
         return [dict(zip(cols, r)) for r in rows]
 
     def query_rollup_sessions(
@@ -14668,7 +14670,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         if selective:
             sql = f"""
                 SELECT id, agent_type, node_id, agent_id, session_id, workspace_id,
-                       event_type, ts, data, cost_usd, token_count, model
+                       event_type, ts, data, cost_usd, token_count, model, cost_origin, usage_origin
                 FROM events
                 {where}
                 ORDER BY ts DESC, id DESC
@@ -14677,7 +14679,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         else:
             sql = f"""
                 SELECT id, agent_type, node_id, agent_id, session_id, workspace_id,
-                       event_type, ts, data, cost_usd, token_count, model
+                       event_type, ts, data, cost_usd, token_count, model, cost_origin, usage_origin
                 FROM events
                 WHERE id IN (
                     SELECT id FROM events
@@ -14911,7 +14913,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             params.extend(str(t) for t in event_types)
         sql = f"""
             SELECT id, agent_type, node_id, agent_id, session_id, workspace_id,
-                   event_type, ts, data, cost_usd, token_count, model, created_at
+                   event_type, ts, data, cost_usd, token_count, model, cost_origin, usage_origin, created_at
             FROM events
             WHERE {' AND '.join(clauses)}
             ORDER BY created_at ASC, id ASC
@@ -15099,16 +15101,9 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         }
 
     def backfill_event_costs(self, *, batch: int = 5000) -> int:
-        """#2049: populate ``cost_usd`` for events that arrived without it.
-
-        OpenClaw / OAuth events carry tokens + model but no provider-reported
-        cost, so ``cost_usd`` was NULL/0 and the Cost tab showed ~$0 for heavy
-        usage (1.5M tokens -> $0.008). Recompute the API-equivalent cost from
-        each event's own token split x model pricing (cache-aware) and store
-        it. One bounded batch per call. Idempotent: only rows whose cost_usd
-        is NULL/0 AND whose derived cost is > 0 are written, so re-runs and
-        genuinely-free local-model rows are no-ops. Returns rows updated.
-        Daemon-only (needs the writer connection)."""
+        """Price missing or legacy zero amounts in a bounded daemon batch.
+        Preserve reported zeroes. Return the number of updated rows (#2049).
+        """
         try:
             from clawmetry.providers_pricing import estimate_event_cost_usd
         except Exception:
@@ -15116,7 +15111,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         try:
             rows = self._conn.execute(
                 "SELECT id, data, model FROM events "
-                "WHERE (cost_usd IS NULL OR cost_usd = 0) "
+                "WHERE (cost_usd IS NULL OR (cost_usd = 0 AND cost_origin IS NULL)) "
                 "AND token_count > 0 AND model IS NOT NULL "
                 "LIMIT ?",
                 [int(batch)],
@@ -15175,9 +15170,10 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         try:
             with self._write_lock, _txn(self._conn):
                 self._conn.executemany(
-                    "UPDATE events SET cost_usd = ? WHERE id = ?", updates
+                    _origin.BACKFILL_SQL, updates
                 )
                 self._record_event_changes_locked([row[1] for row in updates])
+            invalidate_aggregate_cache()
         except Exception:
             return 0
         return len(updates)
@@ -15198,7 +15194,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         try:
             rows = self._conn.execute(
                 "SELECT id, data FROM events "
-                "WHERE (cost_usd IS NULL OR cost_usd = 0) "
+                "WHERE (cost_usd IS NULL OR (cost_usd = 0 AND cost_origin IS NULL)) "
                 "AND event_type LIKE 'tts.%' "
                 "LIMIT ?",
                 [int(batch)],
@@ -15241,9 +15237,10 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         try:
             with self._write_lock, _txn(self._conn):
                 self._conn.executemany(
-                    "UPDATE events SET cost_usd = ? WHERE id = ?", updates
+                    _origin.BACKFILL_SQL, updates
                 )
                 self._record_event_changes_locked([row[1] for row in updates])
+            invalidate_aggregate_cache()
         except Exception:
             return 0
         return len(updates)
@@ -15547,34 +15544,14 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             clauses.append("ts <= ?")
             params.append(until)
         where = "WHERE " + " AND ".join(clauses)
-        # Issue #1460: on real OpenClaw v3 installs each LLM turn emits BOTH
-        # an ``assistant`` row AND a sibling ``model.completed`` row ~100 ms
-        # apart, both stamped with the same ``token_count`` + ``cost_usd``.
-        # A naive SUM() over the raw events table doubles every billable
-        # turn. The 5 Python fast paths from #1451 worked around this with
-        # a 2-pass walker (``routes/_dedupe.py``); fixing it here closes
-        # the bug class for ALL consumers (cluster aggregator, anomaly
-        # detector, anyone else who reads ``query_sessions().token_count``).
-        #
-        # Approach: dedupe at the SQL layer by (session_id, ts-rounded-to-
-        # second) bucket, picking the richer envelope (assistant/message >
-        # model.completed). ``event_count`` stays RAW (it's "how many rows
-        # did we record", not "how many billable turns") — only cost_usd
-        # + token_count come from the deduped CTE.
-        #
-        # Issue #1718: add ``message_count`` (renderable-turns count) so
-        # ``/api/transcripts`` can show a row count that matches what
-        # ``/api/transcript/<sid>`` will actually render in the detail
-        # modal. The legacy ``event_count`` is preserved (still raw row
-        # count) so existing callers that want the unfiltered number
-        # (telemetry, audit) keep their semantics; new callers should
-        # prefer ``message_count``.
+        # Sum deduped usage but count all events, including sibling envelopes.
+        # message_count counts renderable turns for the transcript list (#1718).
         renderable_in = _sql_in_clause(_RENDERABLE_EVENT_TYPES)
         sql = f"""
             WITH ranked AS (
               SELECT
                 id, agent_id, session_id, ts, cost_usd, token_count,
-                event_type,
+                event_type, cost_origin, usage_origin,
                 CASE event_type
                   WHEN 'assistant'        THEN 2
                   WHEN 'message'          THEN 2
@@ -15603,7 +15580,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             deduped_sums AS (
               SELECT session_id,
                      COALESCE(SUM(cost_usd), 0)    AS cost_usd_d,
-                     COALESCE(SUM(token_count), 0) AS token_count_d
+                     COALESCE(SUM(token_count), 0) AS token_count_d, {_origin.COUNT_SQL} AS origins
               FROM deduped
               GROUP BY session_id
             )
@@ -15616,7 +15593,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
               SUM(CASE WHEN r.event_type IN {renderable_in}
                        THEN 1 ELSE 0 END)   AS message_count,
               COALESCE(ds.cost_usd_d, 0)    AS cost_usd,
-              COALESCE(ds.token_count_d, 0) AS token_count
+              COALESCE(ds.token_count_d, 0) AS token_count, first(ds.origins)
             FROM ranked r
             LEFT JOIN deduped_sums ds USING (session_id)
             GROUP BY r.session_id, ds.cost_usd_d, ds.token_count_d
@@ -15625,7 +15602,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         """  # nosec B608 - identifiers are literal; every {where} fragment is a string literal whose values bind as ? placeholders
         params.append(int(limit))
         return [_row_to_dict(r, ["session_id","agent_id","started_at","updated_at",
-                                  "event_count","message_count","cost_usd","token_count"])
+                                  "event_count","message_count","cost_usd","token_count","origin_counts"])
                 for r in self._fetch(sql, params)]
 
     def query_heartbeats(
@@ -20198,7 +20175,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             params.extend(_rt_params)
         where = "WHERE " + " AND ".join(clauses)
         sql = f"""
-            SELECT id, ts, session_id, event_type, data, cost_usd
+            SELECT id, ts, session_id, event_type, data, cost_usd, cost_origin, usage_origin
             FROM events
             {where}
             ORDER BY ts ASC, id ASC
@@ -20213,7 +20190,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         # Dedup of the v3 sibling pair (assistant + model.completed for the
         # same LLM turn) lives in _pick_billable_turns, shared with
         # query_usage_facts so both surfaces count exactly the same turns.
-        picks = _pick_billable_turns(rows)
+        picks = _pick_billable_turns(rows, extra=_origin.split_evidence)
 
         # Second pass: aggregate the deduped picks into per-day buckets.
         for payload in picks:
@@ -20234,6 +20211,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             bucket["cache_read_tokens"]  += splits["cache_read_tokens"]
             bucket["cache_write_tokens"] += splits["cache_write_tokens"]
             bucket["cost_usd"]           += cost_val
+            _origin.split_counts(bucket, payload)
             bucket["event_count"]        += 1
             if payload["etype"] == "usage":
                 bucket["independent_tokens"] = bucket.get("independent_tokens", 0) + sum(splits.values())
@@ -20558,7 +20536,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             WITH ranked AS (
               SELECT
                 id, session_id, agent_id, ts, cost_usd, token_count,
-                event_type,
+                event_type, cost_origin, usage_origin,
                 {_DAY_EXPR} AS day,
                 CASE event_type
                   WHEN 'assistant'        THEN 2
@@ -20586,7 +20564,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
             deduped_sums AS (
               SELECT day, agent_id,
                      COALESCE(SUM(cost_usd), 0)    AS cost_usd_d,
-                     COALESCE(SUM(token_count), 0) AS token_count_d
+                     COALESCE(SUM(token_count), 0) AS token_count_d, {_origin.COUNT_SQL} AS origins
               FROM deduped
               GROUP BY day, agent_id
             )
@@ -20595,14 +20573,14 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
               r.agent_id,
               COUNT(r.id)                   AS event_count,
               COALESCE(ds.cost_usd_d, 0)    AS cost_usd,
-              COALESCE(ds.token_count_d, 0) AS token_count
+              COALESCE(ds.token_count_d, 0) AS token_count, first(ds.origins)
             FROM ranked r
             LEFT JOIN deduped_sums ds
               ON ds.day = r.day AND ds.agent_id IS NOT DISTINCT FROM r.agent_id
             GROUP BY r.day, r.agent_id, ds.cost_usd_d, ds.token_count_d
             ORDER BY r.day DESC
         """  # nosec B608 - the interpolations are the module constants _DAY_EXPR and _EVENT_TURN_KEY_EXPR plus {where}, joined from string literals in this method (the runtime scope comes from _runtime_session_id_clause, whose three shapes are literals); every caller value binds as a ? placeholder
-        _rows = [_row_to_dict(r, ["day","agent_id","event_count","cost_usd","token_count"])
+        _rows = [_row_to_dict(r, ["day","agent_id","event_count","cost_usd","token_count","origin_counts"])
                  for r in self._fetch(sql, params)]
         if _AGG_CACHE_TTL > 0:
             with _AGG_CACHE_LOCK:
@@ -21946,7 +21924,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
 
 _EVENT_COLS = [
     "id", "agent_type", "node_id", "agent_id", "session_id", "workspace_id",
-    "event_type", "ts", "data", "cost_usd", "token_count", "model",
+    "event_type", "ts", "data", "cost_usd", "token_count", "model", "cost_origin", "usage_origin",
 ]
 
 
@@ -21990,7 +21968,9 @@ def _extract_event_usage(e: dict[str, Any]) -> dict[str, Any]:
     Never raises: any extraction failure quietly leaves the field as None
     so the store stays a permissive ingest path (#1129)."""
     cost = e.get("cost_usd")
+    origin = e.get("cost_origin", _origin.recorded(cost))
     tokens = e.get("token_count")
+    usage_origin = e.get("usage_origin", _origin.recorded(tokens))
     model = e.get("model")
     provider = e.get("provider")
 
@@ -21998,6 +21978,7 @@ def _extract_event_usage(e: dict[str, Any]) -> dict[str, Any]:
              ti: int | None = None, to: int | None = None) -> dict[str, Any]:
         return {
             "cost": cost, "tokens": tokens, "model": model,
+            "cost_origin": origin, "usage_origin": usage_origin,
             "tokens_in": int(ti or 0), "tokens_out": int(to or 0),
             "cache_read": int(cr or 0), "cache_write": int(cw or 0),
         }
@@ -22033,11 +22014,13 @@ def _extract_event_usage(e: dict[str, Any]) -> dict[str, Any]:
                 t = lcu.get("total")
                 i = lcu.get("input") or 0
                 o = lcu.get("output") or 0
+                source = _origin.token_source(t)
                 if t is None and (i or o):
                     t = int(i) + int(o)
                 if t:
                     try:
                         tokens = int(t)
+                        usage_origin = source
                     except (TypeError, ValueError):
                         pass
                 if i:
@@ -22059,11 +22042,13 @@ def _extract_event_usage(e: dict[str, Any]) -> dict[str, Any]:
                 t = usage.get("totalTokens") or usage.get("total_tokens")
                 i = usage.get("inputTokens") or usage.get("input_tokens") or 0
                 o = usage.get("outputTokens") or usage.get("output_tokens") or 0
+                source = _origin.token_source(t)
                 if t is None and (i or o):
                     t = int(i) + int(o)
                 if t:
                     try:
                         tokens = int(t)
+                        usage_origin = source
                     except (TypeError, ValueError):
                         pass
                 if i and tokens_in is None:
@@ -22083,6 +22068,7 @@ def _extract_event_usage(e: dict[str, Any]) -> dict[str, Any]:
                     if ct is not None:
                         try:
                             cost = float(ct)
+                            origin = _origin.REPORTED
                         except (TypeError, ValueError):
                             pass
 
@@ -22093,11 +22079,13 @@ def _extract_event_usage(e: dict[str, Any]) -> dict[str, Any]:
                 t = u.get("total_tokens") or u.get("totalTokens")
                 i = u.get("input_tokens") or u.get("inputTokens") or 0
                 o = u.get("output_tokens") or u.get("outputTokens") or 0
+                source = _origin.token_source(t)
                 if t is None and (i or o):
                     t = int(i) + int(o)
                 if t:
                     try:
                         tokens = int(t)
+                        usage_origin = source
                     except (TypeError, ValueError):
                         pass
                 if i and tokens_in is None:
@@ -22162,6 +22150,7 @@ def _extract_event_usage(e: dict[str, Any]) -> dict[str, Any]:
             )
             if est is not None:
                 cost = float(est)
+                origin = _origin.ESTIMATED
         except Exception:
             pass
 
@@ -22179,7 +22168,7 @@ def _event_day(ts: Any) -> str | None:
 
 
 def _rollup_deltas(
-    pairs: Iterable[tuple[dict[str, Any], dict[str, Any]]],
+    pairs: Iterable[tuple[dict[str, Any], dict[str, Any]]], *, origins=False,
 ) -> tuple[dict[tuple, list], dict[tuple, list]]:
     """Aggregate ``(event, usage)`` pairs (usage from
     :func:`_extract_event_usage`) into per-key rollup increments.
@@ -22224,12 +22213,7 @@ def _rollup_deltas(
         tokens = int(u["tokens"] or 0)
         cost = float(u["cost"] or 0.0)
         rk = (day, runtime)
-        racc = runtime_d.get(rk)
-        if racc is None:
-            runtime_d[rk] = [tokens, cost]
-        else:
-            racc[0] += tokens
-            racc[1] += cost
+        _origin.accumulate(runtime_d, rk, u, tokens, cost, origins)
         model = u["model"]
         if not model:
             continue
@@ -22285,7 +22269,7 @@ def _event_to_row(e: dict[str, Any], usage: dict[str, Any] | None = None) -> tup
         int(time.time() * 1000),
         e.get("runtime_kind") or None,
         # v15 Trail typed columns, stamped on every new row (clawmetry.event_shape).
-        role, block_kind, tool_name, is_error,
+        role, block_kind, tool_name, is_error, u["cost_origin"], u["usage_origin"],
     )
 
 
@@ -23013,7 +22997,7 @@ def _pick_billable_turns(rows, extra=None):
             cost_val = float(col_cost or 0.0)
         except (TypeError, ValueError):
             cost_val = 0.0
-        if cost_val <= 0:
+        if cost_val <= 0 and not _origin.reported_zero(row):
             cost_val = _extract_usage_cost(data)
 
         this_pri = _priority(etype)

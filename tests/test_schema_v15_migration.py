@@ -105,7 +105,7 @@ def v14_store(tmp_path, monkeypatch):
 
 
 def _cols(store, table):
-    return {r[1] for r in store._conn.execute(f"PRAGMA table_info('{table}')").fetchall()}
+    return {r[1] for r in store._read_cursor().execute(f"PRAGMA table_info('{table}')").fetchall()}
 
 
 def test_v15_adds_typed_event_columns_and_intent(v14_store):
@@ -120,7 +120,7 @@ def test_v15_adds_typed_event_columns_and_intent(v14_store):
     assert {"role", "block_kind", "tool_name", "is_error"} <= ev
     se = _cols(store, "sessions")
     assert {"intent", "intent_source"} <= se
-    ver = store._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+    ver = store._read_cursor().execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
     assert ver == ls.SCHEMA_VERSION, (
         "an opened store must be stamped at the version the code declares"
     )
@@ -128,13 +128,13 @@ def test_v15_adds_typed_event_columns_and_intent(v14_store):
 
 def test_v15_keeps_legacy_rows_with_null_typed_columns(v14_store):
     store, _ls, sid = v14_store
-    rows = store._conn.execute(
+    rows = store._read_cursor().execute(
         "SELECT id, role, block_kind FROM events WHERE session_id = ? ORDER BY id", [sid]
     ).fetchall()
     assert [r[0] for r in rows] == ["l1", "l2", "l3", "l4"]
     # No startup scan rewrote them: that is the lazy back-fill's job.
     assert all(r[1] is None and r[2] is None for r in rows)
-    intent = store._conn.execute(
+    intent = store._read_cursor().execute(
         "SELECT intent, intent_source FROM sessions WHERE session_id = ?", [sid]).fetchone()
     assert intent == (None, None)
 
@@ -143,13 +143,13 @@ def test_v15_lazy_backfill_types_legacy_rows_and_sets_intent(v14_store):
     store, _ls, sid = v14_store
     # Bounded: limit=2 classifies two rows and leaves the rest NULL.
     assert store.backfill_event_shapes(limit=2) == 2
-    remaining = store._conn.execute(
+    remaining = store._read_cursor().execute(
         "SELECT COUNT(*) FROM events WHERE block_kind IS NULL").fetchone()[0]
     assert remaining == 2
     assert store.backfill_event_shapes(limit=500) == 2
     assert store.backfill_event_shapes(limit=500) == 0  # idles to zero work
     typed = dict(
-        (r[0], (r[1], r[2], r[3], r[4])) for r in store._conn.execute(
+        (r[0], (r[1], r[2], r[3], r[4])) for r in store._read_cursor().execute(
             "SELECT id, role, block_kind, tool_name, is_error FROM events").fetchall())
     assert typed["l1"] == ("user", "text", None, False)
     assert typed["l2"] == ("assistant", "tool_use", "Edit", False)
@@ -157,7 +157,7 @@ def test_v15_lazy_backfill_types_legacy_rows_and_sets_intent(v14_store):
     assert typed["l4"] == (None, "other", None, False)  # stamped, never revisited
 
     assert store.backfill_session_intents(limit=25) == 1
-    intent, source = store._conn.execute(
+    intent, source = store._read_cursor().execute(
         "SELECT intent, intent_source FROM sessions WHERE session_id = ?", [sid]).fetchone()
     assert intent == "Refactor the billing module so invoices round correctly"
     assert source == "events"
@@ -172,7 +172,7 @@ def test_v15_migration_is_idempotent_on_reopen(v14_store, monkeypatch):
     again = ls.get_store()
     try:
         assert {"role", "block_kind", "tool_name", "is_error"} <= _cols(again, "events")
-        assert again._conn.execute(
+        assert again._read_cursor().execute(
             "SELECT COUNT(*) FROM schema_version WHERE version = ?",
             [ls.SCHEMA_VERSION]).fetchone()[0] == 1, (
             "re-opening must not re-stamp: exactly one row at the current "
@@ -183,23 +183,25 @@ def test_v15_migration_is_idempotent_on_reopen(v14_store, monkeypatch):
                       "event_type": "message", "ts": "2026-09-01T00:00:00Z",
                       "data": {"role": "assistant", "content": "typed on write"}})
         again._flush_now()
-        row = again._conn.execute(
-            "SELECT role, block_kind FROM events WHERE id = 'n1'").fetchone()
+        row = again._fetch(
+            "SELECT role, block_kind FROM events WHERE id = 'n1'", [])[0]
         assert row == ("assistant", "text")
     finally:
         again.stop(flush=True)
 
 
 def test_event_to_row_stamps_typed_columns_on_insert():
-    """The insert path types every row: 14 legacy columns + 4 typed ones
+    """The insert path types every row: 14 legacy columns + 4 typed columns + 2 origins
     (+ 2 chain columns appended by the flush), matching _EVENT_INSERT_COLS."""
     import clawmetry.local_store as ls
     row = ls._event_to_row({"id": "r1", "node_id": "n", "event_type": "tool_result",
                             "ts": "2026-09-01T00:00:00Z",
                             "data": {"role": "user", "content": "boom", "tool_name": "Bash",
                                      "extra": {"toolUseId": "c1", "isError": True}}})
-    assert len(row) == 18
-    assert row[-4:] == ("tool", "tool_result", "Bash", True)
-    assert ls.LocalStore._EVENT_INSERT_NCOLS == 20
+    assert len(row) == 20
+    assert row[14:18] == ("tool", "tool_result", "Bash", True)
+    assert ls.LocalStore._EVENT_INSERT_NCOLS == 22
     assert ls.LocalStore._EVENT_INSERT_COLS.split(", ")[14:18] == \
         ["role", "block_kind", "tool_name", "is_error"]
+    assert row[18:] == (None, None)
+    assert ls.LocalStore._EVENT_INSERT_COLS.split(", ")[18:20] == ["cost_origin", "usage_origin"]

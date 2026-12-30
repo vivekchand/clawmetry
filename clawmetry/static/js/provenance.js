@@ -145,6 +145,19 @@
     return lines.filter(Boolean).join('\n');
   }
 
+  function fleetMoney(payload, key) {
+    return '$' + Number((payload && payload[key]) || 0).toFixed(2) + origin(payload, key);
+  }
+
+  function tokenOrigins(usage) {
+    if (!usage) return;
+    [['tokens-today', 'today'], ['token-rate', 'month']].forEach(function (pair) {
+      var el = document.getElementById(pair[0]);
+      var chip = origin(usage, pair[1]);
+      if (el && chip) el.insertAdjacentHTML('beforeend', chip);
+    });
+  }
+
   // ── The badge ───────────────────────────────────────────────────────────────
   // opts.compact  one letter instead of the word (dense tables)
   // opts.label    a name for the figure, shown as the tooltip's first line
@@ -153,6 +166,30 @@
   // of a dollar amount is asking. The explanation is reachable without a
   // mouse: the badge takes keyboard focus, shows the same text on focus
   // (data-tip, styled in dashboard.css) and carries it as a description.
+  function origin(payload, key) {
+    var entry = key ? of(payload, key) : payload;
+    if (!entry || isUnknown(entry) || (key && payload[key] == null)) return '';
+    var inputs = entry.inputs || {};
+    var label, hint;
+    if (entry.origin === 'runtime_reported') {
+      label = 'Official';
+      hint = 'The runtime reported this figure. It does not confirm an invoice charge.';
+    } else if (entry.origin === 'estimated') {
+      label = 'Estimated';
+      hint = 'ClawMetry calculated or allocated this figure.';
+    } else if (entry.origin === 'mixed') {
+      label = 'Mixed';
+      hint = 'This figure includes reported and estimated values.';
+      if (inputs.runtime_reported && inputs.estimated) {
+        label += ' (' + inputs.runtime_reported + ' reported, ' + inputs.estimated + ' estimated)';
+      }
+    } else return '';
+    if (inputs.unknown) hint += ' The source is unknown for ' + inputs.unknown + ' contributions.';
+    return ' <span class="cm-prov cm-origin" tabindex="0" role="note" title="' + esc(hint)
+      + '" data-tip="' + esc(hint) + '" aria-label="' + esc(label + '. ' + hint)
+      + '">' + esc(label) + '</span>';
+  }
+
   function badge(entry, opts) {
     opts = opts || {};
     var e = entry || UNLABELLED;
@@ -170,7 +207,7 @@
       + ' data-tip="' + esc(t) + '"'
       + ' aria-label="' + esc((opts.label ? opts.label + ': ' : '') + text
                               + '. ' + t.replace(/\n/g, ' '))
-      + '">' + esc(text) + '</span>';
+      + '">' + esc(text) + '</span>' + (opts.noOrigin ? '' : origin(e));
   }
 
   // ── Formatting a figure ─────────────────────────────────────────────────────
@@ -318,7 +355,8 @@
     MEASURED: MEASURED, DERIVED: DERIVED,
     ESTIMATED: ESTIMATED, UNKNOWN: UNKNOWN,
     LABEL: LABEL, HINT: HINT, COST_LABEL: COST_LABEL, COST_HINT: COST_HINT,
-    of: of, isUnknown: isUnknown, tip: tip, badge: badge,
+    fleetMoney: fleetMoney, tokenOrigins: tokenOrigins,
+    of: of, origin: origin, isUnknown: isUnknown, tip: tip, badge: badge,
     figure: figure, money: money, score: score, text: text,
     costFigure: costFigure,
     fmtMoney: fmtMoney, fmtScore: fmtScore

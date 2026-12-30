@@ -46,6 +46,7 @@ from typing import Optional
 from flask import Blueprint, jsonify, make_response, request
 from clawmetry._gate import gate
 from clawmetry import provenance as _prov
+from clawmetry import cost_origin as _origin
 from clawmetry import cost_basis as _cost_basis
 from clawmetry import cost_basis_surfaces as _cost_labels
 from clawmetry.config import is_local_store_read_enabled
@@ -440,7 +441,7 @@ def _stamp_usage(result, source, *, runtime=None):
                             "(clawmetry/providers_pricing.py)",
                 window="the last 30 days")
             entries["saved_usd"] = entries["routing_savings_usd"]
-        _prov.stamp(result, entries)
+        _prov.stamp(result, _origin.period_entries(entries))
     except Exception:
         pass
     return result
@@ -462,12 +463,7 @@ def _try_local_store_usage(runtime: Optional[str] = None):
     ``cache_creation_input_tokens``) so the Tokens tab actually shows
     the breakdown on real OpenClaw installs.
     """
-    # Pull pre-rolled day buckets first — these are the "blessed" data
-    # the daemon writes once per ingest. Falls back to live event scan
-    # when aggregates are empty (e.g. fresh install, only events seeded).
-    # Optional ``runtime`` filter is threaded into query_aggregates +
-    # query_daily_usage_splits so filtered totals reuse the same dedupe +
-    # cost math (sum over runtimes == unfiltered, by construction).
+    # Scope both aggregates and splits before deduplication.
     agg_rows = _ls_call("query_aggregates", runtime=runtime)
     if agg_rows is None:
         return None
@@ -487,6 +483,7 @@ def _try_local_store_usage(runtime: Optional[str] = None):
         # query_events has no SQL runtime filter; apply the same prefix logic
         # in Python so the fallback path agrees with the aggregates path.
         evs = _filter_evs_by_runtime(evs, runtime)
+        agg_rows = [dict(ev, day=_ls_iso_day(ev.get("ts", ""))) for ev in evs]
         for ev in evs:
             day = _ls_iso_day(ev.get("ts", ""))
             if not day:
@@ -601,7 +598,7 @@ def _try_local_store_usage(runtime: Optional[str] = None):
 
     import dashboard as _d  # late import — same pattern as other paths
 
-    return _stamp_usage({
+    return _origin.periods(_stamp_usage({
         "source": "local_store",
         "_source": "local_store",
         "days": days,
@@ -638,7 +635,7 @@ def _try_local_store_usage(runtime: Optional[str] = None):
             has_data=bool(month_tok or month_cost or today_tok or today_cost),
         ),
     }, "DuckDB local store (daily_aggregates, rolled by the sync daemon)",
-        runtime=runtime)
+        runtime=runtime), agg_rows, (today_str, week_start, month_start), splits_rows, daily_tokens=daily_tokens)
 
 
 def _finite_float_or_zero(value):
@@ -716,22 +713,17 @@ def _ls_top_sessions_by_cost(limit=20, runtime=None):
         msg_count = s.get("message_count")
         if msg_count is None:
             msg_count = s.get("event_count") or 0
-        # Issue #5979: query_sessions's own SQL already folds "no event ever
-        # priced this session" and "genuinely free" into the same
-        # cost_usd == 0.0 (COALESCE(SUM(cost_usd), 0)). Tokens with a zero
-        # recorded cost is unpriced, not free — same heuristic
-        # routes/components.py::_brain_call_costs uses for the identical
-        # shape of problem on the Flow brain panel. A session with no
-        # tokens at all and $0 cost is legitimately idle and stays $0.00.
+        # Only direct evidence distinguishes a reported zero from an absent price.
         raw_cost = _finite_float_or_zero(s.get("cost_usd"))
         tokens = _nonneg_int_or_zero(s.get("token_count"))
-        is_unpriced = raw_cost == 0 and tokens > 0
+        is_unpriced = raw_cost == 0 and tokens > 0 and not _origin.reported_cost(s)
         out.append({
             "session_id":      sid,
             "agent_id":        s.get("agent_id") or "",
             "model":           model,
             "total_tokens":    tokens,
             "total_cost_usd":  None if is_unpriced else round(raw_cost, 6),
+            "origin_counts": _origin.row_counts(s),
             "message_count":   _nonneg_int_or_zero(msg_count),
             "started_at":      s.get("started_at") or "",
         })
@@ -1806,6 +1798,7 @@ def _apply_oss_24h_cap(result):
             d["tokens"] = 0
             d["cost"] = None
             d["withheld"] = True
+            d.pop(_prov.PROVENANCE_KEY, None)
             d["inputTokens"] = 0
             d["outputTokens"] = 0
             d["cacheReadTokens"] = 0
@@ -3541,6 +3534,7 @@ def _rts_from_rollup():
             "total_turns": total_turns,
             "last_activity_ms": int(agg.get("last_activity_ms") or 0),
         }
+        _origin.runtime_summary(out[rt], agg)
     return out
 
 

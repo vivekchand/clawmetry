@@ -8731,6 +8731,7 @@ FLEET_HTML = r"""
   .stat-card { background: #1a1d27; border: 1px solid #2a2d37; border-radius: 12px; padding: 16px 20px; min-width: 150px; }
   .stat-card .label { font-size: 12px; color: #667; text-transform: uppercase; letter-spacing: 0.5px; }
   .stat-card .value { font-size: 28px; font-weight: 700; margin-top: 4px; }
+  .cm-origin {font-size:11px;padding:2px 5px;border:1px solid #667;border-radius:4px}
   .stat-card .value.green { color: #22c55e; }
   .stat-card .value.red { color: #ef4444; }
   .stat-card .value.blue { color: #0f6fff; }
@@ -8777,7 +8778,7 @@ FLEET_HTML = r"""
   <p style="margin-top:12px"><code>curl -X POST -H "X-Fleet-Key: YOUR_KEY" -H "Content-Type: application/json" \<br>
   -d '{"node_id":"my-node","name":"My Agent"}' http://THIS_HOST/api/nodes/register</code></p>
 </div>
-<script>
+<script src="/static/js/provenance.js"></script><script>
 window.onerror = function(msg, src, line, col, err) {
   if(window._jsErrSent) return;
   window._jsErrSent = true;
@@ -8803,7 +8804,7 @@ async function load() {
     <div class="stat-card"><div class="label">Total Nodes</div><div class="value blue">${s.total_nodes||0}</div></div>
     <div class="stat-card"><div class="label">Online</div><div class="value green">${s.online||0}</div></div>
     <div class="stat-card"><div class="label">Offline</div><div class="value red">${s.offline||0}</div></div>
-    <div class="stat-card"><div class="label">Cost Today</div><div class="value">$${(s.total_cost_today||0).toFixed(2)}</div></div>
+    <div class="stat-card"><div class="label">Cost Today</div><div class="value">${cmProv.fleetMoney(s,'total_cost_today')}</div></div>
     <div class="stat-card"><div class="label">Sessions Today</div><div class="value">${s.total_sessions_today||0}</div></div>
   `;
   renderNodes(allNodes);
@@ -8812,21 +8813,16 @@ function svcDot(label, colorClass) {
   return `<div class="svc-dot"><div class="dot ${colorClass}"></div>${esc(label)}</div>`;
 }
 function renderServiceBar(m) {
-  // Build service status bar from metrics service_status field
   const ss = m.service_status || {};
   if (!ss || Object.keys(ss).length === 0) return '';
   const items = [];
-  // Gateway
   if ('gateway' in ss) items.push(svcDot('GW', ss.gateway ? 'green' : 'red'));
-  // Channels (array of {name, connected})
   const channels = Array.isArray(ss.channels) ? ss.channels : [];
   channels.forEach(function(ch) {
     const c = ch.connected ? 'green' : 'red';
     items.push(svcDot(esc(ch.name||'ch'), c));
   });
-  // Sync daemon
   if ('sync' in ss) items.push(svcDot('sync', ss.sync ? 'green' : 'red'));
-  // Resources (yellow if degraded)
   if ('resources' in ss) {
     const rc = ss.resources === 'ok' ? 'green' : (ss.resources === 'warn' ? 'yellow' : 'red');
     items.push(svcDot('res', rc));
@@ -8842,7 +8838,6 @@ function renderNodes(nodes) {
   grid.innerHTML = nodes.map(n => {
     const m = n.latest_metrics || {};
     const ago = n.last_seen_at ? timeSince(n.last_seen_at) : 'never';
-    const cost = (m.cost && m.cost.today_usd) ? m.cost.today_usd.toFixed(2) : '0.00';
     const sessions = (m.sessions && m.sessions.total_today) || 0;
     const model = m.model || 'unknown';
     const disk = (m.health && m.health.disk_pct) ? m.health.disk_pct.toFixed(0)+'%' : '-';
@@ -8855,7 +8850,7 @@ function renderNodes(nodes) {
       <div class="top"><div class="name">${esc(n.name||n.node_id)}</div><div style="display:flex;align-items:center;gap:6px;">${sandboxedBadge}<div class="status ${n.status}">${n.status}</div></div></div>
       <div class="meta">${esc(n.hostname||'')} - last seen ${ago}</div>
       <div class="metrics">
-        <div class="metric"><div class="ml">Cost Today</div><div class="mv">$${cost}</div></div>
+        <div class="metric"><div class="ml">Cost Today</div><div class="mv">${cmProv.fleetMoney(m.cost,'today_usd')}</div></div>
         <div class="metric"><div class="ml">Sessions</div><div class="mv">${sessions}</div></div>
         <div class="metric"><div class="ml">Model</div><div class="mv">${esc(model)}</div></div>
         <div class="metric"><div class="ml">Disk</div><div class="mv">${disk}</div></div>
