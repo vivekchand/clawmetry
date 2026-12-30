@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-401 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+403 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -270,6 +270,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/harness.py` | small | Resolve installed harnesses when a background service has a minimal PATH. |
 | `clawmetry/harness_bench.py` | medium | Harness Engineering bench: pure scoring math, no I/O. |
 | `clawmetry/harness_templates.py` | medium | Per-harness custom-tab template registry. |
+| `clawmetry/history_archive.py` | medium | Preserve local session files independently of ingestion and cloud sync. |
 | `clawmetry/history_protocol.py` | small | Sealed historical query arguments; the relay sees only opaque routing data. |
 | `clawmetry/hook_ownership.py` | medium | Ownership-aware editing of a shared hooks array. |
 | `clawmetry/hooks.py` | medium | Hook lifecycle manager — install manifest and atomic install/uninstall API. |
@@ -458,6 +459,7 @@ Subcommands dispatched by `clawmetry/cli.py`.
 |---|---|---|
 | `clawmetry/cli_cmds/_common.py` | medium | Shared plumbing for the agent-facing read CLI. |
 | `clawmetry/cli_cmds/activity.py` | small | `clawmetry activity` — the Brain event feed from the terminal. |
+| `clawmetry/cli_cmds/archive_history.py` | small | Copy local session history or show archive coverage. |
 | `clawmetry/cli_cmds/progress.py` | small | `clawmetry progress` — is the agent actually getting anywhere? |
 | `clawmetry/cli_cmds/report.py` | small | Show local Claude Code and Codex usage without a store. |
 | `clawmetry/cli_cmds/selfevolve.py` | small | `clawmetry selfevolve` — OSS 402 stub for the Pro self-improvement engine. |
