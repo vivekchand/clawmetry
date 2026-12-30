@@ -8,6 +8,14 @@
       "active_sessions": 2,
       "cost_usd": 0.01,
       "day": "2026-01-02",
+      "origin_counts": [
+        4,
+        0,
+        0,
+        4,
+        0,
+        0
+      ],
       "runtime": "openclaw",
       "sessions": 2,
       "tokens": 100
