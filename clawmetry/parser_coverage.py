@@ -142,3 +142,11 @@ class Scan:
                                files_unchanged=len(self.unchanged - self.parsed))
             self.counts["records_dropped"] = self.drops
         record_scan(self.runtime, **self.counts)
+
+
+def heartbeat():
+    """Only aggregate scan observations. No paths, content or rejection details."""
+    fields = (*_FIELDS, "status", "last_attempt_at", "last_success_at")
+    return {runtime: {k: row[k] for k in fields if k in row}
+            for runtime, row in snapshot().items()
+            if re.fullmatch(r"[a-z0-9_-]{1,64}", runtime)}
