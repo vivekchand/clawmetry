@@ -3475,11 +3475,7 @@ def api_runtime_summary():
     if store is not None:
         out = _rts_from_rollup()
         if out is None:
-            # Older daemon that does not answer query_model_rollup yet. The
-            # dashboard and the daemon restart independently, so an upgraded
-            # dashboard can ask a not-yet-restarted daemon for a method it
-            # doesn't have. Fall back to the legacy capped scan rather than
-            # rendering a confident EMPTY Overview: stale beats blank.
+            # Older daemons lack query_model_rollup during an upgrade.
             out = _rts_from_event_scan()
     return jsonify({"runtimes": out, "_source": "local_store"})
 
@@ -3494,10 +3490,7 @@ def _rts_from_rollup():
     ``runtimeSummary`` snapshot slice, which is what this route claims to
     mirror. Two things the old event scan got wrong and this does not:
 
-    * **No 20k cap.** ``query_events(limit=20000)`` took the most-recent 20k
-      events GLOBALLY, so once one runtime passed that budget the quieter ones
-      were starved out of the response entirely and the loud one was itself
-      undercounted.
+    * **No 20k cap.** Busy runtimes cannot hide quieter ones.
     * **No double-count.** OpenClaw v3 emits BOTH an ``assistant``/``message``
       row and a sibling ``model.completed`` row per turn, same cost on each.
       Summing raw events counts that turn twice. The rollup reads through the
@@ -3521,7 +3514,9 @@ def _rts_from_rollup():
             rt_models.setdefault(rt, {}).get(m, 0) + int(r.get("turns") or 0)
         )
     out = {}
-    for rt, agg in by_runtime.items():
+    coverage = rollup.get("parserCoverage") or {}
+    for rt in dict.fromkeys((*by_runtime, *coverage)):
+        agg = by_runtime.get(rt, {})
         models = rt_models.get(rt, {})
         sorted_models = sorted(models.items(), key=lambda x: -x[1])
         total_turns = sum(models.values())
@@ -3534,6 +3529,8 @@ def _rts_from_rollup():
             "total_turns": total_turns,
             "last_activity_ms": int(agg.get("last_activity_ms") or 0),
         }
+        if rt in coverage:
+            out[rt]["parserCoverage"] = coverage[rt]
         _origin.runtime_summary(out[rt], agg)
     return out
 

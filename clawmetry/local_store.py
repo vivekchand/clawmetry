@@ -45,7 +45,7 @@ import logging
 import os
 import subprocess
 import sys
-from clawmetry import cost_origin as _origin
+from clawmetry import cost_origin as _origin, parser_coverage
 from clawmetry import ccr as _ccr  # reversible event-payload compression (#2843)
 from clawmetry import event_shape as _event_shape  # v15 typed event columns
 from clawmetry import nonsecret_hash as _nsh
@@ -721,6 +721,7 @@ _HOUR_EXPR = _hour_expr_sql("ts")
 # that framework (main/subagent/cron). Both coexist.
 
 _DDL = [
+    parser_coverage.DDL,
     # ── Layer 1: shared core ─────────────────────────────────────────────────
     """
     CREATE TABLE IF NOT EXISTS events (
@@ -12829,15 +12830,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
         table — the uncapped source for the cloud Models / runtimeSummary
         snapshot builders.
 
-        Replaces the old ``query_events(limit=20000)`` scan in
-        ``sync._build_runtime_summary`` / ``_build_model_attribution`` which
-        returned only the 20k most-recent events GLOBALLY. With a high-volume
-        runtime (e.g. claude_code at 100k+ events) that budget was consumed
-        entirely, so smaller runtimes (goose/hermes/opencode/qwen_code) vanished
-        from the snapshot and the big runtime itself was undercounted ~5×
-        (#web-accuracy). This is two SQL ``GROUP BY`` aggregates (index-backed
-        scans, O(events) in DuckDB, tiny output) so EVERY event counts and no
-        runtime is starved.
+        Group all events so a busy runtime cannot hide quieter ones (#web-accuracy).
 
         ``runtime`` = the session-id prefix before ``:`` when it's a known
         non-OpenClaw runtime, else ``openclaw`` — mirrors ``_runtime_of_session``
@@ -13038,6 +13031,7 @@ class LocalStore(CustomRunsMixin, OtelExportStoreMixin, SessionContentMixin, App
                     "to_model": r[3] or "",
                 })
             return {
+                "parserCoverage": parser_coverage.snapshot(self),
                 "by_runtime": by_runtime,
                 "by_runtime_model": by_runtime_model,
                 "switches": switches,

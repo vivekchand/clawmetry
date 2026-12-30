@@ -4819,7 +4819,7 @@ function _cmNoteRtActivity(runtimes) {
       var v = Number(runtimes[k] && runtimes[k].last_activity_ms) || 0;
       map[k] = v; if (v > mx) mx = v;
     });
-    window._cmRtAct = { ts: Date.now(), map: map, max: mx };
+    window._cmRtAct = { ts: Date.now(), map: map, max: mx, runtimes: runtimes };
   } catch (e) {}
 }
 function _cmRtRecentlyActive() {
@@ -4861,7 +4861,7 @@ function _renderOverviewHero() {
         _cmNoteRtActivity((d && d.runtimes) || {});
       }).catch(function () {
         var _old = window._cmRtAct || {};
-        window._cmRtAct = { ts: Date.now(), map: _old.map || {}, max: _old.max || 0, err: true };
+        window._cmRtAct = { ts: Date.now(), map: _old.map || {}, max: _old.max || 0, runtimes: _old.runtimes, err: true };
       }).then(function () {
         window._cmRtActWait = false;
         try { _renderOverviewHero(); } catch (e) {}
@@ -4884,22 +4884,8 @@ function _renderOverviewHero() {
   var _liveKnown = !!(_live && _live.available);
   if (_liveKnown) busy = _working > 0;
 
-  // Headline. Say the number and let it carry the news; fall back to the old
-  // single-boolean sentence only when the session list can't be read.
-  //
-  // NAME THE RUNTIME WHEN SCOPED. These counts come from
-  // /api/live-sessions?runtime=<id>, so under a filter they describe ONE
-  // runtime while the sentence described the machine. Founder report
-  // 2026-10-07: with the switcher on Codex (genuinely idle) the hero read
-  // "It's idle right now." directly beneath a red CRITICAL banner about a
-  // Claude Code agent that was running at that moment. Both were true and
-  // the screen still contradicted itself, because only one of them said
-  // which runtime it meant. FLYWHEEL section 0a.2 is the rule: a number
-  // shown under a runtime filter either scopes or says it is node-wide,
-  // and a scoped number phrased node-wide breaks it from the other side.
-  // NB: `_scoped` is declared further down, so it is hoisted-but-undefined
-  // here and would silently disable this. Derive it from _liveRt, which is
-  // already in hand.
+  // Name the runtime for filtered live session counts. Use _liveRt because
+  // _scoped is not initialized yet.
   // The endpoint refuses the realtime claim when the process table shows
   // agents the store has not caught up with. Honour that refusal here: the
   // recency fallback below would otherwise step in and assert "working"
@@ -5043,6 +5029,13 @@ function _renderOverviewHero() {
     window._cmHeroTpsPrev = { k: _tt, t: _nowMs, rt: _tpsRt };
   } catch (_e) {}
 
+  var summaries = (window._cmRtAct || {}).runtimes || {};
+  Object.keys(summaries).forEach(function (rt) {
+    var coverage = summaries[rt] && summaries[rt].parserCoverage;
+    if (coverage && (!_scoped || rt === _liveRt) && window.cmProv && window.cmProv.parserCoverage) {
+      stats.push(window.cmProv.parserCoverage(rt, coverage));
+    }
+  });
   if (!headline && !lastLine && !_liveRows && !stats.length) {
     hero.style.display = 'none';
     hero.innerHTML = '';
