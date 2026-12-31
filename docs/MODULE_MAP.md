@@ -337,6 +337,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/otlp_time.py` | small | Convert a stored timestamp to OTLP ``timeUnixNano``, exactly. |
 | `clawmetry/outcome_classifier.py` | large | Auto-label every session with an outcome. |
 | `clawmetry/parser_coverage.py` | small | Keep the latest parser counts for each runtime in the daemon's DuckDB store. |
+| `clawmetry/policy_checks.py` | medium | Policy blast radius and the audited auto-approval tier (REQ-GOV-PCHK-001). |
 | `clawmetry/policy_engine.py` | medium | Guard policies — turn a detector incident into an enforcement decision. |
 | `clawmetry/policy_intent.py` | small | Intent conditions for approval policies. |
 | `clawmetry/pr_provenance.py` | large | Pull-request provenance: which agent sessions wrote which changed files. |

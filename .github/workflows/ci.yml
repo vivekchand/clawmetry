@@ -302,6 +302,12 @@ jobs:
       - name: Intent-gated approval policies
         run: python3 -m pytest tests/test_policy_intent.py -q
 
+      # Policy blast radius and the auto-approval tier: named here
+      # because a test file no workflow names never runs (the
+      # coverage ratchet counts it).
+      - name: Policy blast radius and auto-approval tier
+        run: python3 -m pytest tests/test_policy_checks.py -q
+
       - name: English policy regression tests
         run: python3 -m pytest tests/test_english.py tests/test_english_inventory.py tests/test_english_js.py tests/test_english_browser_rendering.py tests/test_english_python.py tests/test_english_cli.py tests/test_insights_english.py tests/test_generated_english.py tests/test_deepeval_bridge.py tests/test_i18n_no_raw_codes.py -q
 
@@ -1552,6 +1558,7 @@ jobs:
             tests/test_principal_scope_ladder.py \
             tests/test_guard_policies_api_ladder.py \
             tests/test_guard_policy_enforcement.py \
+            tests/test_policy_checks.py \
             tests/test_guard_framework_map.py \
             tests/test_detector_prompt_injection.py \
             tests/test_untrusted_content_gate.py \
