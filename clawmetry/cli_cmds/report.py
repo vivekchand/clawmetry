@@ -64,7 +64,7 @@ def _run_waste(args):
         c.emit_json(report)
         return c.EXIT_OK
 
-    print("ClawMetry loop and retry cost — recorded sessions on this node")
+    print("ClawMetry loop and retry cost: recorded sessions on this node")
     if not report["sessions"]:
         print("No recorded sessions found in this window.")
         print()
