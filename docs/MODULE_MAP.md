@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-407 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+408 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -313,6 +313,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/node_activity_store.py` | medium | Daemon-owned node evidence, private comparison state and separate reviews. |
 | `clawmetry/nonsecret_hash.py` | small | MD5/SHA-1 digests that are *not* being used as a security primitive. |
 | `clawmetry/numbat_ingest.py` | medium | map Perplexity numbat NDJSON records into ClawMetry rows. |
+| `clawmetry/ocsf_bridge.py` | medium | OCSF bridge for the evidence pack (REQ-EVD-OCSF-001). |
 | `clawmetry/onboarding_state.py` | small | the ONE writer for the first-run gate's choice file, ``~/.clawmetry/onboarding.json``. |
 | `clawmetry/openclaw_control_context.py` | small | Bind existing native control commands to the observed OpenClaw state. |
 | `clawmetry/openclaw_mirror_privacy.py` | medium | Strict scrub at the native mirror persistence boundary. |
