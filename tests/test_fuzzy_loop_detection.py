@@ -134,3 +134,20 @@ def test_fuzzy_threshold_is_configurable():
     th["fuzzy_similarity"] = 1.1  # nothing can reach it
     assert detectors.stuck_loop(list(reversed(chrono)), SID, "claude_code",
                                 thresholds=th, steps=steps) is None
+
+
+def test_otlp_unknown_args_marker_is_never_a_fuzzy_loop():
+    """Ten calls whose arguments were never seen carry a unique marker id.
+    Normalising volatile ids must not turn them into one repeated call."""
+    from clawmetry import detectors
+
+    events = [
+        {"event_type": "tool_call", "timestamp": float(i),
+         "data": {"tool": "Read",
+                  "args": {"_otlp_args_unknown": "%032x" % (i + 1)}}}
+        for i in range(10)
+    ]
+    assert detectors.stuck_loop(events, "s-unk", "claude_code") is None
+    assert detectors._args_are_known({"_otlp_args_unknown": True}) is False
+    assert detectors._args_are_known(None) is False
+    assert detectors._args_are_known({"path": "a"}) is True

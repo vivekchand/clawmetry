@@ -262,6 +262,16 @@ def _coerce_dict(data: Any) -> dict:
     return {}
 
 
+def _args_are_known(args: Any) -> bool:
+    """False when the call's arguments were never observed. OTLP intake
+    stamps a per-call ``_otlp_args_unknown`` marker (with a unique id) so exact
+    hashes differ; normalisation would strip that id and make unrelated calls
+    look identical, so a marker is "unknown", never "the same arguments"."""
+    if args is None:
+        return False
+    return not (isinstance(args, dict) and "_otlp_args_unknown" in args)
+
+
 def _args_hash(args: Any) -> str:
     """Stable short hash of a tool call's arguments. Order-insensitive for
     dicts (sorted keys) so logically-identical calls hash the same. Never
@@ -610,7 +620,7 @@ def normalize_events(events: Iterable[dict]) -> list[dict]:
                     "tool": tool,
                     "args_hash": _args_hash(c.get("args")),
                     "args_norm": _args_norm(c.get("args")),
-                    "args_known": c.get("args") is not None,
+                    "args_known": _args_are_known(c.get("args")),
                     "tool_call_id": c.get("call_id") or "",
                     "is_error": False, "result_text": "", "has_text": False,
                     # What the call touched; the behavioural detectors read these.
