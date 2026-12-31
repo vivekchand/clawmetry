@@ -4,7 +4,7 @@
 > `python3 scripts/gen_module_map.py` (CI fails on drift via
 > `tests/test_module_map_drift.py`).
 
-408 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
+409 modules, 98 Flask blueprints. `CLAUDE.md` carries a short curated table of the ones you reach for most often; this is the whole list.
 
 Size bands are deliberately coarse so this file does not churn on every PR: **small** is under 200 lines, **medium** under 1k, **large** under 5k, **huge** is 5k and up.
 
@@ -253,6 +253,7 @@ The pip-installable package: CLI, sync daemon, DuckDB store, detectors, enforcem
 | `clawmetry/evaluators.py` | medium | the named evaluator CATALOGUE (single source of truth). |
 | `clawmetry/event_shape.py` | small | ONE normalizer for every stored event shape. |
 | `clawmetry/event_shape_classify.py` | medium | Event-shape classifier implementation (private to :mod:`clawmetry.event_shape`). |
+| `clawmetry/evidence_pack.py` | medium | Signed evidence pack v1 for digital sessions (REQ-EVD-PACK-001). |
 | `clawmetry/extensions.py` | medium | ClawMetry extension/plugin system. |
 | `clawmetry/family_usage.py` | medium | Reconcile derived family-runtime usage without changing transcript identity. |
 | `clawmetry/field_report.py` | medium | Field-failure reports from the sync daemon (Requirement: Daemon Field-Failure Reporting, AC-FFR-005). |
