@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from clawmetry import url_guard as _url_guard
+from clawmetry.policy_intent import compile_intent_fields, intent_allows
 
 log = logging.getLogger("clawmetry-approvals")
 
@@ -365,6 +366,12 @@ def _compile_policy(p: dict) -> Optional[dict]:
         cmd_re_str = None
     cmd_not_re = match.get("command_not_regex")
     args_re = match.get("args_regex")
+    # Intent gate: logic in clawmetry/policy_intent.py (this file is over
+    # its size exemption and may not grow). Bad pattern rejects the policy.
+    intent_fields = compile_intent_fields(p, match)
+    if intent_fields is None:
+        log.warning("policy %r: invalid intent regex", p.get("name"))
+        return None
     # Risk-level gate: policy fires only when the CALL classifies at or
     # above this level (clawmetry/tool_risk.py). Unknown strings are
     # rejected here so a typo ("hgih") can't silently disable the gate.
@@ -400,6 +407,8 @@ def _compile_policy(p: dict) -> Optional[dict]:
             "command_regex": re.compile(cmd_re_str) if cmd_re_str else None,
             "command_not_regex": re.compile(cmd_not_re) if cmd_not_re else None,
             "args_regex": re.compile(args_re) if args_re else None,
+            "intent_regex": intent_fields["intent_regex"],
+            "intent_not_regex": intent_fields["intent_not_regex"],
             "min_risk": min_risk,
             "action_binding": action_binding,
             "action": (p.get("action") or "require_approval").strip(),
@@ -416,7 +425,8 @@ def _compile_policy(p: dict) -> Optional[dict]:
     # in approvals should be able to find out why from the daemon log.
     if compiled["action"] != "approve" and not (
             compiled["tool"] or compiled["command_regex"]
-            or compiled["args_regex"] or compiled["min_risk"]):
+            or compiled["args_regex"] or compiled["min_risk"]
+            or compiled["intent_regex"] or compiled["intent_not_regex"]):
         log.warning("policy %r has no tool, no pattern and no min_risk: it "
                     "will pause EVERY tool call on this node",
                     compiled["name"])
@@ -565,7 +575,10 @@ def match_policy(policies: list[dict], tool_name: str, args: dict,
     current turn (``prompt_injection.coerce_context``). When present, a
     ``min_risk`` rule compares against the call's risk raised for that
     context (``prompt_injection.effective_risk``, REQ-GOV-PIJ-002). Absent,
-    the rating is exactly the call's own.
+    the rating is exactly the call's own. The same dict may carry
+    ``intent_text``: the session's current request in the user's own words,
+    which ``intent_regex`` / ``intent_not_regex`` policy conditions match
+    against. The text is used for this one comparison and never stored.
 
     Tool-name match is exact (case-insensitive); command/args matches are
     regex .search() so partial matches count.
@@ -605,6 +618,8 @@ def match_policy(policies: list[dict], tool_name: str, args: dict,
         if p.get("command_not_regex") and p["command_not_regex"].search(cmd):
             continue
         if p.get("args_regex") and not p["args_regex"].search(args_str):
+            continue
+        if not intent_allows(p, context):
             continue
         if p.get("min_risk"):
             if call_risk_rank is None:

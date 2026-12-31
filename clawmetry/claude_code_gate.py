@@ -855,6 +855,18 @@ def hook_main(argv: "list | None" = None) -> int:
                 payload["untrusted_context"] = ctx
         except Exception:
             pass
+        # The current request itself, for intent-gated policies. Read beside
+        # the transcript for the same reason as the context above; it goes
+        # only to the local dashboard in this POST and is used for one
+        # policy comparison there, never stored. Any failure sends nothing,
+        # which leaves intent-gated policies unable to fire (fail-open).
+        try:
+            from clawmetry.prompt_injection import intent_from_claude_transcript
+            intent_text = intent_from_claude_transcript(event.get("transcript_path"))
+            if intent_text:
+                payload["intent_text"] = intent_text
+        except Exception:
+            pass
 
     # First POST gets a short connect budget: a dashboard that isn't
     # running must cost ~nothing per tool call.

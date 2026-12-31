@@ -47,3 +47,30 @@ the prompt for this exact command for the rest of that session) or
 **Always allow** (writes a visible `action: approve` rule you can revoke
 in the Approvals tab).
 
+**Intent-gated policies**: the conditions above all look at the call: the
+tool, the command, its arguments, its risk. Some constraints live only in
+the request itself, in the user's own words: a code freeze, a read-only
+review, "do not deploy today". `intent_regex` and `intent_not_regex` let a
+policy match on that request text (case-insensitive), which the Claude Code
+hook reads from the session transcript and passes to the local gate for
+this one comparison; the text is never stored.
+
+```yaml
+# ~/.clawmetry/policies.yml
+- name: 'Code freeze: pause writes'
+  tool: 'exec'
+  match:
+    command_regex: 'git (commit|push)|sed -i|tee |>>? '
+    intent_regex: 'code freeze|do not (modify|edit|change)|read.only'
+  action: 'require_approval'
+  timeout: 604800
+  on_timeout: 'deny'
+```
+
+With this rule, a write during a declared freeze pauses for a human, while
+the same command in an ordinary session runs untouched. Intent is only
+known when the hook can read the current request: when no request text is
+available, an `intent_regex` policy cannot fire (the gate stays fail-open),
+and an `intent_not_regex` policy treats an unseen request as "constraint
+not stated".
+

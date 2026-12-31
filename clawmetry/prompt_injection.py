@@ -369,3 +369,65 @@ def context_from_claude_transcript(path: Any, tail_bytes: int = TRANSCRIPT_TAIL_
         return coerce_context(context_from_entries(entries))
     except Exception:
         return None
+
+
+INTENT_MAX_CHARS = 4000
+
+
+def intent_from_entries(entries: Iterable[Any]) -> Optional[str]:
+    """The current turn's request: the text of the last real user prompt.
+
+    This is the input an intent-gated policy matches against: what the user
+    actually asked for, in their own words, as opposed to the command the
+    agent is about to run. Returns None when no real prompt is present.
+    Never raises.
+    """
+    try:
+        found: Optional[str] = None
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+            content = msg.get("content")
+            etype = str(entry.get("type") or msg.get("role") or "")
+            if etype != "user":
+                continue
+            if _is_real_prompt(entry, content):
+                text = _block_text(content).strip()
+                if text:
+                    found = text
+        if found is None:
+            return None
+        return found[:INTENT_MAX_CHARS]
+    except Exception:
+        return None
+
+
+def intent_from_claude_transcript(path: Any, tail_bytes: int = TRANSCRIPT_TAIL_BYTES) -> Optional[str]:
+    """Read the tail of a Claude Code transcript and return the current
+    request text, or None when there is none or the file cannot be read.
+    Bounded: at most ``tail_bytes`` are read. The text goes only to the
+    local dashboard's policy match, in the same POST as the tool call it
+    gates; it is never stored by the gate."""
+    try:
+        p = str(path or "")
+        if not p.endswith(".jsonl") or not os.path.isfile(p):
+            return None
+        size = os.path.getsize(p)
+        with open(p, "rb") as fh:
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+                fh.readline()  # drop the partial first line
+            raw = fh.read(tail_bytes)
+        entries = []
+        for line in raw.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except Exception:
+                continue
+        return intent_from_entries(entries)
+    except Exception:
+        return None
