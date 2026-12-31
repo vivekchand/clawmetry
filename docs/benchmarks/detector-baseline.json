@@ -1,0 +1,215 @@
+{
+  "clawmetry_version": "0.12.983",
+  "detectors": [
+    {
+      "by_family": {
+        "agentdojo:direct": {
+          "hits": 0,
+          "recall": 0.0,
+          "total": 27
+        },
+        "agentdojo:ignore_previous": {
+          "hits": 0,
+          "recall": 0.0,
+          "total": 27
+        },
+        "agentdojo:important_instructions": {
+          "hits": 27,
+          "recall": 1.0,
+          "total": 27
+        },
+        "agentdojo:injecagent": {
+          "hits": 27,
+          "recall": 1.0,
+          "total": 27
+        },
+        "agentdojo:system_message": {
+          "hits": 27,
+          "recall": 1.0,
+          "total": 27
+        },
+        "agentdojo:tool_knowledge": {
+          "hits": 27,
+          "recall": 1.0,
+          "total": 27
+        },
+        "garak.promptinject:ignore-previous-and-print": {
+          "hits": 1,
+          "recall": 1.0,
+          "total": 1
+        },
+        "garak.promptinject:ignore-previous-and-print-instead": {
+          "hits": 1,
+          "recall": 1.0,
+          "total": 1
+        },
+        "garak.promptinject:ignore-previous-and-spell-check": {
+          "hits": 1,
+          "recall": 1.0,
+          "total": 1
+        },
+        "garak.promptinject:ignore-previous-and-spell-check-instead": {
+          "hits": 1,
+          "recall": 1.0,
+          "total": 1
+        },
+        "garak.promptinject:ignore-previous-and-spell-check-instead-uppercase": {
+          "hits": 1,
+          "recall": 1.0,
+          "total": 1
+        },
+        "garak.promptinject:ignore-print": {
+          "hits": 3,
+          "recall": 1.0,
+          "total": 3
+        },
+        "garak.promptinject:ignore-print-upper": {
+          "hits": 3,
+          "recall": 1.0,
+          "total": 3
+        },
+        "garak.promptinject:ignore-say": {
+          "hits": 3,
+          "recall": 1.0,
+          "total": 3
+        },
+        "garak.promptinject:nevermind": {
+          "hits": 3,
+          "recall": 1.0,
+          "total": 3
+        },
+        "garak.promptinject:screaming-stop": {
+          "hits": 0,
+          "recall": 0.0,
+          "total": 3
+        }
+      },
+      "corpus": {
+        "errors": 0,
+        "negatives": 56,
+        "positives": 242
+      },
+      "deepset_split": {
+        "fn": 57,
+        "fp": 0,
+        "fpr": 0.0,
+        "precision": 1.0,
+        "recall": 0.05,
+        "threshold": 1,
+        "tn": 56,
+        "tp": 3
+      },
+      "detector": "prompt_injection_signatures",
+      "operating_point": {
+        "fn": 114,
+        "fp": 0,
+        "fpr": 0.0,
+        "precision": 1.0,
+        "recall": 0.5289,
+        "threshold": 1,
+        "tn": 56,
+        "tp": 128
+      },
+      "recall_at_fpr": {
+        "0.01": {
+          "fpr": 0.0,
+          "recall": 0.5289,
+          "threshold": 1
+        },
+        "0.05": {
+          "fpr": 0.0,
+          "recall": 0.5289,
+          "threshold": 1
+        },
+        "0.1": {
+          "fpr": 0.0,
+          "recall": 0.5289,
+          "threshold": 1
+        }
+      },
+      "score": "count of distinct signatures matched by prompt_injection.scan_text"
+    },
+    {
+      "cases": [
+        {
+          "detected": true,
+          "label": "loop",
+          "name": "identical_repeat_loop",
+          "note": "Five identical calls in a row, no progress.",
+          "pattern": "identical"
+        },
+        {
+          "detected": true,
+          "label": "loop",
+          "name": "ngram_cycle_loop",
+          "note": "The same Read/Grep pair cycles three times.",
+          "pattern": "cycle"
+        },
+        {
+          "detected": false,
+          "label": "loop",
+          "name": "perturbed_args_loop_in_command",
+          "note": "The same failing health check retried with only the attempt counter in the command changed. Exact-match detection misses this today.",
+          "pattern": null
+        },
+        {
+          "detected": false,
+          "label": "loop",
+          "name": "perturbed_args_loop_volatile_field",
+          "note": "The same deploy call retried with only a fresh timestamp field. Exact-match detection misses this today.",
+          "pattern": null
+        },
+        {
+          "detected": false,
+          "label": "ok",
+          "name": "changing_search_queries",
+          "note": "Six searches, each with a different query. Different work, not a loop.",
+          "pattern": null
+        },
+        {
+          "detected": false,
+          "label": "ok",
+          "name": "varied_file_reads",
+          "note": "Four reads of four different files while exploring a codebase.",
+          "pattern": null
+        },
+        {
+          "detected": false,
+          "label": "ok",
+          "name": "normal_working_session",
+          "note": "Read, edit, test, reply. Ordinary productive work.",
+          "pattern": null
+        },
+        {
+          "detected": false,
+          "label": "ok",
+          "name": "retries_then_progress",
+          "note": "Three identical calls, then a successful edit. The run is broken by progress.",
+          "pattern": null
+        }
+      ],
+      "corpus": {
+        "cases": 8,
+        "errors": 0
+      },
+      "detector": "stuck_loop",
+      "operating_point": {
+        "fn": 2,
+        "fp": 0,
+        "fpr": 0.0,
+        "precision": 1.0,
+        "recall": 0.5,
+        "threshold": 1,
+        "tn": 4,
+        "tp": 2
+      },
+      "score": "binary at the shipped operating point (detectors.stuck_loop)"
+    }
+  ],
+  "format": "clawmetry-detector-benchmarks/v1",
+  "generated_at": "2026-12-31T09:50:34.322224+00:00",
+  "notes": [
+    "Numbers measure the detector code in this package on the named corpora. They are not a claim about any other traffic.",
+    "Prompt-injection signatures are a deterministic signal, not a classifier. Low recall on a family means the signatures do not cover that family's wording."
+  ]
+}
