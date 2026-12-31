@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Iterable, Optional
 
 # New in this change, each in its own module so the whole of the new capability
@@ -167,6 +168,11 @@ STUCK_LOOP_IDENTICAL_K = int(os.environ.get("CLAWMETRY_LOOP_IDENTICAL_K", "3"))
 # repeats at least STUCK_LOOP_CYCLE_REPEATS times also trips it.
 STUCK_LOOP_MAX_CYCLE = int(os.environ.get("CLAWMETRY_LOOP_MAX_CYCLE", "4"))
 STUCK_LOOP_CYCLE_REPEATS = int(os.environ.get("CLAWMETRY_LOOP_CYCLE_REPEATS", "3"))
+# stuck_loop fuzzy path (REQ-EVD-LOOP-001): two calls from the same tool
+# count as the same work when their normalised-argument token similarity
+# is at or above this value. Normalisation replaces volatile values only
+# (timestamps, ids, retry counters); content is never normalised away.
+STUCK_LOOP_FUZZY_SIMILARITY = float(os.environ.get("CLAWMETRY_LOOP_FUZZY_SIMILARITY", "0.8"))
 
 # no_progress: >= N tool calls with zero writes/edits and no completion.
 NO_PROGRESS_TOOL_CALLS = int(os.environ.get("CLAWMETRY_NOPROG_TOOLS", "20"))
@@ -211,6 +217,7 @@ _FAILURE_TEXT_MARKERS = (
 #    "kind": "tool_call" | "tool_result" | "text" | "user" | "end" | "other",
 #    "tool": str,           # tool name (tool_call/tool_result), else ""
 #    "args_hash": str,      # stable hash of normalized args (tool_call), else ""
+#    "args_norm": str,      # canonical args with volatile values replaced (tool_call)
 #    "is_error": bool,      # tool_result only
 #    "result_text": str,    # tool_result only (lower-cased, truncated)
 #    "has_text": bool,      # text turn carrying a real reply (progress marker)
@@ -255,6 +262,16 @@ def _coerce_dict(data: Any) -> dict:
     return {}
 
 
+def _args_are_known(args: Any) -> bool:
+    """False when the call's arguments were never observed. OTLP intake
+    stamps a per-call ``_otlp_args_unknown`` marker (with a unique id) so exact
+    hashes differ; normalisation would strip that id and make unrelated calls
+    look identical, so a marker is "unknown", never "the same arguments"."""
+    if args is None:
+        return False
+    return not (isinstance(args, dict) and "_otlp_args_unknown" in args)
+
+
 def _args_hash(args: Any) -> str:
     """Stable short hash of a tool call's arguments. Order-insensitive for
     dicts (sorted keys) so logically-identical calls hash the same. Never
@@ -268,6 +285,83 @@ def _args_hash(args: Any) -> str:
         except Exception:
             return ""
     return _nsh.sha1(norm.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+# ── Argument normalisation for fuzzy loop matching (REQ-EVD-LOOP-001) ───────
+# A loop that perturbs its arguments defeats the exact args hash. The
+# perturbation is almost always a volatile value: a fresh timestamp, a
+# bumped retry counter, a new request id. Normalisation replaces ONLY
+# those values with a marker. Ordinary numbers, query text, file paths
+# and command text are content and stay, so changing work (a new search
+# query, the next page offset) still hashes differently.
+_VOLATILE_KEY_RE = re.compile(
+    r"(?:^|_)(ts|timestamp|time|date|datetime|retry|retries|attempt|attempts|"
+    r"nonce|request_id|trace_id|span_id|session_id|run_id|job_id|call_id|"
+    r"tool_use_id|idempotency_key)(?:$|_)", re.IGNORECASE)
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_ISO_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_EPOCH_RE = re.compile(r"\b(?:1[0-9]{9}|[0-9]{13})(?:\.[0-9]+)?\b")
+_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+_EPOCH_MIN, _EPOCH_MAX = 978_307_200, 4_102_444_800  # 2001-01-01 .. 2100-01-01 UTC
+_ARGS_NORM_MAX_CHARS = 1024
+
+
+def _normalise_text_volatile(text: str) -> str:
+    text = _UUID_RE.sub("#", text)
+    text = _ISO_TS_RE.sub("#", text)
+    text = _EPOCH_RE.sub("#", text)
+    return _LONG_HEX_RE.sub("#", text)
+
+
+def _normalise_value(value: Any, key: str = "") -> Any:
+    """Replace volatile values with '#', keep all content. Never raises."""
+    if key and _VOLATILE_KEY_RE.search(key):
+        return "#"
+    if isinstance(value, dict):
+        return {k: _normalise_value(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalise_value(v) for v in value]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return "#" if _EPOCH_MIN <= value <= _EPOCH_MAX else value
+    if isinstance(value, float):
+        return "#" if _EPOCH_MIN <= value <= _EPOCH_MAX else value
+    if isinstance(value, str):
+        return _normalise_text_volatile(value)
+    return value
+
+
+def _args_norm(args: Any) -> str:
+    """Canonical JSON of the arguments with volatile values replaced.
+
+    Two calls whose arguments differ only in volatile values produce the
+    same string. Falls back like ``_args_hash``: str, then empty.
+    """
+    try:
+        norm = json.dumps(_normalise_value(args), sort_keys=True,
+                          separators=(",", ":"), default=str)
+    except Exception:
+        try:
+            norm = _normalise_text_volatile(str(args))
+        except Exception:
+            return ""
+    return norm[:_ARGS_NORM_MAX_CHARS]
+
+
+def _norm_tokens(norm: str) -> frozenset:
+    return frozenset(re.findall(r"[a-z0-9]+", norm.lower()))
+
+
+def _token_similarity(a: frozenset, b: frozenset) -> float:
+    """Jaccard similarity of two token sets. Two empty sets are identical."""
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
 
 
 def _iter_tool_calls_from_data(et: str, data: dict) -> list[dict]:
@@ -525,7 +619,8 @@ def normalize_events(events: Iterable[dict]) -> list[dict]:
                     "i": i, "kind": "tool_call",
                     "tool": tool,
                     "args_hash": _args_hash(c.get("args")),
-                    "args_known": c.get("args") is not None,
+                    "args_norm": _args_norm(c.get("args")),
+                    "args_known": _args_are_known(c.get("args")),
                     "tool_call_id": c.get("call_id") or "",
                     "is_error": False, "result_text": "", "has_text": False,
                     # What the call touched; the behavioural detectors read these.
@@ -671,9 +766,11 @@ def stuck_loop(events: Iterable[dict], session_id: str,
                facts: Optional[dict] = None,
                inspection: dict | None = None) -> Optional[dict]:
     """Flag a session that is circling: either K consecutive identical
-    ``(tool, args_hash)`` calls, or a short repeating n-gram cycle of identical calls
-    and arguments. TrajAD Type II (process inefficiency / circular loops). Pure,
-    bounded, never raises."""
+    ``(tool, args_hash)`` calls, a short repeating n-gram cycle of identical calls
+    and arguments, or K consecutive same-tool calls whose arguments differ
+    only in volatile values (the fuzzy path, REQ-EVD-LOOP-001). TrajAD
+    Type II (process inefficiency / circular loops). Pure, bounded, never
+    raises."""
     try:
         runtime, th, steps = _prepare(events, steps, thresholds, runtime, session_id)
         identical_k = int(th["identical_k"])
@@ -737,11 +834,90 @@ def stuck_loop(events: Iterable[dict], session_id: str,
                  "threshold_source": th["sources"]["cycle_repeats"]},
                 first_idx,
             )
+
+        # (c) Fuzzy tail run (REQ-EVD-LOOP-001): the same tool called K or
+        # more times at the tail with arguments that differ only in
+        # volatile values, or stay highly similar after normalisation. A
+        # loop that perturbs its arguments defeats the exact hash above;
+        # this is the shape of most real loops. Requires at least two
+        # distinct exact hashes in the run, or (a) would have fired.
+        fuzzy = _fuzzy_tail_run(calls, identical_k,
+                                float(th.get("fuzzy_similarity",
+                                             STUCK_LOOP_FUZZY_SIMILARITY)))
+        if fuzzy is not None:
+            run, basis, min_similarity = fuzzy
+            first_idx = calls[len(calls) - run]["i"]
+            tool = calls[-1]["tool"]
+            title = (f"{runtime} looping: {run}x similar {tool} calls, "
+                     f"no progress")
+            evidence = {"pattern": "similar", "tool": tool, "repeats": run,
+                        "match_basis": basis,
+                        "total_tool_calls": len(calls),
+                        "threshold": identical_k,
+                        "threshold_source": th["sources"]["identical_k"]}
+            if min_similarity is not None:
+                evidence["min_similarity"] = round(min_similarity, 3)
+                evidence["similarity_threshold"] = float(
+                    th.get("fuzzy_similarity", STUCK_LOOP_FUZZY_SIMILARITY))
+            return _incident(
+                "stuck_loop", session_id, runtime, "warning", title,
+                f"The agent repeated near-identical {tool} calls {run} "
+                f"times in a row, changing only volatile argument values. "
+                + _stop_hint(),
+                evidence,
+                first_idx,
+            )
         return None
     except Exception:
         if inspection is not None:
             inspection["stuck_loop"] = False
         return None
+
+
+def _fuzzy_tail_run(calls: list, min_run: int,
+                    similarity_threshold: float) -> Optional[tuple]:
+    """Longest tail run of same-tool calls that are the same work once
+    volatile argument values are normalised away.
+
+    Returns ``(run_length, basis, min_similarity)`` where basis is
+    ``normalised_args`` (arguments identical after normalisation,
+    min_similarity None) or ``args_similarity`` (each consecutive pair at
+    or above the token-similarity threshold). Returns None when the tail
+    run is shorter than ``min_run`` or every call in it is exactly
+    identical (that is pattern (a)'s case, already handled). Scans from
+    the END, like the exact path: only the current loop counts.
+    """
+    if len(calls) < min_run:
+        return None
+    last = calls[-1]
+    tool = last["tool"]
+    last_norm = last.get("args_norm") or ""
+
+    # Basis 1: identical after normalisation.
+    run = 1
+    for previous in reversed(calls[:-1]):
+        if previous["tool"] != tool or (previous.get("args_norm") or "") != last_norm:
+            break
+        run += 1
+    if run >= min_run and len({c["args_hash"] for c in calls[len(calls) - run:]}) > 1:
+        return (run, "normalised_args", None)
+
+    # Basis 2: consecutive-pair token similarity at or above threshold.
+    run = 1
+    min_similarity: Optional[float] = None
+    norms = [c.get("args_norm") or "" for c in calls]
+    tokens = [_norm_tokens(n) for n in norms]
+    for idx in range(len(calls) - 2, -1, -1):
+        if calls[idx]["tool"] != tool:
+            break
+        sim = _token_similarity(tokens[idx], tokens[idx + 1])
+        if sim < similarity_threshold:
+            break
+        min_similarity = sim if min_similarity is None else min(min_similarity, sim)
+        run += 1
+    if run >= min_run and len({c["args_hash"] for c in calls[len(calls) - run:]}) > 1:
+        return (run, "args_similarity", min_similarity)
+    return None
 
 
 def _find_repeating_cycle(names: list[str], max_cycle: int,
