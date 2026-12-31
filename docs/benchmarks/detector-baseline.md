@@ -41,14 +41,14 @@ Deepset split alone: recall 5.0% (TP 3, FN 57), false-positive rate 0.0% (FP 0, 
 
 Score: binary at the shipped operating point (detectors.stuck_loop).
 
-At the operating point: recall 50.0%, precision 100.0%, false-positive rate 0.0% (TP 2, FP 0, FN 2, TN 4).
+At the operating point: recall 100.0%, precision 100.0%, false-positive rate 0.0% (TP 4, FP 0, FN 0, TN 4).
 
 Cases:
 
 - identical_repeat_loop: labelled loop, detected.
 - ngram_cycle_loop: labelled loop, detected.
-- perturbed_args_loop_in_command: labelled loop, missed.
-- perturbed_args_loop_volatile_field: labelled loop, missed.
+- perturbed_args_loop_in_command: labelled loop, detected.
+- perturbed_args_loop_volatile_field: labelled loop, detected.
 - changing_search_queries: labelled no loop, not flagged.
 - varied_file_reads: labelled no loop, not flagged.
 - normal_working_session: labelled no loop, not flagged.

@@ -82,16 +82,19 @@ def test_loop_corpus_scores_each_case():
                  "normal_working_session", "retries_then_progress"):
         assert by_name[name]["detected"] is False, name
     op = det["operating_point"]
-    assert (op["tp"], op["fn"], op["fp"], op["tn"]) == (2, 2, 0, 4)
+    # The fuzzy path (REQ-EVD-LOOP-001) recovers the two perturbed loops
+    # the first baseline recorded as misses, with no new false positive.
+    assert (op["tp"], op["fn"], op["fp"], op["tn"]) == (4, 0, 0, 4)
 
 
-def test_loop_corpus_records_perturbed_misses_honestly():
+def test_loop_corpus_detects_perturbed_loops_through_the_fuzzy_path():
     det = _loop()
     by_name = {c["name"]: c for c in det["cases"]}
     for name in ("perturbed_args_loop_in_command",
                  "perturbed_args_loop_volatile_field"):
         assert by_name[name]["label"] == "loop"
-        assert by_name[name]["detected"] is False, name
+        assert by_name[name]["detected"] is True, name
+        assert by_name[name]["pattern"] == "similar", name
 
 
 def test_full_report_shape_and_markdown_summary():
@@ -102,4 +105,4 @@ def test_full_report_shape_and_markdown_summary():
     md = bench.render_markdown(report)
     assert "prompt_injection_signatures" in md
     assert "agentdojo:direct: 0 of 27" in md
-    assert "perturbed_args_loop_in_command: labelled loop, missed." in md
+    assert "perturbed_args_loop_in_command: labelled loop, detected." in md
