@@ -154,3 +154,10 @@ def test_overview_only_shows_measured_counts():
     assert "2 dropped (2 malformed)" in journal and "2026" in journal
     assert "3 records parsed" in adapter and "Last success unknown" in adapter
     assert "files" not in adapter and "dropped" not in adapter
+
+
+def test_cloud_coverage_projection(monkeypatch):
+    monkeypatch.setattr(coverage, "snapshot", lambda: {
+        "codex": {"status": "partial", "records_read": 12, "path": "/private"},
+        "/bad/path": {"errors": 1}})
+    assert coverage.heartbeat() == {"codex": {"status": "partial", "records_read": 12}}

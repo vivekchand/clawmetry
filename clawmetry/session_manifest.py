@@ -71,7 +71,9 @@ def _directory(parent, name, expected=None):
 
 @contextmanager
 def _root(path):
-    path = Path(path)
+    # The operator-supplied root is trusted; walk from its canonical form.
+    # Entries below it remain no-follow and identity-checked.
+    path = Path(path).resolve()
     with ExitStack() as stack:
         base = Path(path.anchor or ".")
         fd = stack.enter_context(_directory(None, base))
