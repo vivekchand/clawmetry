@@ -418,6 +418,17 @@ def _pretooluse_impl(runtime: str):
     except Exception:
         turn_ctx = None
 
+    # The session's current request, for intent-gated policies: the hook
+    # process read it from the transcript it runs beside and sent it in this
+    # POST. It joins the match context as plain text for one comparison and
+    # is never stored. Missing or malformed means intent-gated policies
+    # cannot fire, which is the gate's fail-open contract.
+    match_ctx = turn_ctx
+    raw_intent = body.get("intent_text")
+    if isinstance(raw_intent, str) and raw_intent.strip():
+        match_ctx = dict(turn_ctx) if turn_ctx else {}
+        match_ctx["intent_text"] = raw_intent[:4000]
+
     # ── fresh call: policy match ─────────────────────────────────────────
     try:
         from clawmetry import approvals as ap
@@ -426,7 +437,7 @@ def _pretooluse_impl(runtime: str):
         # from the same filtered set).
         policies = ap._policies_for_runtime(ap.load_policies(), runtime)
         policy = ap.match_policy(policies, tool_name, tool_input,
-                                 context=turn_ctx, runtime=runtime, cwd=cwd) \
+                                 context=match_ctx, runtime=runtime, cwd=cwd) \
             if policies else None
     except Exception:
         from clawmetry.gate_policy_cache import protects

@@ -71,7 +71,8 @@ def _valid(snapshot, runtime, now):
 def _serialize(policy):
     result = {key: policy.get(key) for key in
               ("name", "tool", "runtime", "action", "min_risk", "timeout", "on_timeout", "action_binding")}
-    for key in ("command_regex", "command_not_regex", "args_regex"):
+    for key in ("command_regex", "command_not_regex", "args_regex",
+                "intent_regex", "intent_not_regex"):
         pattern = policy.get(key)
         result[key] = ({"pattern": pattern.pattern, "flags": pattern.flags}
                        if pattern is not None else None)
@@ -82,7 +83,8 @@ def _restore(raw):
     if not isinstance(raw, dict) or raw.get("action") not in ("require_approval", "approve", "monitor"):
         raise ValueError("invalid policy evidence")
     result = dict(raw)
-    for key in ("command_regex", "command_not_regex", "args_regex"):
+    for key in ("command_regex", "command_not_regex", "args_regex",
+                "intent_regex", "intent_not_regex"):
         value = raw.get(key)
         result[key] = re.compile(value["pattern"], value["flags"]) if value is not None else None
     return result
@@ -142,9 +144,14 @@ def protects(runtime, payload, *, now=None):
         policies = [_restore(raw) for raw in snapshot["policies"]]
         if any(p.get("runtime", "") not in (None, "", runtime) for p in policies):
             return False
+        match_ctx = coerce_context(payload.get("untrusted_context"))
+        raw_intent = payload.get("intent_text")
+        if isinstance(raw_intent, str) and raw_intent.strip():
+            match_ctx = dict(match_ctx) if match_ctx else {}
+            match_ctx["intent_text"] = raw_intent[:4000]
         policy = match_policy(policies, payload.get("tool_name") or "",
                               payload.get("tool_input") or {},
-                              context=coerce_context(payload.get("untrusted_context")),
+                              context=match_ctx,
                               runtime=runtime, cwd=payload.get("cwd") or "")
         return bool(policy and policy.get("action") == "require_approval")
     except Exception:
