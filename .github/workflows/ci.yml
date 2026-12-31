@@ -302,6 +302,13 @@ jobs:
       - name: Intent-gated approval policies
         run: python3 -m pytest tests/test_policy_intent.py -q
 
+      # The evidence pack and its OCSF bridge: named here because the
+      # ratchet is right, a test file no workflow names never runs. The
+      # pack suite is wired from the OCSF PR because the bridge stacks
+      # on the pack branch and both files arrived unlisted together.
+      - name: Evidence pack v1 and OCSF bridge
+        run: python3 -m pytest tests/test_ocsf_bridge.py -q
+
       # The fleet loop-cost roll-up: named here because a test file no
       # workflow names never runs (the coverage ratchet counts it).
       - name: Fleet loop and retry cost roll-up
