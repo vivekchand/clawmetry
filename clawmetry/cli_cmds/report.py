@@ -13,6 +13,9 @@ def register(sub):
     parser = sub.add_parser("report", help="Estimate activity and cost from local logs")
     c.add_window_flags(parser, default_since="30d")
     parser.add_argument("--all", action="store_true", help="Include all local history")
+    parser.add_argument("--waste", action="store_true",
+                        help="Roll up what loops, retries and no-progress "
+                             "sessions cost, from the local store")
     c.add_output_flags(parser)
     parser.set_defaults(_handler=run)
 
@@ -43,7 +46,61 @@ def _table(label, rows, sessions=False):
     ], columns)
 
 
+def _run_waste(args):
+    """The fleet loop-cost roll-up (REQ-EVD-WASTE-001).
+
+    Reads the local store (the daemon's recorded sessions), not the
+    transcript scan: the detectors need recorded events, and the
+    store is where they live. Every figure prints with the basis the
+    roll-up stamped on it.
+    """
+    from clawmetry import fleet_waste
+
+    since, until = _window(args)
+    store, _source = c.get_read_store()
+    bundles = fleet_waste.sessions_from_store(store, call=c.call)
+    report = fleet_waste.rollup(bundles, since=since, until=until)
+    if args.as_json:
+        c.emit_json(report)
+        return c.EXIT_OK
+
+    print("ClawMetry loop and retry cost: recorded sessions on this node")
+    if not report["sessions"]:
+        print("No recorded sessions found in this window.")
+        print()
+        print(CLOSING)
+        return c.EXIT_OK
+    money = report["waste_usd"]
+    money_text = c.fmt_cost(money) if money is not None else "unknown"
+    basis = report["provenance"]["waste_usd"]["basis"]
+    print(f"{report['sessions_flagged']} of {report['sessions']} sessions "
+          f"looped, retried or stalled; {report['wasted_calls']} wasted "
+          f"tool calls; waste cost {money_text} ({basis}).")
+    if report["sessions_unpriced"]:
+        print(f"{report['sessions_unpriced']} session(s) have no recorded "
+              "cost and are counted in calls only.")
+    for label, key in (("Runtime", "by_runtime"), ("Node", "by_node")):
+        buckets = report[key]
+        if not buckets:
+            continue
+        print()
+        c.print_table([
+            dict(name=name, sessions=b["sessions"], flagged=b["sessions_flagged"],
+                 wasted=f"{b['wasted_calls']:,}",
+                 cost=(c.fmt_cost(b["waste_usd"])
+                       if b["waste_usd"] is not None else "unknown"))
+            for name, b in buckets.items()
+        ], [("name", label, 44), ("sessions", "Sessions", 16),
+            ("flagged", "Flagged", 16), ("wasted", "Wasted calls", 26),
+            ("cost", "Waste cost", 26)])
+    print()
+    print(CLOSING)
+    return c.EXIT_OK
+
+
 def run(args):
+    if getattr(args, "waste", False):
+        return _run_waste(args)
     since, until = _window(args)
     report = instant_report.build_report(since, until)
     if args.as_json:
