@@ -391,8 +391,7 @@ def _compile_policy(p: dict) -> Optional[dict]:
     if min_risk is not None:
         from clawmetry.tool_risk import RISK_RANK
         if min_risk not in RISK_RANK:
-            log.warning(f"policy '{p.get('name')}' has unknown min_risk "
-                        f"'{min_risk}' (want low/medium/high/critical)")
+            log.warning("policy %r has unknown min_risk %r (want low/medium/high/critical)", p.get("name"), min_risk)
             return None
     try:
         compiled = {
@@ -416,7 +415,7 @@ def _compile_policy(p: dict) -> Optional[dict]:
             "on_timeout": (p.get("on_timeout") or "deny").strip(),
         }
     except re.error as re_err:
-        log.warning(f"policy '{p.get('name')}' has bad regex: {re_err}")
+        log.warning("policy %r has bad regex: %s", p.get("name"), re_err)
         return None
     # A gating policy with no tool, no pattern and no risk floor has no
     # condition: it pauses EVERY tool call on the node. That is a legal thing
