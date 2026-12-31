@@ -302,6 +302,11 @@ jobs:
       - name: Intent-gated approval policies
         run: python3 -m pytest tests/test_policy_intent.py -q
 
+      # The fleet loop-cost roll-up: named here because a test file no
+      # workflow names never runs (the coverage ratchet counts it).
+      - name: Fleet loop and retry cost roll-up
+        run: python3 -m pytest tests/test_fleet_waste.py -q
+
       - name: English policy regression tests
         run: python3 -m pytest tests/test_english.py tests/test_english_inventory.py tests/test_english_js.py tests/test_english_browser_rendering.py tests/test_english_python.py tests/test_english_cli.py tests/test_insights_english.py tests/test_generated_english.py tests/test_deepeval_bridge.py tests/test_i18n_no_raw_codes.py -q
 
