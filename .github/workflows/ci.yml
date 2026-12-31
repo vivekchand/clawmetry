@@ -1558,6 +1558,7 @@ jobs:
             tests/test_principal_scope_ladder.py \
             tests/test_guard_policies_api_ladder.py \
             tests/test_guard_policy_enforcement.py \
+            tests/test_policy_checks.py \
             tests/test_guard_framework_map.py \
             tests/test_detector_prompt_injection.py \
             tests/test_untrusted_content_gate.py \

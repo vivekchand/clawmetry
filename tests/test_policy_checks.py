@@ -239,6 +239,10 @@ def test_evaluate_no_match_returns_none():
 
 @pytest.fixture
 def real_store(tmp_path, monkeypatch):
+    # The lint job names this file but does not install duckdb; the
+    # store test runs where the dependency exists (moat-tests names
+    # the file too) and skips, never errors, where it does not.
+    pytest.importorskip("duckdb")
     monkeypatch.setenv("CLAWMETRY_LOCAL_STORE_PATH",
                        str(tmp_path / "checks.duckdb"))
     monkeypatch.setenv("CLAWMETRY_LOCAL_FLUSH_SECS", "0.05")

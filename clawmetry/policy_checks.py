@@ -303,9 +303,12 @@ def auto_approval_basis(policy: dict, existing: list,
     }
 
 
+_EMPTY_OWNER_HASH = hashlib.sha256(b"").hexdigest()
+
+
 def build_auto_approval_record(policy: dict, basis: dict, *,
                                tool_name: str, args: dict,
-                               session_id: str = "", api_key: str = "",
+                               session_id: str = "", owner_hash: str = "",
                                approval_id: Optional[str] = None) -> dict:
     """The approval record for an auto-approved call.
 
@@ -313,7 +316,9 @@ def build_auto_approval_record(policy: dict, basis: dict, *,
     ``local_store.ingest_approval``, with the basis stamped into the
     args under the namespaced ``_cm_auto`` key (the ``_cm_risk`` /
     ``_cm_ctx`` pattern) and a ``decision_reason`` that states the
-    basis in words.
+    basis in words. The caller supplies ``owner_hash`` precomputed
+    (the gate paths already derive it from the node's key): this
+    module never handles the raw key.
     """
     cmd_preview = _extract_command(tool_name, args)[:140]
     replay = basis["replay"]
@@ -338,7 +343,7 @@ def build_auto_approval_record(policy: dict, basis: dict, *,
     }
     return {
         "id": approval_id or uuid.uuid4().hex,
-        "owner_hash": hashlib.sha256((api_key or "").encode()).hexdigest(),
+        "owner_hash": owner_hash or _EMPTY_OWNER_HASH,
         "requestor_session_id": session_id,
         "action": action_label(tool_name, cmd_preview),
         "args": args_out,
@@ -367,7 +372,7 @@ def evaluate_auto_approval(policies: list, tool_name: str, args: dict,
                            context: Optional[dict] = None,
                            runtime: str = "", cwd: str = "",
                            session_id: str = "",
-                           api_key: str = "") -> Optional[dict]:
+                           owner_hash: str = "") -> Optional[dict]:
     """Decide whether one call may be auto-approved under the tier.
 
     Considers only policies that opt in (``auto_approve: true``)
@@ -396,7 +401,7 @@ def evaluate_auto_approval(policies: list, tool_name: str, args: dict,
         if basis["checks_clean"]:
             record = build_auto_approval_record(
                 raw, basis, tool_name=tool_name, args=args,
-                session_id=session_id, api_key=api_key)
+                session_id=session_id, owner_hash=owner_hash)
         return {"auto_approved": basis["checks_clean"],
                 "policy": basis["policy"], "basis": basis,
                 "record": record}
