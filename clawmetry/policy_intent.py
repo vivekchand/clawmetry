@@ -37,6 +37,30 @@ def compile_intent_fields(raw_policy: dict, match: dict) -> Optional[dict]:
         return None
 
 
+def intent_text_of(context: Optional[dict]) -> str:
+    """The session's current request text from a match context, or ''."""
+    if context:
+        raw = context.get("intent_text")
+        if isinstance(raw, str):
+            return raw[:_MAX_INTENT_CHARS]
+    return ""
+
+
+def intent_status(policy: dict, context: Optional[dict]) -> str:
+    """What the gate knew about intent for this policy and call.
+
+    ``not_applicable``: the policy carries no intent condition.
+    ``known``: request text was available to match against.
+    ``unknown``: the policy is intent-gated but no request text was
+    available, so the condition was decided blind (REQ-EVD-INT-002).
+    Enforcement still fails open; this status exists so the evaluation
+    can be recorded as blind instead of passing silently.
+    """
+    if not policy.get("intent_regex") and not policy.get("intent_not_regex"):
+        return "not_applicable"
+    return "known" if intent_text_of(context) else "unknown"
+
+
 def intent_allows(policy: dict, context: Optional[dict]) -> bool:
     """True when the policy's intent conditions pass for this call.
 
@@ -49,11 +73,7 @@ def intent_allows(policy: dict, context: Optional[dict]) -> bool:
     intent_not_re = policy.get("intent_not_regex")
     if not intent_re and not intent_not_re:
         return True
-    intent_text = ""
-    if context:
-        raw = context.get("intent_text")
-        if isinstance(raw, str):
-            intent_text = raw[:_MAX_INTENT_CHARS]
+    intent_text = intent_text_of(context)
     if intent_re and not (intent_text and intent_re.search(intent_text)):
         return False
     if intent_not_re and intent_text and intent_not_re.search(intent_text):

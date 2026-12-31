@@ -444,6 +444,32 @@ def _pretooluse_impl(runtime: str):
         if protects(runtime, body):
             return _decided("deny", "The policy service is unavailable. This protected action was denied.")
         return _no_op("The policy service is unavailable. Native permissions still apply.")
+
+    # Intent record (REQ-EVD-INT-002): when an intent-gated policy applies
+    # to this tool but the request text never arrived, the evaluation was
+    # blind. Enforcement does not change (the gate fails open, as it
+    # always has); what changes is that the record says the intent was
+    # unknown instead of the evaluation passing silently. The note also
+    # rides in any approval row this call parks, as ``_cm_intent``.
+    intent_note = None
+    try:
+        from clawmetry.policy_intent import intent_status
+        gated = [p for p in (policies or [])
+                 if not p.get("tool")
+                 or ap._canonical_tool(tool_name) == ap._canonical_tool(p["tool"])]
+        unknown = [p.get("name") for p in gated
+                   if intent_status(p, match_ctx) == "unknown"]
+        if unknown:
+            intent_note = {"status": "unknown", "policies": unknown}
+            _audit("intent_unknown", tool_name,
+                   {"policies": unknown, "session_id": session_id,
+                    "matched_policy": policy.get("name") if policy else None})
+        elif any(intent_status(p, match_ctx) == "known" for p in gated):
+            intent_note = {"status": "known",
+                           "policies": [p.get("name") for p in gated
+                                        if intent_status(p, match_ctx) == "known"]}
+    except Exception:
+        intent_note = None
     if policy is None:
         return _no_op("No policy matched this action. Native permissions still apply.")
 
@@ -460,7 +486,7 @@ def _pretooluse_impl(runtime: str):
             "action": ap.action_label(
                 tool_name, ap._extract_command(tool_name, tool_input)[:140]),
             "args": {"source": "pretooluse-hook", "runtime": runtime,
-                     "tool_input": tool_input},
+                     "tool_input": tool_input, "_cm_intent": intent_note},
             "status": "simulated",
             "decision_reason": f"monitor mode: policy '{policy['name']}' "
                                "would have paused this",
@@ -535,6 +561,7 @@ def _pretooluse_impl(runtime: str):
             "on_timeout": policy.get("on_timeout") or "deny",
             "deadline_ms": now_ms + timeout_s * 1000,
             "_cm_risk": risk_meta,
+            "_cm_intent": intent_note,
         },
         "status": "pending",
         "created_at": _utcnow(),
