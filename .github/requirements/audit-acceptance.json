@@ -220,7 +220,7 @@
   },
   "unauditable": {
     "desktop/requirements-dev.txt": {
-      "reason": "Pins PyGObject==3.58.0 on linux, whose sdist metadata generation requires the girepository-2.0 system library; it is not present on a bare ubuntu-latest runner, so pip cannot resolve the set and no verdict is available. Same cause as .github/requirements/desktop-bundle.txt, which carries the same package. The failure is the runner's missing system libraries, not an advisory verdict.",
+      "reason": "Pins PyGObject==3.58.2 on linux, whose sdist metadata generation requires the girepository-2.0 system library; it is not present on a bare ubuntu-latest runner, so pip cannot resolve the set and no verdict is available. Same cause as .github/requirements/desktop-bundle.txt, which carries the same package. The failure is the runner's missing system libraries, not an advisory verdict.",
       "retry_when": "the audit step installs the GObject introspection development headers, or the desktop dev set stops pinning PyGObject on linux."
     }
   }
