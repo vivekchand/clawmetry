@@ -209,6 +209,65 @@ def test_every_declaration_carries_a_reason():
     assert not thin, (
         "These declarations need a reason specific enough to review:\n  " + "\n  ".join(thin)
     )
+# A declaration's prose may name a pin explicitly, as `package==version`. That
+# spelling is a claim about what the tree installs, not narrative about some
+# other release, so it is held to the tree the same way the structured
+# `version` field of an acceptance is. Narrative mentions ("fixed in 8.3.3",
+# "click 8.2.0+ needs >=3.10") do not use `==` and are left alone.
+_PROSE_PIN_RE = re.compile(r"\b([A-Za-z0-9._-]+)==([0-9][0-9A-Za-z.]*)")
+
+
+def _pins_in(rel):
+    """Every `name==version` pinned by a requirements file, lowercased."""
+    pins = {}
+    with open(os.path.join(REPO_ROOT, rel)) as handle:
+        for name, version in _PIN_RE.findall(handle.read()):
+            pins.setdefault(name.lower().replace("_", "-"), set()).add(version)
+    return pins
+
+
+def test_prose_pin_claims_match_the_version_actually_pinned():
+    """A version a declaration spells as `pkg==x.y.z` must be the one in the tree.
+
+    `test_every_accepted_advisory_matches_the_version_still_pinned` holds the
+    structured `version` field of an acceptance to the pin file. An
+    `unauditable` entry has no such field -- the version it names lives only in
+    its prose -- so nothing held that half to the tree, and
+    `desktop/requirements-dev.txt` sat for two pin moves describing
+    `PyGObject==3.58.0` while the file pinned 3.58.2.
+
+    That is the same rot this file exists to stop, one field over: a reader
+    reaching for the reason behind a declaration is told a version the
+    repository does not install, and the retry condition ("the desktop dev set
+    stops pinning PyGObject on linux") is judged against the wrong pin.
+    """
+    data = _load()
+    drifted = []
+    for section in ("accepted_advisories", "unauditable"):
+        for rel, value in (data.get(section) or {}).items():
+            if not os.path.isfile(os.path.join(REPO_ROOT, rel)):
+                continue  # test_every_declared_path_still_exists owns that failure
+            entries = value if isinstance(value, list) else [value]
+            pinned = _pins_in(rel)
+            for entry in entries:
+                prose = " ".join(
+                    str(entry.get(key) or "") for key in ("reason", "retry_when")
+                )
+                for name, version in _PROSE_PIN_RE.findall(prose):
+                    key = name.lower().replace("_", "-")
+                    actual = pinned.get(key)
+                    if actual and version not in actual:
+                        drifted.append(
+                            "%s[%s] says %s==%s; the file pins %s"
+                            % (section, rel, name, version, ", ".join(sorted(actual)))
+                        )
+    assert not drifted, (
+        "These declarations in .github/requirements/audit-acceptance.json spell a "
+        "pin that the file no longer carries, so the written reasoning describes a "
+        "version the repository does not install. Update the prose to the version "
+        "actually pinned (and re-check that the reasoning still holds for it):\n  "
+        + "\n  ".join(drifted)
+    )
 
 
 def test_every_requirements_file_in_the_tree_is_discovered_by_the_audit():
