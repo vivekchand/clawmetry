@@ -1,85 +1,81 @@
-# What Users Want — December 2026 Edition
+# What Users Want — January 2027 Edition
 
-*Auto-generated weekly by the roadmap synthesis bot. Last updated: 2026-12-25 09:00 UTC. Aggregates signal across both `vivekchand/clawmetry` (OSS) and `vivekchand/clawmetry-cloud` (cloud).*
+*Auto-generated weekly by the roadmap synthesis bot. Last updated: 2027-01-01 09:00 UTC. Aggregates signal across both `vivekchand/clawmetry` (OSS) and `vivekchand/clawmetry-cloud` (cloud), but see the note below: only OSS was readable.*
 
-> **Cloud data note:** the cloud repo is outside this session's GitHub scope (REST calls return "access not enabled"). This is the **9th consecutive week** with no cloud data, so nothing below reflects cloud issues or cloud PRs. Widen the session scope, or change this doc's claim to OSS-only.
+> **Cloud data note:** the cloud repo is outside this session's GitHub scope (REST calls return "access not enabled"). This is the **10th consecutive week** with no cloud data, so nothing below reflects cloud issues or cloud PRs. Widen the session scope, or change this doc's claim to OSS-only.
 
 ---
 
 ## TL;DR (this week)
 
-The loudest OSS signal is still daemon reliability: two Linux `daemon_ingest_stalled` reports (`#6517`, `#7058`) stay open and a new Darwin one (`#7137`, Dec 19) arrived after the stall-diagnostics fixes shipped, so the stall class is not cured. The one new cluster this week is **Epic A, trustworthy session counts and telemetry boundaries** (`#7173`–`#7176`, filed Dec 23), and two PRs already landed against it (`#7185`, `#7216`/`#7217`). Shipping volume is high (406 PRs merged in 30 days, 66 in the last 7), but most of it is CI hardening and dependency bumps. Session Replay (week 19) and OTLP durable acknowledgement (week 15) still have no PR. No OSS issue carries a reaction or an `intel-*` label, so "demand" here means maintainer and bot filings, not measured outside users.
+The stall class that led last week's edition has mostly gone quiet: `#6517` and `#7058` were closed on Dec 25–26, leaving only the Darwin report `#7137` open (2 installs, 6 events, last seen Dec 23, no new event since). Epic A (trustworthy session counts) is the only HOT theme with real movement: seven merged PRs reference `#7174`, but `#7175` still has none. The largest shipping this week, a "competitive programme" (instant report, history protection, evidence pack, detector benchmark, intent-gated approvals), maps to **no open issue**: it is driven by product records, not by filed user signal. Session Replay (week 20) and OTLP durable acknowledgement (week 16) still have no PR. No OSS issue carries a reaction or an `intel-*` label, so "demand" means maintainer and bot filings, not measured outside users.
 
 ---
 
 ## Hot themes (build these next)
 
-### 1. Daemon reliability: `daemon_ingest_stalled` is not gone
+### 1. Trustworthy session counts and outcome labelling (Epic A)
 
-- **Demand**: 3 open `field-failure` bugs (3 OSS + 0 cloud*), 0 reactions, last raised 2026-12-19. `#6517` (py 3.12 Linux, filed Oct 25, 52 comments), `#7058` (py 3.13 Linux, Dec 14, 10 comments), `#7137` (py 3.10 Darwin, Dec 19, 7 comments). Last week's count was 2; it is now 3.
-- **Representative quotes**:
-  - *"ingestion has stopped there, so that customer's dashboard is showing stale data right now."* — `clawmetry#7137`
-  - `clawmetry#7137` reports 1 distinct install and 1 event in 30 days on version 0.12.971, i.e. the latest shell version at the time.
-- **Why it matters**: The daemon is the ingest layer, so a stall means silently stale dashboards, and the issues are auto-filed from real installs. Merged fixes this period target the path (`#7154` names the active ingest call in stall reports, `#7155`/`#7156` test the watchdog, `#7207` limits reminders on closed field-failures). Whether they cure it is unproven: the new Darwin report is on a version that predates `#7154`.
-- **Linked issues**: clawmetry#6517, clawmetry#7058, clawmetry#7137
-- **Likely scope**: OSS — `clawmetry/sync.py` stall watchdog
-- **Suggested first step**: After the release that carries `#7154`, read the named ingest call from the next stall report. If no new report appears within a week of that release, close `#6517` and `#7058`.
-- **Weeks open (oldest)**: **9** (`#6517`)
-
-### 2. Trustworthy session counts and outcome labelling (Epic A)
-
-- **Demand**: 5 open OSS issues, 0 reactions, filed 2026-12-23: epic `#7173` plus `#7174` (label session outcomes accurately), `#7175` (preserve request/attempt/parent references), `#7176` (safe optional extension contract for Overview and MCP). All are P0.
-- **Representative quotes**: issue titles only (no `intel-feedback` bodies exist): *"Make session counts and telemetry boundaries trustworthy"* — `clawmetry#7173`; *"Label session outcomes accurately in Overview"* — `clawmetry#7174`.
-- **Why it matters**: Overview is the first screen. If it counts unclassified sessions as successes, every cost-per-outcome figure downstream is wrong. This is the one HOT theme with visible movement: `#7185` (unclassified sessions counted separately from successful ones), `#7216` (outcome details stay on the selected runtime) and `#7217` (unavailable outcome data no longer shown as empty) merged Dec 23–25.
+- **Demand**: 5 open OSS issues (0 cloud*), 0 reactions, filed 2026-12-23: epic `#7173`, `#7174`, `#7175`, `#7176`. All P0.
+- **Representative quotes**: issue titles only (no `intel-feedback` bodies exist): *"Make session counts and telemetry boundaries trustworthy"* — `clawmetry#7173`; *"Preserve explicit request, attempt and parent references in local telemetry"* — `clawmetry#7175`.
+- **Why it matters**: Overview is the first screen. If it counts unclassified sessions as successes, every cost-per-outcome figure downstream is wrong. Progress: `#7185`, `#7216`, `#7217`, `#7218`, `#7220`, `#7222`, `#7225`, `#7226` (merged Dec 23–26) reference `#7174`, and `#7227`–`#7230` scoped outcomes/transcripts to the selected runtime (Dec 26–27).
 - **Linked issues**: clawmetry#7173, clawmetry#7174, clawmetry#7175, clawmetry#7176
-- **Likely scope**: OSS — `routes/overview.py` and the local-store telemetry fields
-- **Suggested first step**: `#7175` (explicit request/attempt/parent references) has no merged PR yet; it is the data-model prerequisite for the rest.
-- **Weeks open**: 0 (new). Partially shipped.
+- **Likely scope**: OSS — `routes/overview.py` and local-store telemetry fields
+- **Suggested first step**: `#7175` (request/attempt/parent references) still has no merged PR and is the data-model prerequisite for the rest. `#7176` (extension contract) has none either. Consider closing `#7174` if the remaining work is only `#7175`.
+- **Weeks open**: 1. Partially shipped.
 
-### 3. Session Replay, runtime-aware transcript viewer
+### 2. Session Replay, runtime-aware transcript viewer
 
-- **Demand**: 2 open OSS issues (`#4814`, `#4815`), 0 reactions, filed 2026-08-14, 4 comments each. **Week 19** without a merged PR.
+- **Demand**: 2 open OSS issues (`#4814`, `#4815`), 0 reactions, filed 2026-08-14, 4 comments each. **Week 20** without a merged PR.
 - **Representative quotes**:
   - *"sessions with 20+ Agent/Task calls. Today the transcript viewer shows the parent turn with a single collapsed 'Task' tool chip"* — `clawmetry#4815`
   - *"Today the session UI shows nothing about how a session ran: Auto vs interactive vs plan vs `--dangerously-skip-permissions`."* — `clawmetry#4814`
-- **Why it matters**: Claude Code is the highest-fanout runtime, and its sessions are the least legible in the UI. Meanwhile custom-app traces got a richer view (`#7150` shows message blocks in Chat, several `fix(trace)` PRs landed). `#4814` carries `bot-pr-opened` but no PR is linked; check whether a bot PR is stuck.
+- **Why it matters**: Claude Code is the highest-fanout runtime and its sessions are the least legible in the UI. Adjacent work merged (`#7266` compacts transcript tool pairs and slims the session header), which improves density but does not add fanout or permission-mode visibility. `#4814` carries `bot-pr-opened` but no PR is linked; check whether a bot PR is stuck.
 - **Linked issues**: clawmetry#4814, clawmetry#4815
 - **Likely scope**: OSS — `routes/sessions.py`, transcript viewer
 - **Suggested first step**: Ship the permission-mode surface from `#4814` as one small PR.
-- **Weeks open without a PR**: **19**
+- **Weeks open without a PR**: **20**
 
-### 4. OTLP intake correctness (`#5949`)
+### 3. OTLP intake correctness (`#5949`)
 
-- **Demand**: 1 bug + 6 WO-MON enhancements (`#6071`–`#6075`, `#6077`), 0 reactions. `#5949` filed 2026-09-13, 8 comments. **Week 15.**
-- **Representative quotes**: *"durable acknowledgements, recovery and unsampled usage accounting"* — `clawmetry#5949` (title); the WO-MON issues ask for preserved trace identity, logs/trace correlation and generic metrics (`#6071`, `#6072`, `#6073`).
-- **Why it matters**: Adjacent OTLP fixes keep merging (`#7177` equal-time usage logs, `#7153` non-finite attributes, `#7135`/`#7132` exporter backfill, `#7130` nanosecond timestamps), which shows the area is active, but none is documented as the durable-acknowledgement work in `#5949`. Accounting for usage correctly is not the same as acknowledging records durably.
+- **Demand**: 1 bug + 6 WO-MON enhancements (`#6071`–`#6075`, `#6077`), 0 reactions. `#5949` filed 2026-09-13, 8 comments. **Week 16.**
+- **Representative quotes**: *"durable acknowledgements, recovery and unsampled usage accounting"* — `clawmetry#5949` (title); the WO-MON issues ask for preserved trace identity, log/trace correlation and generic metrics (`#6071`, `#6072`, `#6073`).
+- **Why it matters**: The only OTLP-adjacent merge this month is `#7297` (parser coverage heartbeat), which is not acknowledgement work. Usage accounting keeps being fixed around the edges while the durability guarantee is unaddressed.
 - **Linked issues**: clawmetry#5949, clawmetry#6071, clawmetry#6072, clawmetry#6073, clawmetry#6074, clawmetry#6075, clawmetry#6077
 - **Likely scope**: OSS — OTLP receiver and `clawmetry/local_store.py`
-- **Suggested first step**: Comment on `#5949` with which acknowledgement guarantees the recent fixes now cover, so the remaining gap is explicit.
-- **Weeks open**: **15**
+- **Suggested first step**: Comment on `#5949` with which acknowledgement guarantees are covered today, so the remaining gap is explicit.
+- **Weeks open**: **16**
+
+### 4. Daemon `daemon_ingest_stalled` (downgraded from HOT to watch)
+
+- **Demand**: 1 open `field-failure` bug (`#7137`, py 3.10 Darwin), 0 reactions. Latest bot note: 2 installs, 6 events in 30 days, last seen 2026-12-23. `#6517` and `#7058` were closed Dec 25–26.
+- **Why it matters**: A stall means silently stale dashboards. No event in 9 days is encouraging but not proof: the stall fixes shipped Dec 20 and installs update on their own cadence.
+- **Linked issues**: clawmetry#7137 (closed: clawmetry#6517, clawmetry#7058)
+- **Likely scope**: OSS — `clawmetry/sync.py` stall watchdog
+- **Suggested first step**: If `#7137` sees no new event by the next edition, close it and move this to Closed-loop.
 
 ---
 
 ## Warm themes (worth tracking)
 
-- **Enterprise readiness** (`clawmetry#5937`, `#5940`, `#5942`, `#5946`, `#5948`): cost provenance labels, LiteLLM, VDI/Windows service install, CI/CD action with SARIF, signed container image. Filed 2026-09-13, `bot-plan-only`, **15 weeks, no feature PR**. Adjacent: self-hosted Compose pinned to verified image v0.12.974 (`#7184`).
-- **DuckDB-everywhere / Cloud SQL teardown** (`clawmetry#1032`, `#1038`): 33 weeks, no PR visible in OSS (the work may sit in the cloud repo, which this run cannot see).
-- **React v2 migration** (`clawmetry#1492`, `#1493`, `#1497`, `#1519`): 33 weeks open. Needs a date, an explicit de-prioritisation, or closure.
-- **Evals** (`#1619`), **Dives** (`#999`, `bot-pr-opened`), **Tracing epic** (`#1006`): all 33–34 weeks, no merged PR linked.
-- **Governance and audit contracts** (`#6349`, `#6122`, `#6121`): 9–14 weeks, low activity.
+- **Enterprise readiness** (`clawmetry#5937`, `#5940`, `#5942`, `#5946`, `#5948`): cost provenance, LiteLLM, VDI/Windows service install, CI/CD action with SARIF, signed container image. Filed 2026-09-13, `bot-plan-only`, **16 weeks, no feature PR**. Two adjacent merges: `#7284` (Official / Estimated provenance labels, which covers part of `#5937`; contract pricing is not covered) and `#7292` (Compose pinned to a verified image, which is not a *signed* image).
+- **DuckDB-everywhere / Cloud SQL teardown** (`clawmetry#1032`, `#1038`): 34 weeks, no PR visible in OSS (the work may sit in the cloud repo, which this run cannot see).
+- **React v2 migration** (`clawmetry#1492`, `#1493`, `#1497`, `#1519`): 34 weeks open. Needs a date, an explicit de-prioritisation, or closure.
+- **Evals** (`#1619`), **Dives** (`#999`, `bot-pr-opened`), **Tracing epic** (`#1006`): 34–35 weeks, no merged PR linked.
+- **Governance and audit contracts** (`#6349`, `#6122`, `#6121`): 11–15 weeks, low activity. Note `#7303` / `#7304` (signed evidence pack, OCSF bridge) overlap in spirit but cite product records, not these issues.
 - **OpenClaw provider account priority** (`#5748`), **OpenSpans preset** (`#7149`), **key rotation** (`#1524`), **OpenClaw event stream consumer** (`#34`, blocked upstream on openclaw/openclaw#6467).
 
 ---
 
 ## Closed-loop themes (we shipped this)
 
-- **Browser approval for unattended collectors**: `clawmetry#7179` / `#7182` (merged 2026-12-23). Watching for follow-up reports.
-- **OTLP and VM usage accounting**: `#7172`, `#7177` via `#7178`; VM activity/usage ordering `#7159`, `#7161` (merged Dec 21–23).
-- **Muse Pro runtime wiring, audit export, RBAC gate**: `#7142` / `#7145` (merged Dec 19).
-- **Budget and cost windows**: `#7139` (full calendar week in OTLP budget/cost totals), `#7140` (local offset at budget midnight), merged Dec 19.
-- **Trace and OTel export correctness**: `#7141`, `#7143`, `#7148`, `#7151`, `#7152`, `#7130` (merged Dec 18–20).
-- **Overview outcome honesty**: `#7185`, `#7216`, `#7217` (partial closure of Epic A, see Hot #2).
-- **Stall diagnostics**: `#7154` (names the active ingest call), `#7155`, `#7156` (merged Dec 20). Not yet confirmed as a cure.
+- **Overview outcome honesty** (partial): `#7185`, `#7216`–`#7218`, `#7220`, `#7222`, `#7225`–`#7230` (merged Dec 23–27). See Hot #1.
+- **Stall class** (`#6517`, `#7058` closed): diagnostics `#7154`–`#7156` (merged Dec 20). Watching `#7137`.
+- **Fleet/proxy security fixes**: `#7238`, `#7240` (fleet endpoints require auth), `#7241` (`/__local_query__`, `/reports` gated), `#7242`, `#7244`, `#7247` (proxy auth), merged Dec 28. No open issue tracked these; they came from internal review.
+- **Cost provenance labels**: `#7284` (merged 2026-12-30), partial close of `#5937`.
+- **Node encryption toggle**: `#7270`, `#7274` (merged Dec 29–30).
+- **Transcript and dashboard density**: `#7263`, `#7266` (merged Dec 29).
+- **Zero-install report**: `#7280` (`clawmetry report`), `#7305` (`--waste`), released as 0.12.981 (Dec 30). No open issue asked for it.
 
 ---
 
@@ -88,7 +84,7 @@ The loudest OSS signal is still daemon reliability: two Linux `daemon_ingest_sta
 - `#6538` "[CM-GBQF40N3] not working": single report, `needs-info`, no reproduction since Oct 26.
 - Weekly-digest and good-first-issue-scan issues: bot-generated operational noise.
 - Roughly 30 of the 34 open `enhancement` issues are `bot-plan-only`: Claude-generated plans waiting for a PR, not validated outside asks.
-- Open `bug` label in OSS holds only 6 issues, 3 of them auto-filed field-failures.
+- Open `bug` label in OSS holds only 4 issues (`#7137`, `#6538`, `#5949`, `#5748`).
 
 ---
 
@@ -96,32 +92,29 @@ The loudest OSS signal is still daemon reliability: two Linux `daemon_ingest_sta
 
 | Metric | Value |
 |--------|-------|
-| OSS PRs merged, last 30 days | **406** (about 175 `fix`, 100 `Harden`, 50 `build(deps)` by title match) |
-| OSS PRs merged, last 7 days | **66** (down from ~141 last week) |
-| Cloud PRs merged | *not accessible (9th consecutive week)* |
-| Open OSS issues | **69** (62 last week; +5 from Epic A, +1 field-failure) |
-| Open field-failure bugs | **3** (2 last week) |
-| Themes shipped to in last 30d | 4 of 4 hot themes had adjacent merges; only Epic A has PRs mapped to its issues. Split: all OSS, cloud unknown |
-| Issue→PR latency | Epic A: 0–2 days for `#7185`, `#7216`, `#7217`. Elsewhere not computable: issues are mostly bot-filed and not linked to PRs |
-| HOT for 2+ weeks without action | Session Replay (19 wks), OTLP durable acknowledgement (15 wks), daemon stall (9 wks, regressing) |
+| OSS PRs merged, last 30 days | **399** (about 173 `fix`, 72 title-matching `harden`, 62 `build(deps)`, 26 `[RELEASE]`) |
+| OSS PRs merged, last 7 days | **72** (66 last week) |
+| Cloud PRs merged | *not accessible (10th consecutive week)* |
+| Open OSS issues (excl. PRs) | **68** (69 last week) |
+| Open field-failure bugs | **1** (3 last week) |
+| Themes shipped to in last 30d | 2 of 4 hot themes have mapped merges (Epic A, stall class). Split: all OSS, cloud unknown |
+| Issue→PR latency | Epic A: 0–3 days for `#7185`, `#7216`, `#7217`. Elsewhere not computable: issues are mostly bot-filed and not linked to PRs |
+| HOT for 2+ weeks without action | Session Replay (20 wks), OTLP durable acknowledgement (16 wks) |
 
 **What changed vs last week:**
 
-1. A new Darwin stall report (`#7137`) raises open field-failures from 2 to 3.
-2. Epic A (`#7173`–`#7176`) was filed Dec 23 and already has three merged PRs.
-3. Merge volume halved (~141 to 66), and most of it is dependency bumps and CI hardening.
+1. `#6517` and `#7058` closed; open field-failures fell from 3 to 1.
+2. Epic A gained more merged PRs (outcome scoping across runtimes), but `#7175` and `#7176` are untouched.
+3. A batch of security fixes and the competitive-programme features shipped (Dec 28–31), none tied to an open issue.
 
 **Uncomfortable truths this week:**
 
-1. **Session Replay is week 19 and OTLP `#5949` is week 15.** The one theme that moved this week was filed this week; the long-standing asks did not.
-2. **Stall fixes have not closed the stall class.** `#7137` was reported after `#7154`'s predecessors shipped. Do not close `#6517` yet.
-3. **No outside-user signal in OSS.** 0 reactions and 0 `intel-feedback`/`intel-pain` issues, so this ranking reflects maintainer and bot judgment.
-4. **Cloud is invisible for the 9th week.** This doc claims cross-repo coverage it does not have.
+1. **Session Replay is week 20 and OTLP `#5949` is week 16.** Meanwhile the week's biggest features (evidence pack, detector benchmark, instant report) were not requested in any open issue. That is founder/product-record direction, which is fine if intended, but this doc cannot show it is user-shaped.
+2. **No outside-user signal in OSS.** 0 reactions and 0 `intel-feedback` / `intel-pain` issues, so this ranking reflects maintainer and bot judgment.
+3. **Cloud is invisible for the 10th week.** This doc claims cross-repo coverage it does not have.
 
 ---
 
 ## How this list is built
 
-Reads every open `intel-feedback` / `intel-pain` / `bug` / `enhancement` issue across BOTH repos (`vivekchand/clawmetry` and `vivekchand/clawmetry-cloud`), clusters semantically, ranks by reaction count + recency. Cross-references the last 30 days of merged PRs in both repos to detect what's already addressed — in either repo.
-
-This run: **40 open OSS issues carrying a target label analysed (69 open in total)**, **406 merged OSS PRs** in 30 days (66 in the last 7); 0 `intel-feedback` / 0 `intel-pain` in OSS. **Cloud issues and PRs inaccessible this run** (session scope limited to the OSS repo); the cloud figures above are not measured. PR-title categories come from a title substring search, so they overlap.
+Reads every open `intel-feedback` / `intel-pain` / `bug` / `enhancement` issue across `vivekchand/clawmetry` and `vivekchand/clawmetry-cloud` (only the OSS repo was readable this run), clusters semantically, ranks by reaction count + recency. Cross-references the last 30 days of merged PRs to detect what is already addressed.
